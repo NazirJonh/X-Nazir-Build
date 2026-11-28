@@ -486,6 +486,10 @@ struct CurvePatchSession {
    * runs, and a dangling pointer on the commit path would crash. */
   Material *layer_material = nullptr;
   bUUID layer_row_marker = {};
+  /** Whether the row was cropped when the session expanded it (#curve_patch_layer_content_expand).
+   * Only a row that started cropped is cropped again on commit; a full row keeps its full storage,
+   * so entering a session on an ordinary effect changes nothing about it. */
+  bool layer_content_was_cropped = false;
   /** Set while the source refresh re-publishes the document from the external curve objects: the
    * restamp that follows must not write the freshly read curves straight back into them. */
   bool layer_object_sync_suspended = false;
@@ -538,6 +542,17 @@ struct CurvePatchSession {
     return this->doc.active_item();
   }
 };
+
+/**
+ * Whether an Esc-level cancel actually cancels \a session. A Stack Layers row has no Cancel: its
+ * curves are chosen and edited in place, so Esc applies (the commit branch runs and the maps are
+ * cropped). A free-standing patch still cancels.
+ */
+inline bool curve_patch_session_cancel_applies(const CurvePatchSession &session,
+                                               const bool is_cancel)
+{
+  return is_cancel && !session.is_layer_effect();
+}
 
 /**
  * Build a Curve Patch control curve from explicit positions and radii.

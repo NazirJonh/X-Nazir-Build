@@ -23,6 +23,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 
 #include "BKE_brush.hh"
 #include "BKE_context.hh"
@@ -348,11 +349,86 @@ ImageCurvePatchSession *image_curve_patch_session_begin_layer(bContext *C,
   return g_active_session;
 }
 
+bool image_curve_patch_content_entry(Material &ma,
+                                     MaterialPaintLayer &row,
+                                     bool &r_was_cropped,
+                                     rcti &r_entry_px)
+{
+  float entry_rect[4];
+  r_was_cropped = BKE_paint_layers_content_rect_get(ma, row, entry_rect);
+  r_entry_px = rcti{0, 0, 0, 0};
+
+  curve_patch_layer_content_expand(ma, row);
+  {
+    /* The expand either clears the stored rectangle or leaves the maps cropped because it could
+     * not run. The latter means the maps are still the cropped ones: stamping through full UV
+     * would land in the wrong place, so the entry has to refuse. */
+    float still_cropped[4];
+    if (BKE_paint_layers_content_rect_get(ma, row, still_cropped)) {
+      return false;
+    }
+  }
+  if (!r_was_cropped) {
+    return true;
+  }
+
+  /* After a successful expand the maps are the full logical map the stored rectangle's UV was
+   * measured against, so its pixel size turns that rectangle into the exact crop a cancel
+   * re-applies. */
+  const int2 map_size = BKE_paint_layers_content_pixel_size(ma, row);
+  if (map_size.x <= 0 || map_size.y <= 0) {
+    /* No readable map: leave the entry rectangle empty. A cancel then takes the crop helper's
+     * "nothing written" branch, which keeps the row full and the flag truthful. */
+    return true;
+  }
+  r_entry_px = rcti{int(std::lround(entry_rect[0] * float(map_size.x))),
+                    int(std::lround(entry_rect[2] * float(map_size.x))),
+                    int(std::lround(entry_rect[1] * float(map_size.y))),
+                    int(std::lround(entry_rect[3] * float(map_size.y)))};
+  return true;
+}
+
 bool image_curve_patch_session_edits_row(const Material &ma, const bUUID &row_marker)
 {
   const ImageCurvePatchSession *session = g_active_session;
   return session != nullptr && session->is_layer && session->layer_material == &ma &&
          BLI_uuid_equal(session->layer_row_marker, row_marker);
+}
+
+/**
+ * Whether every map \a row carries is \a size pixels square, so a pixel rectangle measured in that
+ * size addresses all of them. Shared maps are counted once and a channel record without a map is
+ * skipped, the same set #BKE_paint_layers_content_maps_resize walks. A map whose size cannot be
+ * read counts as a mismatch: the caller then keeps the row full rather than crop in an unknown
+ * scale.
+ */
+static bool curve_patch_row_maps_have_size(const MaterialPaintLayer &row, const int2 size)
+{
+  if (size.x <= 0 || size.y <= 0) {
+    return false;
+  }
+  for (int i = 0; i < row.channels_num; i++) {
+    Image *image = row.channels[i].image;
+    if (image == nullptr) {
+      continue;
+    }
+    bool already_checked = false;
+    for (int j = 0; j < i; j++) {
+      if (row.channels[j].image == image) {
+        already_checked = true;
+        break;
+      }
+    }
+    if (already_checked) {
+      continue;
+    }
+    int map_size[2] = {0, 0};
+    BKE_image_get_size(image, nullptr, &map_size[0], &map_size[1]);
+    if (int2(map_size[0], map_size[1]) != size) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /* Roll the canvas back to the pre-patch state captured in the session's own tile map. The
@@ -372,13 +448,16 @@ void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *sessi
   if (session == nullptr) {
     return;
   }
+  /* The pixels the final re-stamp stored in the row's reference map. A row that entered cropped is
+   * shrunk back to them after the session is gone -- see the crop in the epilogue below. */
+  WrittenBounds written;
   if (session->tiles != nullptr && !session->is_bend_curve_only) {
     /* Restore first, then re-stamp at final quality, and only then hand the captured tiles to the
      * undo system: the restore invalidates every tile, the final stamp re-validates exactly the
      * ones it touches, and the history entry ends up describing precisely what the canvas keeps.
      */
     curve_patch_restore_to_anchor(*session);
-    image_curve_patch_raster_draw_final(C, *session);
+    image_curve_patch_raster_draw_final(C, *session, &written);
     ED_image_undo_push_from_tile_map("Curve Patch", PaintMode::Texture2D, session->tiles);
   }
   if (session->is_layer && C != nullptr) {
@@ -388,11 +467,56 @@ void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *sessi
      * user's own brush back either way. */
     curve_patch_layer_commit_session_2d(*C, *session);
   }
+  image_curve_patch_session_commit_epilogue(session, written, C);
+}
+
+void image_curve_patch_session_commit_epilogue(ImageCurvePatchSession *session,
+                                               const WrittenBounds &written,
+                                               bContext *C)
+{
+  /* The row is addressed by marker after the free below, never by the session's own pointer: the
+   * Outliner may have deleted or re-created the row mid-session, and the session itself is gone.
+   * Everything the crop needs is captured first, while \a session is alive. */
+  Material *const layer_material = session->layer_material;
+  const bUUID layer_row_marker = session->layer_row_marker;
+  const bool content_was_cropped = session->layer_content_was_cropped;
+  Image *const reference_image = session->image;
   g_active_session = nullptr;
   curve_patch_point_texture_pick_reset();
   /* #layer_brush_restore (a layer session) puts the user's previous brush back through its
    * destructor; an anchor session has none. */
   MEM_delete(session);
+
+  /* After the free: the row commit has pushed its memfile step, so the storage shrink belongs to
+   * the committed state rather than to an edit the step never saw. A commit crops whatever the
+   * session wrote, including the first commit of a row that entered full (that crop bootstraps the
+   * optimization); a re-stamp that wrote nothing (or wrote in a space the crop cannot read) leaves
+   * the row full with the flag cleared (the same contract as the 3D path). */
+  if (layer_material != nullptr) {
+    /* The raster's bounds are pixels of the REFERENCE image, while the crop measures the row's
+     * maps. The entry expand resized every channel map to one side, so the two agree unless a map
+     * was swapped from the UI mid-session -- and then the rectangle would be read in the wrong
+     * scale. Hand it over only when every map of the row has the reference size; otherwise the row
+     * stays full, which is truthful about the storage. */
+    bool written_in_map_space = false;
+    if (!written.is_empty() && reference_image != nullptr &&
+        curve_patch_layer_material_alive(layer_material))
+    {
+      MaterialPaintLayer *row = BKE_paint_layers_find(*layer_material, layer_row_marker);
+      int ref_size[2] = {0, 0};
+      BKE_image_get_size(reference_image, nullptr, &ref_size[0], &ref_size[1]);
+      written_in_map_space = row != nullptr &&
+                             curve_patch_row_maps_have_size(*row, int2(ref_size[0], ref_size[1]));
+    }
+    const rcti written_px = written_in_map_space ? written.as_exclusive_rcti() :
+                                                   rcti{0, 0, 0, 0};
+    curve_patch_layer_content_crop_after_session(layer_material,
+                                                 layer_row_marker,
+                                                 written_in_map_space ? &written_px : nullptr,
+                                                 content_was_cropped,
+                                                 /*exact=*/false,
+                                                 C);
+  }
 }
 
 void image_curve_patch_session_cancel(bContext *C, ImageCurvePatchSession *session)
@@ -416,11 +540,26 @@ void image_curve_patch_session_cancel(bContext *C, ImageCurvePatchSession *sessi
     }
     curve_patch_layer_cancel_session_2d(*session);
   }
+  /* Captured before the free: the crop below looks the row up by marker, never through the dead
+   * session. */
+  Material *const layer_material = session->layer_material;
+  const bUUID layer_row_marker = session->layer_row_marker;
+  const bool content_was_cropped = session->layer_content_was_cropped;
+  const rcti entry_px = session->layer_entry_content_px;
   g_active_session = nullptr;
   curve_patch_point_texture_pick_reset();
   /* #layer_brush_restore (a layer session) puts the user's previous brush back through its
    * destructor; an anchor session has none. */
   MEM_delete(session);
+
+  /* The entry expanded a cropped row to its full logical map; putting the pristine pixels back
+   * therefore leaves a full map where a cropped one belongs. Re-crop to the rectangle the session
+   * opened with in EXACT mode -- no seam margin, no rounding, the storage already existed -- so a
+   * cancel changes no storage at all. A row that entered full is left full. */
+  if (content_was_cropped && layer_material != nullptr) {
+    curve_patch_layer_content_crop_after_session(
+        layer_material, layer_row_marker, &entry_px, true, /*exact=*/true, C);
+  }
 }
 
 /* \} */

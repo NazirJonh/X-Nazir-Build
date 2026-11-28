@@ -1854,12 +1854,22 @@ static bool curve_patch_edit_session_finish(bContext *C, const bool is_cancel, O
   SculptSession &ss = *ob.runtime->sculpt_session;
   CurvePatchSession *patch = ss.curve_patch_session;
 
+  /* The row must be captured before the session is freed below; the pixels written by the final
+   * re-stamp are captured after the commit re-stamp has run, just before that free, and the crop
+   * itself runs after the free because the image effect's destructor closes the session's undo
+   * step and has to see the cropped storage. */
+  Material *layer_material = patch != nullptr ? patch->layer_material : nullptr;
+  bUUID layer_row_marker = patch != nullptr ? patch->layer_row_marker : bUUID{};
+  const bool layer_content_was_cropped = patch != nullptr && patch->layer_content_was_cropped;
+  rcti written_px = {0, 0, 0, 0};
+  bool has_written_px = false;
+
   bool committed = false;
   if (patch) {
     /* An effect of the Stack Layers has no Cancel: its curves are chosen and edited in place, and
      * the container already holds the structural changes (Add, Delete, Duplicate), so discarding
      * only the maps would leave the two disagreeing. Esc therefore applies. */
-    const bool cancel_patch = is_cancel && !patch->is_layer_effect();
+    const bool cancel_patch = curve_patch_session_cancel_applies(*patch, is_cancel);
     if (cancel_patch) {
       /* No undo bookkeeping HERE: the modal never opened a transaction (the one the anchor stroke
        * opened is discarded the moment the editor starts, see `SculptPaintStroke::done()` in
@@ -1918,7 +1928,24 @@ static bool curve_patch_edit_session_finish(bContext *C, const bool is_cancel, O
         curve_patch_layer_commit_document(*C, *patch);
       }
     }
+    /* Read after the final-quality re-stamp above: that restamp reset the accumulator, so this is
+     * exactly the rectangle the committed pixels occupy. */
+    has_written_px = curve_patch_layer_session_written_rect(*patch, written_px);
     curve_patch_session_free(ob);
+
+    /* The undo step is closed by the effect destructor reached through the free above. Cropping
+     * the row storage before that would leave the resized map outside the step; here the step
+     * already covers the painted full-size map and this shrinks it to the pixels that restamp
+     * wrote. A session that ended without a commit (the invalid-target branch) leaves the maps
+     * full and clears the flag instead. */
+    if (committed && layer_material != nullptr) {
+      curve_patch_layer_content_crop_after_session(layer_material,
+                                                   layer_row_marker,
+                                                   has_written_px ? &written_px : nullptr,
+                                                   layer_content_was_cropped,
+                                                   /*exact=*/false,
+                                                   C);
+    }
   }
   return committed;
 }

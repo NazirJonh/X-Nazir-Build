@@ -13,8 +13,11 @@
 
 #include "testing/testing.h"
 
+#include <cmath>
+
 #include "BLI_function_ref.hh"
 #include "BLI_index_range.hh"
+#include "BLI_listbase.h"
 #include "BLI_math_base.h"
 #include "BLI_utildefines.h"
 #include "BLI_vector.hh"
@@ -120,6 +123,84 @@ MaterialPaintLayer *add_paint_row(Material &ma, const char *name, Image *image)
     }
   }
   return layer;
+}
+
+/** A `size` square Non-Color byte map whose texels \a fill writes (row-major, bottom to top).
+ * \a tiled builds the production shape: a tiled image holding only the base tile 1001. */
+Image *add_pattern_byte_map(Main &bmain,
+                            const char *name,
+                            const int size,
+                            const FunctionRef<void(uchar *p, int x, int y)> fill,
+                            const bool tiled = false)
+{
+  const float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      &bmain, size, size, name, 32, false, IMA_GENTYPE_BLANK, color, false, true, tiled);
+  if (image != nullptr) {
+    image->alpha_mode = IMA_ALPHA_STRAIGHT;
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+    if (ibuf != nullptr) {
+      uchar *pixels = ibuf->byte_data_for_write();
+      for (const int y : IndexRange(size)) {
+        for (const int x : IndexRange(size)) {
+          fill(pixels + (int64_t(y) * size + x) * 4, x, y);
+        }
+      }
+      BKE_image_release_ibuf(image, ibuf, lock);
+    }
+  }
+  return image;
+}
+
+/** The test pattern at absolute texel (x, y) of the full-size content grid. */
+void curve_patch_pattern_texel(uchar *p, const int x, const int y)
+{
+  p[0] = uchar((x * 3 + y * 5) & 0xFF);
+  p[1] = uchar((x * 11 + 64) & 0xFF);
+  p[2] = uchar((y * 7 + 128) & 0xFF);
+  p[3] = 255;
+}
+
+/**
+ * A material of \a side's canvas whose stack is one transparent Paint row carrying a Curve Patch
+ * effect of \a effect_map on Base Color. \a rect is the content rectangle recorded on the effect
+ * row, or null for a full-size map. The transparent owner row only sizes the canvas and lets the
+ * bottom colour through outside the effect's map.
+ */
+Material *add_curve_patch_material(Main &bmain,
+                                   const char *name,
+                                   const int side,
+                                   Image *effect_map,
+                                   const float *rect)
+{
+  Material *ma = add_layered_material(bmain, name);
+  if (ma == nullptr) {
+    return nullptr;
+  }
+  ma->paint_layers_image_size = side;
+  Image *owner_map = add_byte_map(bmain, "CurvePatchOwner", side, 0, 0, 0, 0);
+  MaterialPaintLayer *owner = add_paint_row(*ma, "Owner", owner_map);
+  if (owner == nullptr) {
+    return nullptr;
+  }
+  PaintLayerAddParams params;
+  params.kind = PaintLayerAddKind::CurvePatchEffect;
+  params.anchor = owner;
+  params.bmain = &bmain;
+  MaterialPaintLayer *effect = BKE_paint_layers_add_with_policy(*ma, params);
+  if (effect == nullptr) {
+    return nullptr;
+  }
+  if (!BKE_paint_layers_channel_set_image(
+          *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, effect_map))
+  {
+    return nullptr;
+  }
+  if (rect != nullptr) {
+    BKE_paint_layers_content_rect_set(*ma, *effect, rect);
+  }
+  return ma;
 }
 
 /** A MESH_MAP row of the stack, reading \a atlas (which may be null: no slot image) for \a type. */
@@ -471,6 +552,207 @@ TEST_F(PaintLayersTestBase, mesh_map_mask_item_and_correction_cover_by_opacity_a
       EXPECT_NEAR(got[3], 1.0f, 1e-4f) << "texel " << x << "," << y;
     }
   }
+}
+
+/**
+ * A Curve Patch row's cropped content map composites like the same content in a full-size map: the
+ * crop's Mapping places the 512-side map in the rectangle of the 1024-side canvas it was cut from,
+ * so the evaluation agrees texel for texel, and the clip leaves the coverage transparent outside
+ * the rectangle. \a tiled builds the production map shape, a tiled image with only tile 1001.
+ */
+static void expect_crop_composites_like_the_full_map(Main &bmain, const bool tiled)
+{
+  const int side = 1024;
+  const int crop_side = 512;
+  const float rect[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+  const int rect_min = 256;
+  const int rect_max = 768;
+
+  /* The reference: the same pattern laid in the rectangle of a full-size map, transparent outside
+   * it, the way an uncropped row would store it. */
+  Image *full = add_pattern_byte_map(
+      bmain,
+      tiled ? "CropFullTiled" : "CropFull",
+      side,
+      [&](uchar *p, const int x, const int y) {
+        if (x >= rect_min && x < rect_max && y >= rect_min && y < rect_max) {
+          curve_patch_pattern_texel(p, x, y);
+        }
+        else {
+          p[0] = p[1] = p[2] = p[3] = 0;
+        }
+      },
+      tiled);
+  ASSERT_NE(full, nullptr);
+  /* The cropped map: the rectangle's texels at the same resolution. */
+  Image *cropped = add_pattern_byte_map(
+      bmain,
+      tiled ? "CropPartTiled" : "CropPart",
+      crop_side,
+      [&](uchar *p, const int x, const int y) {
+        curve_patch_pattern_texel(p, rect_min + x, rect_min + y);
+      },
+      tiled);
+  ASSERT_NE(cropped, nullptr);
+
+  Material *full_ma = add_curve_patch_material(bmain, "CropFullMat", side, full, nullptr);
+  ASSERT_NE(full_ma, nullptr);
+  Material *cropped_ma = add_curve_patch_material(bmain, "CropPartMat", side, cropped, rect);
+  ASSERT_NE(cropped_ma, nullptr);
+
+  Vector<float> full_pixels;
+  Vector<float> cropped_pixels;
+  int full_width = 0;
+  int full_height = 0;
+  int cropped_width = 0;
+  int cropped_height = 0;
+  ASSERT_TRUE(render_channel(
+      *full_ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, full_pixels, full_width, full_height));
+  ASSERT_TRUE(render_channel(
+      *cropped_ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, cropped_pixels, cropped_width,
+      cropped_height));
+  ASSERT_EQ(full_width, side);
+  ASSERT_EQ(full_height, side);
+  ASSERT_EQ(cropped_width, full_width);
+  ASSERT_EQ(cropped_height, full_height);
+  /* Byte maps: one LSB is the tolerance the crop's resample may spend. */
+  float max_diff = 0.0f;
+  int64_t max_diff_index = 0;
+  for (const int64_t i : full_pixels.index_range()) {
+    const float diff = std::abs(cropped_pixels[i] - full_pixels[i]);
+    if (diff > max_diff) {
+      max_diff = diff;
+      max_diff_index = i;
+    }
+  }
+  EXPECT_LE(max_diff, 1.0f / 255.0f)
+      << "component " << max_diff_index << " differs between the cropped and the full map";
+
+  /* The description folds the crop into the row's mapping: `uv' = 2 * uv - 0.5` with a Clip wrap.
+   * The owner row's own mapping stays disabled. */
+  Vector<PaintMaterialCompositeImageLayer> layers;
+  ASSERT_TRUE(BKE_paint_layers_composite_image_layers(
+      *cropped_ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, layers));
+  ASSERT_EQ(layers.size(), 1);
+  EXPECT_FALSE(layers[0].mapping.enabled);
+  ASSERT_EQ(layers[0].content_corrections.size(), 1);
+  const PaintMaterialCompositeMapping &mapping = layers[0].content_corrections[0].mapping;
+  EXPECT_TRUE(mapping.enabled);
+  EXPECT_FALSE(mapping.projection.present);
+  EXPECT_NEAR(mapping.offset[0], -0.5f, 1e-6f);
+  EXPECT_NEAR(mapping.offset[1], -0.5f, 1e-6f);
+  EXPECT_NEAR(mapping.scale[0], 2.0f, 1e-6f);
+  EXPECT_NEAR(mapping.scale[1], 2.0f, 1e-6f);
+  EXPECT_FLOAT_EQ(mapping.rotation, 0.0f);
+  EXPECT_EQ(mapping.wrap, MA_PAINT_LAYER_MAPPING_WRAP_CLIP);
+  EXPECT_EQ(mapping.mirror_axes, 0);
+
+  /* Outside the rectangle the crop's Clip leaves no coverage: over a transparent bottom the
+   * composite's alpha is zero there and one inside. */
+  Vector<float> alpha_pixels(int64_t(cropped_width) * cropped_height * 4);
+  const float transparent_bottom[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  ASSERT_TRUE(BKE_paint_material_composite_eval_images_linear(
+      layers,
+      PaintMaterialCompositeLinearTarget::frame(alpha_pixels, cropped_width),
+      nullptr,
+      nullptr,
+      transparent_bottom));
+  for (const int y : IndexRange(cropped_height)) {
+    for (const int x : IndexRange(cropped_width)) {
+      const bool inside = x >= rect_min && x < rect_max && y >= rect_min && y < rect_max;
+      const float alpha = alpha_pixels[(int64_t(y) * cropped_width + x) * 4 + 3];
+      if (std::abs(alpha - (inside ? 1.0f : 0.0f)) > 1e-5f) {
+        ADD_FAILURE() << "texel " << x << "," << y << " alpha " << alpha;
+      }
+    }
+  }
+}
+
+TEST_F(PaintLayersTestBase, curve_patch_crop_composites_like_the_full_map)
+{
+  expect_crop_composites_like_the_full_map(*bmain, false);
+}
+
+/** The production shape: cropped and full maps are both tiled images holding only tile 1001. */
+TEST_F(PaintLayersTestBase, a_cropped_tiled_curve_patch_map_composites_like_the_full_tiled_map)
+{
+  expect_crop_composites_like_the_full_map(*bmain, true);
+}
+
+/** The content correction reading \a image in \a layers, or null. */
+static const PaintMaterialCompositeCorrection *correction_for_image(
+    const Vector<PaintMaterialCompositeImageLayer> &layers, const Image &image)
+{
+  for (const PaintMaterialCompositeImageLayer &layer : layers) {
+    for (const PaintMaterialCompositeCorrection &correction : layer.content_corrections) {
+      if (correction.image == &image) {
+        return &correction;
+      }
+    }
+  }
+  return nullptr;
+}
+
+/**
+ * A cropped Curve Patch row that also carries a UV transform effect reads its map uncropped in the
+ * composite, exactly as the generated graph builds it
+ * (#PaintLayersTreeBuilder::content_crop_mapping_add): the transform addresses the map through
+ * coordinates of its own, so the crop's rectangle no longer says where its pixels sit. The Add APIs
+ * give a Curve Patch effect no transform step, so the step is hung on the row directly -- the state
+ * the guard exists for.
+ */
+TEST_F(PaintLayersTestBase, a_transform_effect_on_a_cropped_curve_patch_row_disables_the_crop)
+{
+  const int side = 64;
+  const int crop_side = 32;
+  const float rect[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+
+  Image *patch = add_pattern_byte_map(
+      *bmain, "TransformPatch", crop_side, [](uchar *p, const int x, const int y) {
+        curve_patch_pattern_texel(p, 256 + x, 256 + y);
+      });
+  ASSERT_NE(patch, nullptr);
+  Material *ma = add_curve_patch_material(*bmain, "CropTransform", side, patch, rect);
+  ASSERT_NE(ma, nullptr);
+  MaterialPaintLayer *owner = static_cast<MaterialPaintLayer *>(ma->paint_layers.first);
+  ASSERT_NE(owner, nullptr);
+  MaterialPaintLayer *effect = static_cast<MaterialPaintLayer *>(owner->effects.first);
+  ASSERT_NE(effect, nullptr);
+  float stored[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, stored));
+
+  /* Without a transform step the crop is described. */
+  Vector<PaintMaterialCompositeImageLayer> layers;
+  ASSERT_TRUE(BKE_paint_layers_composite_image_layers(
+      *ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, layers));
+  const PaintMaterialCompositeCorrection *correction = correction_for_image(layers, *patch);
+  ASSERT_NE(correction, nullptr);
+  EXPECT_TRUE(correction->mapping.enabled);
+  EXPECT_FALSE(correction->mapping.projection.present);
+  EXPECT_FLOAT_EQ(correction->mapping.offset[0], -0.5f) << "the crop's mapping";
+
+  /* Hang the step on the effect row: the crop must be dropped, or the CPU would move the map where
+   * the graph does not. */
+  MaterialPaintLayer *mirror = BKE_paint_layers_filter_add(
+      *ma, owner, MA_PAINT_LAYER_FILTER_MIRROR, "Mirror");
+  ASSERT_NE(mirror, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_mapping_set_mirror(*ma, mirror, MA_PAINT_LAYER_MAPPING_MIRROR_U));
+  mirror->flag |= MA_PAINT_LAYER_ENABLED;
+  BLI_remlink(&owner->effects, mirror);
+  BLI_addtail(&effect->effects, mirror);
+  ASSERT_FALSE(BKE_paint_layers_active_uv_transform_effects(*ma, *effect).is_empty());
+
+  ASSERT_TRUE(BKE_paint_layers_composite_image_layers(
+      *ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, layers));
+  correction = correction_for_image(layers, *patch);
+  ASSERT_NE(correction, nullptr);
+  EXPECT_FALSE(correction->mapping.enabled) << "the composite refuses the crop, like the graph";
+  EXPECT_FALSE(correction->mapping.projection.present);
+  EXPECT_FLOAT_EQ(correction->mapping.offset[0], 0.0f) << "not the crop's -0.5";
+
+  /* Put the step back where the ownership walk frees it. */
+  BLI_remlink(&effect->effects, mirror);
+  BLI_addtail(&owner->effects, mirror);
 }
 
 }  // namespace blender::bke::tests

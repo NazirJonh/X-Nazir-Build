@@ -34,6 +34,7 @@
 #include "BKE_image.hh"
 #include "BKE_image_paint_selection.hh"
 #include "BKE_paint.hh"
+#include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_target.hh"
 #include "BKE_paint_types.hh"
 
@@ -790,7 +791,19 @@ static WrittenBounds blend_tile_region(const TileRegion &region,
 
 }  // namespace
 
-void image_curve_patch_raster_draw(bContext *C, ImageCurvePatchSession &session)
+bool image_curve_patch_target_is_crop_space(const Image *session_image, const Image &target)
+{
+  /* `session_image` is the row's reference map for a layer session (see
+   * #ImageCurvePatchSession::image); an anchor session paints the editor's own image and has no
+   * row, but the rule is the same and simply feeds a crop nobody takes. A production row map is a
+   * UDIM image with only tile 1001, which is crop space: its written bounds are still all inside
+   * that one tile. */
+  return session_image == &target && BKE_paint_layers_content_image_is_single_tile(target);
+}
+
+void image_curve_patch_raster_draw(bContext *C,
+                                   ImageCurvePatchSession &session,
+                                   WrittenBounds *r_written)
 {
   const Paint *paint = BKE_paint_get_active_from_context(C);
   const Brush *brush = paint ? BKE_paint_brush_for_read(paint) : nullptr;
@@ -992,6 +1005,11 @@ void image_curve_patch_raster_draw(bContext *C, ImageCurvePatchSession &session)
           BKE_image_mark_dirty(target.image, ibuf);
           BKE_image_partial_update_mark_region(target.image, &tile, ibuf, &written_region);
           patch_written = true;
+          if (r_written != nullptr &&
+              image_curve_patch_target_is_crop_space(session.image, *target.image))
+          {
+            r_written->merge(written);
+          }
         }
       }
 
@@ -1021,7 +1039,9 @@ void image_curve_patch_raster_draw(bContext *C, ImageCurvePatchSession &session)
 /** \name Final-Quality Draw
  * \{ */
 
-void image_curve_patch_raster_draw_final(bContext *C, ImageCurvePatchSession &session)
+void image_curve_patch_raster_draw_final(bContext *C,
+                                         ImageCurvePatchSession &session,
+                                         WrittenBounds *r_written)
 {
   session.frozen_patch_params.final_quality = true;
   /* A layer session resolves each item's parameters from its own frozen values, so the commit's
@@ -1029,7 +1049,7 @@ void image_curve_patch_raster_draw_final(bContext *C, ImageCurvePatchSession &se
    * session-level frozen params the rebuild copies from). */
   curve_patch_set_final_quality(session.doc, true);
   image_curve_patch_geometry_rebuild(C, session);
-  image_curve_patch_raster_draw(C, session);
+  image_curve_patch_raster_draw(C, session, r_written);
 }
 
 /* \} */

@@ -17,6 +17,8 @@
 
 #include "BKE_curve_patch.hh"
 
+#include "paint_image_written_bounds.hh"
+
 namespace blender {
 
 namespace ocio {
@@ -25,6 +27,7 @@ class ColorSpace;
 
 struct bContext;
 struct Brush;
+struct Image;
 struct Paint;
 
 namespace ed::sculpt_paint {
@@ -63,21 +66,38 @@ bke::CurvePatchParams image_curve_patch_params_resolve(ImageCurvePatchSession &s
  * Rasterize every patch's geometry into the canvas, in document order (a later patch composites
  * over an earlier one). Assumes the caller already restored tiles to the anchor state (spec §7.3)
  * -- this function reads FROM the tiles' original pixels, it does not restore them itself.
+ *
+ * When \a r_written is not null, the pixels the blend actually stored in the session's reference
+ * image are merged into it, in that image's own pixel space. That is the rectangle the commit
+ * crops a cropped Stack Layers row down to (#image_curve_patch_target_is_crop_space names the
+ * images whose bounds are in the row's crop space).
  */
-void image_curve_patch_raster_draw(bContext *C, ImageCurvePatchSession &session);
+void image_curve_patch_raster_draw(bContext *C,
+                                   ImageCurvePatchSession &session,
+                                   WrittenBounds *r_written = nullptr);
 
 /**
  * Commit-time draw: rebuild with `final_quality = true`, then draw. The caller is responsible for
  * restoring tiles to the anchor state before calling this and for closing the undo step after
- * (spec §10).
+ * (spec §10). \a r_written receives the written bounds exactly as in #image_curve_patch_raster_draw.
  */
-void image_curve_patch_raster_draw_final(bContext *C, ImageCurvePatchSession &session);
+void image_curve_patch_raster_draw_final(bContext *C,
+                                         ImageCurvePatchSession &session,
+                                         WrittenBounds *r_written = nullptr);
 
 /* \} */
 
 /* -------------------------------------------------------------------- */
 /** \name Pure helpers (exposed for unit testing -- spec §14.2, §14.3)
  * \{ */
+
+/**
+ * Whether \a target's written pixels describe the row's crop rectangle: only the session's
+ * reference image carries the row's map pixels, and only a single-tile (non-UDIM) map has one
+ * coordinate space -- a tiled map's written bounds are tile-local (see
+ * #curve_patch_layer_content_crop, which refuses a tiled row anyway).
+ */
+bool image_curve_patch_target_is_crop_space(const Image *session_image, const Image &target);
 
 /** UV -> pixel space of the reference tile (spec §4.1, §4.2). */
 float2 image_curve_patch_uv_to_ref_px(const float2 &uv,

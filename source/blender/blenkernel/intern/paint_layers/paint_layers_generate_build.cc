@@ -567,6 +567,83 @@ bool PaintLayersTreeBuilder::mapping_apply(bNodeTree &tree,
   return true;
 }
 
+bNode *PaintLayersTreeBuilder::content_crop_mapping_add(bNodeTree &tree,
+                                                       const MaterialPaintLayer &row,
+                                                       bNode &map,
+                                                       Vector<bNode *> &r_nodes)
+{
+  /* The crop composes the raw content UV with the rectangle the map was stored for. A projection
+   * or a transform effect addresses the map through coordinates of its own, so the rectangle no
+   * longer says where its pixels sit; those rows read their maps uncropped. */
+  if (BKE_paint_layers_projection_applies(ma_, row)) {
+    return nullptr;
+  }
+  if (!BKE_paint_layers_active_uv_transform_effects(ma_, row).is_empty()) {
+    return nullptr;
+  }
+  float rect[4];
+  if (!BKE_paint_layers_content_rect_get(ma_, row, rect)) {
+    return nullptr;
+  }
+  bNodeSocket *vector = socket_in(map, "Vector");
+  if (vector == nullptr) {
+    return nullptr;
+  }
+  bNode *mapping = bke::node_add_static_node(nullptr, tree, SH_NODE_MAPPING);
+  if (mapping == nullptr) {
+    return nullptr;
+  }
+  const auto fail = [&]() -> bNode * {
+    bke::node_remove_node(nullptr, tree, *mapping, true, false);
+    return nullptr;
+  };
+  bNodeSocket *mapping_vector = socket_in(*mapping, "Vector");
+  bNodeSocket *location = socket_in(*mapping, "Location");
+  bNodeSocket *scale = socket_in(*mapping, "Scale");
+  bNodeSocket *mapping_out = socket_out(*mapping, "Vector");
+  if (mapping_vector == nullptr || location == nullptr || scale == nullptr ||
+      mapping_out == nullptr || location->default_value == nullptr ||
+      scale->default_value == nullptr)
+  {
+    return fail();
+  }
+  const float size_x = rect[2] - rect[0];
+  const float size_y = rect[3] - rect[1];
+  if (!(size_x > 0.0f) || !(size_y > 0.0f)) {
+    return fail();
+  }
+  mapping->custom1 = NODE_MAPPING_TYPE_POINT;
+  auto *location_value = static_cast<bNodeSocketValueVector *>(location->default_value);
+  location_value->value[0] = -rect[0] / size_x;
+  location_value->value[1] = -rect[1] / size_y;
+  location_value->value[2] = 0.0f;
+  auto *scale_value = static_cast<bNodeSocketValueVector *>(scale->default_value);
+  scale_value->value[0] = 1.0f / size_x;
+  scale_value->value[1] = 1.0f / size_y;
+  scale_value->value[2] = 1.0f;
+  /* The crop composes the raw content UV. An unlinked Mapping Vector is not the UV but its
+   * constant (0,0,0), which would make every cropped map sample one fixed point, so the Mapping
+   * always reads the object's UV. */
+  bNode *coord = this->uv_coordinate_ensure(tree);
+  bNodeSocket *uv = (coord != nullptr) ? socket_out(*coord, "UV") : nullptr;
+  if (uv == nullptr) {
+    return fail();
+  }
+  bke::node_add_link(tree, *coord, *uv, *mapping, *mapping_vector);
+  bke::node_remove_socket_links(tree, *vector);
+  bNodeLink &crop_link = bke::node_add_link(tree, *mapping, *mapping_out, map, *vector);
+  if (crop_link.fromsock != mapping_out || crop_link.tosock != vector) {
+    bke::node_remove_link(&tree, crop_link);
+    return fail();
+  }
+  if (NodeTexImage *storage = static_cast<NodeTexImage *>(map.storage)) {
+    storage->extension = SHD_IMAGE_EXTENSION_CLIP;
+  }
+  grid_.place_extra(*mapping);
+  r_nodes.append(mapping);
+  return mapping;
+}
+
 /** A Math node of \a operation placed on the grid; null when it cannot be made. */
 static bNode *clip_math_add(bNodeTree &tree, layout::LayoutGrid &grid, const int operation)
 {
@@ -576,6 +653,75 @@ static bNode *clip_math_add(bNodeTree &tree, layout::LayoutGrid &grid, const int
     grid.place_extra(*node);
   }
   return node;
+}
+
+MapRead PaintLayersTreeBuilder::content_crop_apply(bNodeTree &tree,
+                                                   const MaterialPaintLayer &row,
+                                                   MapRead read,
+                                                   Vector<bNode *> &r_nodes)
+{
+  bNode *mapping = this->content_crop_mapping_add(tree, row, *read.node, r_nodes);
+  if (mapping == nullptr) {
+    return read;
+  }
+  bNodeSocket *mapping_out = socket_out(*mapping, "Vector");
+  if (mapping_out == nullptr) {
+    return read;
+  }
+  /* The crop's Mapping already scales the rectangle to the unit square, so the unit-square test
+   * over its output is exactly the stored rectangle. */
+  const NodeOutput inside = this->unit_inside_add(
+      tree, {mapping, mapping_out}, true, true, r_nodes);
+  if (inside.node == nullptr || inside.socket == nullptr || read.alpha.node == nullptr ||
+      read.alpha.socket == nullptr)
+  {
+    return read;
+  }
+
+  /* Alpha carries the row's coverage for a colour map, and the Normal channel's coverage too; a
+   * zero here drops every texel the crop removed. */
+  bNode *alpha_product = clip_math_add(tree, grid_, NODE_MATH_MULTIPLY);
+  bNodeSocket *alpha_a = (alpha_product != nullptr) ? socket_in(*alpha_product, "Value") : nullptr;
+  bNodeSocket *alpha_b = (alpha_product != nullptr) ? socket_in(*alpha_product, "Value_001") :
+                                                      nullptr;
+  bNodeSocket *alpha_out = (alpha_product != nullptr) ? socket_out(*alpha_product, "Value") :
+                                                        nullptr;
+  if (alpha_product != nullptr && alpha_a != nullptr && alpha_b != nullptr && alpha_out != nullptr) {
+    bke::node_add_link(tree, *read.alpha.node, *read.alpha.socket, *alpha_product, *alpha_a);
+    bke::node_add_link(tree, *inside.node, *inside.socket, *alpha_product, *alpha_b);
+    read.alpha = {alpha_product, alpha_out};
+    r_nodes.append(alpha_product);
+  }
+
+  /* The CPU resample writes zero RGBA outside a clipping read, and the tiled Image Texture's
+   * missing-tile fallback is the magenta (1,0,1,1). Mixing the colour to black by the same factor
+   * keeps the two paths equal; the alpha above is what actually removes the texel for a colour
+   * channel, the colour matters for the data channels that read it without alpha as coverage. */
+  bNode *mix = mix_node_add(tree, MA_RAMP_BLEND, 0.0f, 0.0f);
+  if (mix != nullptr) {
+    grid_.place_extra(*mix);
+    bNodeSocket *factor = socket_in(*mix, "Factor_Float");
+    bNodeSocket *a_color = socket_in(*mix, "A_Color");
+    bNodeSocket *b_color = socket_in(*mix, "B_Color");
+    bNodeSocket *result = socket_out(*mix, "Result_Color");
+    if (factor != nullptr && a_color != nullptr && b_color != nullptr && result != nullptr &&
+        read.color.node != nullptr && read.color.socket != nullptr)
+    {
+      /* The node's A_Color default is mid-grey; the mix must be toward transparent black instead,
+       * so the result is `color * inside` and matches the CPU's zero outside. */
+      if (a_color->default_value != nullptr) {
+        zero_v4(static_cast<bNodeSocketValueRGBA *>(a_color->default_value)->value);
+      }
+      bke::node_add_link(tree, *inside.node, *inside.socket, *mix, *factor);
+      bke::node_add_link(tree, *read.color.node, *read.color.socket, *mix, *b_color);
+      read.color = {mix, result};
+      r_nodes.append(mix);
+    }
+    else {
+      bke::node_remove_node(nullptr, tree, *mix, true, false);
+    }
+  }
+  return read;
 }
 
 NodeOutput PaintLayersTreeBuilder::mapping_clip_factor(bNodeTree &tree,
@@ -622,6 +768,18 @@ NodeOutput PaintLayersTreeBuilder::mapping_clip_inside_add(bNodeTree &tree,
   if (repeat_u && repeat_v) {
     return {};
   }
+  return this->unit_inside_add(tree, mapped, !repeat_u, !repeat_v, r_nodes);
+}
+
+NodeOutput PaintLayersTreeBuilder::unit_inside_add(bNodeTree &tree,
+                                                   const NodeOutput mapped,
+                                                   const bool clip_u,
+                                                   const bool clip_v,
+                                                   Vector<bNode *> &r_nodes)
+{
+  if (!clip_u && !clip_v) {
+    return {};
+  }
   /* An axis is inside the unit square exactly when `floor(a) == 0`; Compare with an epsilon of
    * one half reads that without a pair of range tests, the CPU's `0 <= a < 1`. Everything made
    * is kept apart until the factor is complete, so a failure leaves nothing behind. */
@@ -647,7 +805,7 @@ NodeOutput PaintLayersTreeBuilder::mapping_clip_inside_add(bNodeTree &tree,
   }
   grid_.place_extra(*separate);
   bke::node_add_link(tree, *mapping, *mapping_out, *separate, *separate_in);
-  const bool clipped[2] = {!repeat_u, !repeat_v};
+  const bool clipped[2] = {clip_u, clip_v};
   const char *axis_names[2] = {"X", "Y"};
   NodeOutput inside;
   for (const int axis : IndexRange(2)) {

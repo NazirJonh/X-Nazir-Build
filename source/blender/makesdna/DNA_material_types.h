@@ -1013,6 +1013,18 @@ enum eMaterialPaintLayerCurvePatchSpace {
 };
 
 /**
+ * #MaterialPaintLayerCurvePatch::content_flag: what the payload's stored maps actually are.
+ * Zero reads as "full-size maps", the state every file written before cropping existed has.
+ */
+enum eMaterialPaintLayerCurvePatchContentFlag {
+  /**
+   * #MaterialPaintLayerCurvePatch::content_rect is valid and every map of the row is cropped to
+   * it. The flag is cleared whenever the maps are expanded back to the full canvas.
+   */
+  MA_CURVE_PATCH_CONTENT_CROPPED = 1 << 0,
+};
+
+/**
  * The owned payload of a #MA_PAINT_LAYER_SOURCE_CURVE_PATCH row: the curve container and the
  * brush snapshot assigned to the row (null until a Paint Brush is assigned; the row is added
  * brush-less). 1:1 ownership (see the ownership contract in `paint_layer_dependencies`): on row
@@ -1034,8 +1046,21 @@ struct MaterialPaintLayerCurvePatch {
    * It trails #space until the space switch has converted the curves, so a repeated set of the
    * same value never converts twice. */
   int8_t stored_space = MA_CURVE_PATCH_SPACE_3D;
-  /* Pads the struct to a multiple of the pointer size, as every DNA struct must. */
+  /* Pads the single-byte field to the 4-byte alignment of the content rectangle below. */
   char _pad[3] = {};
+  /**
+   * The content rectangle in the UV space of the base UDIM tile (1001): min_u, min_v, max_u, max_v.
+   * Valid only while #content_flag has #MA_CURVE_PATCH_CONTENT_CROPPED; ignored otherwise, so a
+   * zeroed field reads as the full-size map every older file has.
+   */
+  float content_rect[4] = {};
+  /** #eMaterialPaintLayerCurvePatchContentFlag. */
+  int content_flag = 0;
+  /**
+   * The logical (material) side of the maps when the crop was recorded, used to convert the UV
+   * rectangle to pixels. Zero falls back to the material's current map size.
+   */
+  int content_map_size = 0;
 };
 
 /** #MaterialPaintLayer::kind_subtype of a #MA_PAINT_LAYER_SOURCE_ANCHOR_POINT row. */

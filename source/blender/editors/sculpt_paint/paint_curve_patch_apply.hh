@@ -17,6 +17,7 @@
  */
 
 #include "BLI_math_vector_types.hh"
+#include "BLI_rect.h"
 #include "BLI_span.hh"
 
 #include "paint_curve_patch_effect.hh"
@@ -129,6 +130,10 @@ enum class CurvePatchApplyStatus {
  *   session's cache object and session pointer are untouched, and the swap window holds no
  *   redraws, no events and no undo pushes (`record_undo == false`), so nothing of the live
  *   session reads the stand-in state.
+ *
+ * \param r_written_px: when non-null, receives the exclusive pixel rectangle the final re-stamp
+ * wrote on the canvas (empty `{0, 0, 0, 0}` when it wrote none or the effect writes no pixels).
+ * The passive re-stamp uses it to crop the row's expanded maps back down.
  */
 CurvePatchApplyStatus curve_patch_apply_with_status(const Scene &scene,
                                                     const Depsgraph &depsgraph,
@@ -140,7 +145,8 @@ CurvePatchApplyStatus curve_patch_apply_with_status(const Scene &scene,
                                                     CurvePatchEffectType effect_type,
                                                     const CurvePatchApplyInput &input,
                                                     ReportList *reports,
-                                                    bool record_undo = true);
+                                                    bool record_undo = true,
+                                                    rcti *r_written_px = nullptr);
 
 /**
  * Apply a Curve Patch to an object, without a modal editor and without a stroke.
@@ -188,5 +194,11 @@ bool curve_patch_apply(const Scene &scene,
  * resolves the control curve from a `PaintCurve`, freezes the brush's parameters and fills
  * #CurvePatchApplyInput with defaults derived from the curve itself. */
 void SCULPT_OT_curve_patch_apply(wmOperatorType *ot);
+
+/** Diagnostic: create a Curve Patch effect row on the active material, ensure its production
+ * (tiled) maps at the material canvas size, then crop them to a synthetic written rectangle and
+ * print the `[DEBUG-cpatch-mem]` lines. Used by the memory test script; no UI beyond the operator
+ * itself. Defined in `paint_curve_patch_apply.cc`. */
+void SCULPT_OT_curve_patch_mem_probe(wmOperatorType *ot);
 
 }  // namespace blender::ed::sculpt_paint

@@ -196,6 +196,30 @@ static void mapping_topology_hash_mix(uint64_t &hash,
 }
 
 /**
+ * Mix the stored content crop of a Curve Patch row into \a hash. A crop is structure: it inserts
+ * the crop Mapping and the outside-the-rectangle mask into every map read of the row, so a set or a
+ * clear must not keep a tree built without them. The flag, the rectangle and the logical side are
+ * the whole payload that decides those nodes; a stale flag is cleared by the sync before the tree
+ * is hashed, and hashing only a set flag keeps every uncropped row's hash unchanged.
+ */
+static void content_crop_topology_hash_mix(uint64_t &hash, const MaterialPaintLayer &row)
+{
+  if (row.source != MA_PAINT_LAYER_SOURCE_CURVE_PATCH || row.curve_patch == nullptr) {
+    return;
+  }
+  const MaterialPaintLayerCurvePatch &payload = *row.curve_patch;
+  if ((payload.content_flag & MA_CURVE_PATCH_CONTENT_CROPPED) == 0) {
+    return;
+  }
+  /* A version marker so a future change to the crop nodes moves every existing cropped row. */
+  hash = topology_hash_mix(hash, 0x43524F50u);
+  for (int i = 0; i < 4; i++) {
+    hash = topology_hash_mix(hash, std::bit_cast<uint32_t>(payload.content_rect[i]));
+  }
+  hash = topology_hash_mix(hash, uint64_t(uint32_t(payload.content_map_size)));
+}
+
+/**
  * Mix what a projection builds into \a hash: the space, the axis and the atlas layout pick the UV
  * math and the node count of the projected read, and the controller's name names the Texture
  * Coordinate. The frame values, blend and clip are value inputs the sync writes in place, so a
@@ -539,6 +563,7 @@ uint64_t paint_layers_layer_topology_hash(const Material &ma,
    * applies is structure. The same answer builds the interface, so the two cannot disagree. */
   mapping_topology_hash_mix(hash, ma, layer);
   projection_topology_hash_mix(hash, ma, layer);
+  content_crop_topology_hash_mix(hash, layer);
   /* A row inside an isolating folder is built in the isolated form, with sockets of its own. */
   hash = topology_hash_mix(hash, forms.lookup_default(&layer, {}).in_isolating_folder ? 1 : 0);
   /* A Pass Through folder builds no group, an isolating one does: the mode is structure, although
@@ -659,6 +684,7 @@ uint64_t paint_layers_layer_topology_hash(const Material &ma,
     hash = topology_hash_mix(hash, uint64_t(uint16_t(effect.kind_subtype)));
     mapping_topology_hash_mix(hash, ma, effect);
     projection_topology_hash_mix(hash, ma, effect);
+    content_crop_topology_hash_mix(hash, effect);
     gradient_payload_hash_mix(hash, effect);
     generator_topology_hash_mix(hash, effect);
     filter_payload_hash_mix(hash, effect);

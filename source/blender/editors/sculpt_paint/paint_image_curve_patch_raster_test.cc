@@ -6,7 +6,12 @@
 
 #include "paint_image_curve_patch_raster.hh"
 
+#include "BLI_listbase.h"
 #include "BLI_math_vector.hh"
+
+#include "BKE_paint_layers.hh"
+
+#include "DNA_image_types.h"
 
 namespace blender::ed::sculpt_paint::tests {
 
@@ -85,6 +90,46 @@ TEST(image_curve_patch_raster, blend_src_byte_is_straight_not_premultiplied)
   EXPECT_EQ(src[1], 255);
   EXPECT_EQ(src[2], 255);
   EXPECT_NEAR(int(src[3]), 128, 2); /* 0.5 * 255, uchar rounding tolerance. */
+}
+
+TEST(image_curve_patch_raster, crop_space_is_the_reference_single_tile_map)
+{
+  Image reference{};
+  reference.source = IMA_SRC_FILE;
+  Image other{};
+  other.source = IMA_SRC_FILE;
+
+  /* Only the session's reference image carries the row's map pixels; a second canvas of the same
+   * session (another channel map) is written at its own resolution and must not widen the crop
+   * rectangle. */
+  EXPECT_TRUE(image_curve_patch_target_is_crop_space(&reference, reference));
+  EXPECT_FALSE(image_curve_patch_target_is_crop_space(&reference, other))
+      << "not the reference map";
+
+  /* A production row map is a UDIM image holding only tile 1001; its written bounds are still all
+   * inside that tile, so it is crop space. A multi-tile map merges tile-local bounds and is not. */
+  Image tiled{};
+  tiled.source = IMA_SRC_TILED;
+  ImageTile base_tile{};
+  base_tile.tile_number = 1001;
+  BLI_addtail(&tiled.tiles, &base_tile);
+  EXPECT_TRUE(image_curve_patch_target_is_crop_space(&tiled, tiled));
+
+  ImageTile second_tile{};
+  second_tile.tile_number = 1002;
+  BLI_addtail(&tiled.tiles, &second_tile);
+  EXPECT_FALSE(image_curve_patch_target_is_crop_space(&tiled, tiled))
+      << "a multi-tile map has no single crop rectangle";
+
+  /* A tiled image whose only tile is not the base tile has no matching UV rectangle in 1001. */
+  Image off_base{};
+  off_base.source = IMA_SRC_TILED;
+  ImageTile off_base_tile{};
+  off_base_tile.tile_number = 1002;
+  BLI_addtail(&off_base.tiles, &off_base_tile);
+  EXPECT_FALSE(image_curve_patch_target_is_crop_space(&off_base, off_base));
+
+  EXPECT_FALSE(image_curve_patch_target_is_crop_space(nullptr, reference)) << "no reference map";
 }
 
 }  // namespace blender::ed::sculpt_paint::tests

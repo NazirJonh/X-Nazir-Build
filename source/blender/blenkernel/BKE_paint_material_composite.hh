@@ -1823,6 +1823,13 @@ uint64_t BKE_paint_material_composite_stack_hash(
  *                     a size the canvas no longer divides -- as the canvas itself. A Gradient
  *                     samples its line directly at the octave's own UVs, so a reduced composite is
  *                     the same formula at fewer texels, not a resample of one.
+ * \param budget_canvas: the largest canvas the caller's set of composites is made at, when it
+ *                     describes several channels of one material. The budget grows to hold one
+ *                     composite per channel at this size (see #composite_cache_enforce_budget);
+ *                     without it a channel whose own stack happens to be smaller -- a cropped
+ *                     Curve Patch row shrinks a scalar channel's map, for instance -- would lower
+ *                     the floor below what the set needs, and the set would evict itself every
+ *                     redraw. Zero means "the stack being requested is the canvas".
  * \param tile_number: the UDIM tile the composite is of. The layers describe their maps through it
  *                     (see the `tile_number` of #BKE_paint_layers_composite_image_layers), so the
  *                     caller compositing a canvas tile by tile gets an entry -- and a buffer -- per
@@ -1848,7 +1855,8 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
     FunctionRef<bool(Vector<PaintMaterialCompositeImageLayer> &)> full_layers = {},
     const int2 &output_size = int2(0),
     int tile_number = PAINT_TILE_NUMBER_AUTO,
-    bool float_output = false);
+    bool float_output = false,
+    const int2 &budget_canvas = int2(0));
 
 /**
  * Mark the whole composite of \a ma out of date, or of every material when \a ma is null.

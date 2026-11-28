@@ -23,6 +23,7 @@
 #pragma once
 
 #include "BLI_math_vector_types.hh"
+#include "BLI_rect.h"
 #include "BLI_uuid.h"
 #include "BLI_vector.hh"
 
@@ -34,6 +35,7 @@
 #include "paint_curve_patch_document.hh"
 #include "paint_curve_patch_live.hh"
 #include "paint_curve_patch_session.hh"
+#include "paint_image_written_bounds.hh"
 
 #include <memory>
 #include <optional>
@@ -48,6 +50,7 @@ struct Paint;
 struct PaintVector;
 struct bContext;
 struct Image;
+struct MaterialPaintLayer;
 struct MTex;
 struct ReportList;
 struct Scene;
@@ -251,6 +254,14 @@ struct ImageCurvePatchSession {
   Material *layer_material = nullptr;
   bUUID layer_row_marker = {};
   /**
+   * The entry crop state of the row (#image_curve_patch_content_entry): whether its maps were
+   * cropped when the session opened, and the stored rectangle in the expanded map's pixels. The
+   * commit crops the written pixels back down; the cancel crops back to \a layer_entry_content_px.
+   * Both are no-ops for a row that entered full, so storage only changes for a cropped row.
+   */
+  bool layer_content_was_cropped = false;
+  rcti layer_entry_content_px = {0, 0, 0, 0};
+  /**
    * The previous-brush restore of a layer session: the single path that puts the user's own
    * brush back on every exit (commit, cancel, refused invoke). Null for an anchor session.
    * The type is only completed in the .cc, which owns the destructor call.
@@ -315,6 +326,21 @@ ImageCurvePatchSession *image_curve_patch_session_begin_layer(bContext *C,
                                                               bool stamp_textures_disabled = false);
 
 /**
+ * Expand \a row's cropped maps to their full logical side before the session resets and stamps
+ * them, and capture the entry crop state the session remembers: \a r_was_cropped, and -- when it
+ * was cropped -- \a r_entry_px, the stored rectangle in the expanded map's pixels.
+ *
+ * The row must already have its channel maps (#ED_paint_layers_curve_patch_row_maps_ensure).
+ * Returns false when the row was cropped and could not be expanded: the caller must refuse the
+ * entry then, exactly like the 3D entry, because a full-UV stamp into cropped storage would land
+ * in the wrong place. An uncropped row is left exactly as it was.
+ */
+bool image_curve_patch_content_entry(Material &ma,
+                                     MaterialPaintLayer &row,
+                                     bool &r_was_cropped,
+                                     rcti &r_entry_px);
+
+/**
  * Whether a live 2D session edits the Curve Patch effect row identified by \a row_marker on
  * \a ma (see #ED_curve_patch_session_edits_row, which also consults the 3D sessions). False
  * without a live session, or for an anchor session.
@@ -332,13 +358,29 @@ bool image_curve_patch_session_solo(const ImageCurvePatchSession &session);
 
 /**
  * Commit: re-stamp at final quality, turn the session's captured tiles into a single undo history
- * entry, free the active paint stroke handle, drop the session.
+ * entry, free the active paint stroke handle, crop a cropped row back to the pixels the final
+ * re-stamp wrote, drop the session.
  */
 void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *session);
 
 /**
+ * The trailing half of #image_curve_patch_session_commit: capture the row's address and crop state
+ * off \a session, release it (which closes the layer brush restore and clears the active-session
+ * slot), and then crop the row back to \a written -- the pixels the final re-stamp stored. Split
+ * out because it is the part of the commit order that carries the undo contract ("crop after the
+ * session and its undo step are gone") and it touches no context, so a headless test can drive it.
+ *
+ * \a session is owned and freed by this call, whether or not it was the active session. \a written
+ * is read after the free and must outlive the call.
+ */
+void image_curve_patch_session_commit_epilogue(ImageCurvePatchSession *session,
+                                               const WrittenBounds &written,
+                                               bContext *C = nullptr);
+
+/**
  * Cancel: restore the canvas to its pre-anchor state from the session's own tiles, write no
- * history entry at all, free the active paint stroke handle, drop the session.
+ * history entry at all, crop a row that entered cropped back to its entry rectangle, free the
+ * active paint stroke handle, drop the session.
  */
 void image_curve_patch_session_cancel(bContext *C, ImageCurvePatchSession *session);
 

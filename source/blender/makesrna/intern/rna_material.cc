@@ -8288,7 +8288,8 @@ static void rna_def_material_paint_layer_text(BlenderRNA *brna)
                                "rna_MaterialPaintLayerText_font_size_set",
                                nullptr);
   RNA_def_property_range(prop, 0.05f, 4.0f);
-  RNA_def_property_float_default(prop, 1.0f);
+  /* The default (1.0) comes from the DNA field: a function-backed property must not set it a
+   * second time, or makesrna reports "set from DNA". The getter also maps a stored zero to 1.0. */
   RNA_def_property_ui_text(
       prop,
       "Font Size",

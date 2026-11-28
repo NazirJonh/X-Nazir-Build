@@ -1720,4 +1720,332 @@ TEST_F(PaintLayersTargetTest, internal_maps_mark_marks_only_maps_the_stack_owns)
   EXPECT_TRUE(BKE_paint_layers_image_is_internal(*canvas));
 }
 
+/* -------------------------------------------------------------------- */
+/** \name Cropped content buffer
+ * \{ */
+
+namespace {
+
+/** A generated image whose pixels record their own coordinate: R is x, G is y, B a constant, and
+ * alpha opaque. \a floatbuf picks the float buffer (a Height map) over the byte one. */
+Image *add_coordinate_image(Main &bmain, const char *name, const int side, const bool floatbuf)
+{
+  const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  Image *image = BKE_image_add_generated(
+      &bmain, side, side, name, 32, floatbuf, IMA_GENTYPE_BLANK, clear, false, true, false);
+  if (image == nullptr) {
+    return nullptr;
+  }
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+  if (ibuf == nullptr) {
+    return nullptr;
+  }
+  if (floatbuf) {
+    float *pixels = ibuf->float_data_for_write();
+    for (const int y : IndexRange(ibuf->y)) {
+      for (const int x : IndexRange(ibuf->x)) {
+        const int64_t i = (int64_t(y) * ibuf->x + x) * 4;
+        pixels[i + 0] = float(x);
+        pixels[i + 1] = float(y);
+        pixels[i + 2] = 0.25f;
+        pixels[i + 3] = 1.0f;
+      }
+    }
+  }
+  else {
+    uchar *pixels = ibuf->byte_data_for_write();
+    for (const int y : IndexRange(ibuf->y)) {
+      for (const int x : IndexRange(ibuf->x)) {
+        const int64_t i = (int64_t(y) * ibuf->x + x) * 4;
+        pixels[i + 0] = uchar(x);
+        pixels[i + 1] = uchar(y);
+        pixels[i + 2] = 128;
+        pixels[i + 3] = 255;
+      }
+    }
+  }
+  BKE_image_release_ibuf(image, ibuf, lock);
+  return image;
+}
+
+/** Read the byte pixel at (\a x, \a y) of \a image. */
+void read_byte_pixel(Image &image, const int x, const int y, uchar r_rgba[4])
+{
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(&image, nullptr, &lock);
+  ASSERT_NE(ibuf, nullptr);
+  const uchar *pixels = ibuf->byte_data();
+  ASSERT_NE(pixels, nullptr);
+  const int64_t i = (int64_t(y) * ibuf->x + x) * 4;
+  for (const int channel : IndexRange(4)) {
+    r_rgba[channel] = pixels[i + channel];
+  }
+  BKE_image_release_ibuf(&image, ibuf, lock);
+}
+
+/** Read the float pixel at (\a x, \a y) of \a image. */
+void read_float_pixel(Image &image, const int x, const int y, float r_rgba[4])
+{
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(&image, nullptr, &lock);
+  ASSERT_NE(ibuf, nullptr);
+  const float *pixels = ibuf->float_data();
+  ASSERT_NE(pixels, nullptr);
+  const int64_t i = (int64_t(y) * ibuf->x + x) * 4;
+  for (const int channel : IndexRange(4)) {
+    r_rgba[channel] = pixels[i + channel];
+  }
+  BKE_image_release_ibuf(&image, ibuf, lock);
+}
+
+}  // namespace
+
+TEST_F(PaintLayersTargetTest, content_image_resize_crops_and_expands_a_byte_map)
+{
+  const float4 clear{0.0f, 0.0f, 0.0f, 0.0f};
+  Image *image = add_coordinate_image(*bmain, "CropByte", 8, false);
+  ASSERT_NE(image, nullptr);
+
+  /* Crop the 4x4 area at (2,2) into a 4x4 buffer. */
+  ASSERT_TRUE(BKE_paint_layers_content_image_resize(
+      *image, int2(4, 4), int2(2, 2), int2(0, 0), int2(4, 4), clear));
+  int width = 0;
+  int height = 0;
+  BKE_image_get_size(image, nullptr, &width, &height);
+  EXPECT_EQ(width, 4);
+  EXPECT_EQ(height, 4);
+  for (const int y : IndexRange(4)) {
+    for (const int x : IndexRange(4)) {
+      uchar pixel[4];
+      read_byte_pixel(*image, x, y, pixel);
+      EXPECT_EQ(pixel[0], uchar(x + 2)) << "at " << x << ", " << y;
+      EXPECT_EQ(pixel[1], uchar(y + 2)) << "at " << x << ", " << y;
+      EXPECT_EQ(pixel[2], 128);
+      EXPECT_EQ(pixel[3], 255);
+    }
+  }
+
+  /* Expand it back into an 8x8 buffer at (2,2): the old pixels land where they were, the rest is
+   * the transparent fill. */
+  ASSERT_TRUE(BKE_paint_layers_content_image_resize(
+      *image, int2(8, 8), int2(0, 0), int2(2, 2), int2(4, 4), clear));
+  BKE_image_get_size(image, nullptr, &width, &height);
+  EXPECT_EQ(width, 8);
+  EXPECT_EQ(height, 8);
+  for (const int y : IndexRange(8)) {
+    for (const int x : IndexRange(8)) {
+      uchar pixel[4];
+      read_byte_pixel(*image, x, y, pixel);
+      if (x >= 2 && x < 6 && y >= 2 && y < 6) {
+        EXPECT_EQ(pixel[0], uchar(x)) << "at " << x << ", " << y;
+        EXPECT_EQ(pixel[1], uchar(y)) << "at " << x << ", " << y;
+        EXPECT_EQ(pixel[2], 128);
+        EXPECT_EQ(pixel[3], 255);
+      }
+      else {
+        EXPECT_EQ(pixel[0], 0) << "at " << x << ", " << y;
+        EXPECT_EQ(pixel[1], 0) << "at " << x << ", " << y;
+        EXPECT_EQ(pixel[2], 0) << "at " << x << ", " << y;
+        EXPECT_EQ(pixel[3], 0) << "at " << x << ", " << y;
+      }
+    }
+  }
+}
+
+TEST_F(PaintLayersTargetTest, content_image_resize_crops_and_expands_a_float_map)
+{
+  const float4 clear{0.0f, 0.0f, 0.0f, 0.0f};
+  Image *image = add_coordinate_image(*bmain, "CropHeight", 8, true);
+  ASSERT_NE(image, nullptr);
+
+  ASSERT_TRUE(BKE_paint_layers_content_image_resize(
+      *image, int2(4, 4), int2(2, 2), int2(0, 0), int2(4, 4), clear));
+  int width = 0;
+  int height = 0;
+  BKE_image_get_size(image, nullptr, &width, &height);
+  EXPECT_EQ(width, 4);
+  EXPECT_EQ(height, 4);
+  for (const int y : IndexRange(4)) {
+    for (const int x : IndexRange(4)) {
+      float pixel[4];
+      read_float_pixel(*image, x, y, pixel);
+      EXPECT_FLOAT_EQ(pixel[0], float(x + 2)) << "at " << x << ", " << y;
+      EXPECT_FLOAT_EQ(pixel[1], float(y + 2)) << "at " << x << ", " << y;
+      EXPECT_FLOAT_EQ(pixel[2], 0.25f);
+      EXPECT_FLOAT_EQ(pixel[3], 1.0f);
+    }
+  }
+
+  ASSERT_TRUE(BKE_paint_layers_content_image_resize(
+      *image, int2(8, 8), int2(0, 0), int2(2, 2), int2(4, 4), clear));
+  BKE_image_get_size(image, nullptr, &width, &height);
+  EXPECT_EQ(width, 8);
+  EXPECT_EQ(height, 8);
+  for (const int y : IndexRange(8)) {
+    for (const int x : IndexRange(8)) {
+      float pixel[4];
+      read_float_pixel(*image, x, y, pixel);
+      if (x >= 2 && x < 6 && y >= 2 && y < 6) {
+        EXPECT_FLOAT_EQ(pixel[0], float(x)) << "at " << x << ", " << y;
+        EXPECT_FLOAT_EQ(pixel[1], float(y)) << "at " << x << ", " << y;
+        EXPECT_FLOAT_EQ(pixel[2], 0.25f);
+        EXPECT_FLOAT_EQ(pixel[3], 1.0f);
+      }
+      else {
+        EXPECT_FLOAT_EQ(pixel[0], 0.0f) << "at " << x << ", " << y;
+        EXPECT_FLOAT_EQ(pixel[1], 0.0f) << "at " << x << ", " << y;
+        EXPECT_FLOAT_EQ(pixel[2], 0.0f) << "at " << x << ", " << y;
+        EXPECT_FLOAT_EQ(pixel[3], 0.0f) << "at " << x << ", " << y;
+      }
+    }
+  }
+}
+
+TEST_F(PaintLayersTargetTest, content_image_resize_clips_the_copy_to_both_buffers)
+{
+  const float4 clear{0.0f, 0.0f, 0.0f, 0.0f};
+  Image *image = add_coordinate_image(*bmain, "ClipByte", 8, false);
+  ASSERT_NE(image, nullptr);
+
+  /* A copy hanging over the top and right edges: only the 2x2 inside both buffers lands, at the
+   * destination position (2,2) of the 4x4 target. The source at (6,6) is (6,6), (7,6), (6,7),
+   * (7,7). */
+  ASSERT_TRUE(BKE_paint_layers_content_image_resize(
+      *image, int2(4, 4), int2(6, 6), int2(2, 2), int2(4, 4), clear));
+  uchar pixel[4];
+  read_byte_pixel(*image, 2, 2, pixel);
+  EXPECT_EQ(pixel[0], 6);
+  EXPECT_EQ(pixel[1], 6);
+  read_byte_pixel(*image, 3, 3, pixel);
+  EXPECT_EQ(pixel[0], 7);
+  EXPECT_EQ(pixel[1], 7);
+  read_byte_pixel(*image, 0, 0, pixel);
+  EXPECT_EQ(pixel[3], 0);
+}
+
+TEST_F(PaintLayersTargetTest, content_maps_resize_covers_every_channel_map_of_the_row)
+{
+  const float4 clear{0.0f, 0.0f, 0.0f, 0.0f};
+  MaterialPaintLayer *layer = add_active_row("L");
+  ASSERT_NE(BKE_paint_layers_channel_add(*ma, layer, PAINT_MATERIAL_CHANNEL_BASE_COLOR), nullptr);
+  ASSERT_NE(BKE_paint_layers_channel_add(*ma, layer, PAINT_MATERIAL_CHANNEL_ROUGHNESS), nullptr);
+  Image *base = add_coordinate_image(*bmain, "BaseMap", 8, false);
+  Image *rough = add_coordinate_image(*bmain, "RoughMap", 8, false);
+  ASSERT_NE(base, nullptr);
+  ASSERT_NE(rough, nullptr);
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*ma, layer, PAINT_MATERIAL_CHANNEL_BASE_COLOR, base));
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*ma, layer, PAINT_MATERIAL_CHANNEL_ROUGHNESS, rough));
+
+  /* The disabled record keeps its map, so it takes part in the storage change too. */
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_enabled(*ma, layer, PAINT_MATERIAL_CHANNEL_ROUGHNESS, false));
+
+  ASSERT_TRUE(BKE_paint_layers_content_maps_resize(
+      *ma, *layer, int2(4, 4), int2(2, 2), int2(0, 0), int2(4, 4), clear));
+
+  for (Image *map : {base, rough}) {
+    int width = 0;
+    int height = 0;
+    BKE_image_get_size(map, nullptr, &width, &height);
+    EXPECT_EQ(width, 4);
+    EXPECT_EQ(height, 4);
+    uchar pixel[4];
+    read_byte_pixel(*map, 0, 0, pixel);
+    EXPECT_EQ(pixel[0], 2);
+    EXPECT_EQ(pixel[1], 2);
+    read_byte_pixel(*map, 3, 3, pixel);
+    EXPECT_EQ(pixel[0], 5);
+    EXPECT_EQ(pixel[1], 5);
+  }
+
+  /* A row with no maps at all has nothing to do. */
+  MaterialPaintLayer *bare = add_active_row("Bare");
+  EXPECT_TRUE(BKE_paint_layers_content_maps_resize(
+      *ma, *bare, int2(4, 4), int2(0, 0), int2(0, 0), int2(4, 4), clear));
+}
+
+TEST_F(PaintLayersTargetTest, content_image_resize_accepts_a_single_tile_tiled_map)
+{
+  const float4 clear{0.0f, 0.0f, 0.0f, 0.0f};
+  /* The shape every production Curve Patch map has: a UDIM image holding only tile 1001. */
+  Image *image = add_gray_mask("TiledCrop", 8, 128, /*tiled=*/true);
+  ASSERT_NE(image, nullptr);
+  ASSERT_EQ(image->source, IMA_SRC_TILED);
+  ASSERT_EQ(BLI_listbase_count(&image->tiles), 1);
+  ASSERT_TRUE(BKE_paint_layers_content_image_is_single_tile(*image));
+
+  ASSERT_TRUE(BKE_paint_layers_content_image_resize(
+      *image, int2(4, 4), int2(2, 2), int2(0, 0), int2(4, 4), clear));
+
+  int width = 0;
+  int height = 0;
+  BKE_image_get_size(image, nullptr, &width, &height);
+  EXPECT_EQ(width, 4);
+  EXPECT_EQ(height, 4);
+  ImageTile *tile = BKE_image_get_tile(image, 1001);
+  ASSERT_NE(tile, nullptr);
+  EXPECT_EQ(tile->gen_x, 4);
+  EXPECT_EQ(tile->gen_y, 4);
+  uchar pixel[4];
+  read_byte_pixel(*image, 0, 0, pixel);
+  EXPECT_EQ(pixel[0], 128);
+  EXPECT_EQ(pixel[3], 255);
+
+  /* Expanding writes the fill outside the copied rectangle, still inside the same tile. */
+  ASSERT_TRUE(BKE_paint_layers_content_image_resize(
+      *image, int2(8, 8), int2(0, 0), int2(2, 2), int2(4, 4), clear));
+  BKE_image_get_size(image, nullptr, &width, &height);
+  EXPECT_EQ(width, 8);
+  EXPECT_EQ(height, 8);
+  EXPECT_EQ(tile->gen_x, 8);
+  EXPECT_EQ(tile->gen_y, 8);
+  read_byte_pixel(*image, 0, 0, pixel);
+  EXPECT_EQ(pixel[3], 0);
+  read_byte_pixel(*image, 2, 2, pixel);
+  EXPECT_EQ(pixel[0], 128);
+  EXPECT_EQ(pixel[3], 255);
+}
+
+TEST_F(PaintLayersTargetTest, content_maps_resize_validates_every_map_before_touching_any)
+{
+  const float4 clear{0.0f, 0.0f, 0.0f, 0.0f};
+  MaterialPaintLayer *layer = add_active_row("L");
+  ASSERT_NE(BKE_paint_layers_channel_add(*ma, layer, PAINT_MATERIAL_CHANNEL_BASE_COLOR), nullptr);
+  ASSERT_NE(BKE_paint_layers_channel_add(*ma, layer, PAINT_MATERIAL_CHANNEL_ROUGHNESS), nullptr);
+  Image *base = add_coordinate_image(*bmain, "BaseMap", 8, false);
+  /* A multi-tile map has no one buffer to swap, so the row is refused before anything changes. */
+  Image *tiled = add_gray_mask("TiledMap", 8, 128, /*tiled=*/true);
+  ASSERT_NE(base, nullptr);
+  ASSERT_NE(tiled, nullptr);
+  ASSERT_NE(BKE_image_add_tile(tiled, 1002, nullptr), nullptr);
+  ASSERT_FALSE(BKE_paint_layers_content_image_is_single_tile(*tiled));
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*ma, layer, PAINT_MATERIAL_CHANNEL_BASE_COLOR, base));
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*ma, layer, PAINT_MATERIAL_CHANNEL_ROUGHNESS, tiled));
+
+  EXPECT_FALSE(BKE_paint_layers_content_maps_resize(
+      *ma, *layer, int2(4, 4), int2(2, 2), int2(0, 0), int2(4, 4), clear));
+
+  int width = 0;
+  int height = 0;
+  BKE_image_get_size(base, nullptr, &width, &height);
+  EXPECT_EQ(width, 8);
+  EXPECT_EQ(height, 8);
+
+  /* Invalid arguments are refused the same way, and a negative copy side is not a copy at all. */
+  EXPECT_FALSE(BKE_paint_layers_content_maps_resize(
+      *ma, *layer, int2(0, 4), int2(0, 0), int2(0, 0), int2(4, 4), clear));
+  EXPECT_FALSE(BKE_paint_layers_content_maps_resize(
+      *ma, *layer, int2(4, 4), int2(0, 0), int2(0, 0), int2(-1, 4), clear));
+  BKE_image_get_size(base, nullptr, &width, &height);
+  EXPECT_EQ(width, 8);
+  EXPECT_EQ(height, 8);
+}
+
+/** \} */
+
 }  // namespace blender::bke::tests

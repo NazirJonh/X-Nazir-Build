@@ -26,11 +26,13 @@
 #include "BKE_paint_material_composite.hh"
 
 #include "paint_layers/paint_layers_kind.hh"
+#include "paint_material_cache_common.hh"
 
 #include "BLI_listbase_iterator.hh"
 #include "BLI_math_color.h"
 #include "BLI_math_vector.h"
 #include "BLI_math_vector_types.hh"
+#include "BLI_memory_utils.hh"
 #include "BLI_rect.h"
 #include "BLI_uuid.h"
 
@@ -1561,6 +1563,68 @@ TEST_F(PaintMaterialCompositeStackTest, cache_reuses_the_buffer_across_calls)
   ImBuf *third = BKE_paint_material_composite_cache_ensure(
       *ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, layers, hash);
   EXPECT_EQ(first, third);
+}
+
+TEST_F(PaintMaterialCompositeStackTest, cache_budget_covers_the_sets_largest_canvas)
+{
+  /* A cropped Curve Patch row can leave the Base Color stack at the canvas size while a scalar
+   * channel's stack is the cropped map's size. The cache's budget floor is one composite per
+   * channel of the set being gathered, so it has to be raised with the gather's canvas, not with
+   * whichever channel is being requested: with the smaller size it would evict the large entry on
+   * the next channel's pass, and the Combined preview would recompute the whole 4K Base Color
+   * composite on every redraw. */
+  Material *ma = add_material_with_principled("Mat");
+
+  const auto constant_stack = [](const int side) {
+    Vector<PaintMaterialCompositeImageLayer> layers;
+    PaintMaterialCompositeImageLayer layer;
+    layer.has_constant_color = true;
+    layer.constant_color[0] = 0.5f;
+    layer.constant_color[1] = 0.5f;
+    layer.constant_color[2] = 0.5f;
+    layer.constant_color[3] = 1.0f;
+    layer.empty_base_size = side;
+    layers.append(layer);
+    return layers;
+  };
+
+  constexpr int big_side = 1024;
+  constexpr int small_side = 128;
+  const Vector<PaintMaterialCompositeImageLayer> big_layers = constant_stack(big_side);
+  const Vector<PaintMaterialCompositeImageLayer> small_layers = constant_stack(small_side);
+  const int2 budget_canvas(big_side);
+
+  const int64_t budget_before = bke::paint_material_cache::composite_cache_get_budget();
+  /* A failed ASSERT must not leave the global budget small for every later test in this binary. */
+  BLI_SCOPED_DEFER([&] { bke::paint_material_cache::composite_cache_set_budget(budget_before); });
+  /* Small enough that the big composite alone overflows it: the per-gather floor the fix adds is
+   * what has to keep the set resident. */
+  bke::paint_material_cache::composite_cache_set_budget(int64_t(1) << 20);
+
+  const auto ensure = [&](const int channel,
+                          const Vector<PaintMaterialCompositeImageLayer> &layers) {
+    return BKE_paint_material_composite_cache_ensure(*ma,
+                                                     channel,
+                                                     layers,
+                                                     BKE_paint_material_composite_stack_hash(layers),
+                                                     nullptr,
+                                                     nullptr,
+                                                     nullptr,
+                                                     nullptr,
+                                                     int2(0),
+                                                     PAINT_TILE_NUMBER_BASE,
+                                                     false,
+                                                     budget_canvas);
+  };
+
+  ASSERT_NE(ensure(PAINT_MATERIAL_CHANNEL_BASE_COLOR, big_layers), nullptr);
+  ASSERT_TRUE(
+      BKE_paint_material_composite_cache_contains(*ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, false));
+
+  /* The scalar channel's own stack is small; its pass must not evict the large colour entry. */
+  ASSERT_NE(ensure(PAINT_MATERIAL_CHANNEL_ROUGHNESS, small_layers), nullptr);
+  EXPECT_TRUE(
+      BKE_paint_material_composite_cache_contains(*ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, false));
 }
 
 TEST_F(PaintMaterialCompositeStackTest, freeing_the_material_drops_its_composite)

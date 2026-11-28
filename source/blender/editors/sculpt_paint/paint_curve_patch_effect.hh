@@ -36,6 +36,7 @@
 
 #include "BLI_assert.h"
 #include "BLI_index_mask.hh"
+#include "BLI_rect.h"
 
 #include "paint_curve_patch_profile.hh"
 
@@ -150,6 +151,21 @@ class CurvePatchEffect {
    * The viewport flush that used to live here is issued by the session instead -- see
    * #update_type. */
   virtual void end_restamp(CurvePatchTargetState &target) = 0;
+
+  /**
+   * The pixel rectangle the last re-stamp wrote on this effect's canvas, in the map's own pixel
+   * coordinates, or false when this effect writes no image pixels or the last re-stamp wrote none.
+   *
+   * The Cropped row canvas lifecycle reads this after the commit re-stamp to decide the crop: it
+   * is the union over every channel and every symmetry pass of the CURRENT re-stamp, including the
+   * bleed texels the seam fix writes outside the patch, in the exclusive convention the
+   * partial-update log uses (`[xmin, xmax) x [ymin, ymax)`). Effects that write no image leave the
+   * default false.
+   */
+  virtual bool written_pixel_rect(rcti & /*r_rect*/) const
+  {
+    return false;
+  }
 
   /**
    * Whether committing this target has anything to store into the shared sculpt undo step (see

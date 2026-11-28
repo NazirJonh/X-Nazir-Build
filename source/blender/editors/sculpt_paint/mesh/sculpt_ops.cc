@@ -2367,6 +2367,7 @@ void operatormacros_sculpt()
     WM_operatortype_macro_define(ot, "SCULPT_OT_selection_enter_sculpt_mode");
   }
   WM_operatortype_append(SCULPT_OT_curve_patch_apply);
+  WM_operatortype_append(SCULPT_OT_curve_patch_mem_probe);
   WM_operatortype_append(SCULPT_OT_curve_patch_edit);
   WM_operatortype_append(SCULPT_OT_curve_patch_edit_confirm);
   WM_operatortype_append(SCULPT_OT_paint_shape_session_confirm);

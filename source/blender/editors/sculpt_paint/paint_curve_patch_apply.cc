@@ -25,11 +25,13 @@
 #include "BKE_global.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
+#include "BKE_material.hh"
 #include "BKE_mesh.hh"
 #include "BKE_object.hh"
 #include "BKE_object_types.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_bvh.hh"
+#include "BKE_paint_layers.hh"
 #include "BKE_paint_types.hh"
 #include "BKE_report.hh"
 
@@ -37,6 +39,7 @@
 #include "BLI_listbase.h"
 #include "BLI_math_vector.hh"
 #include "BLI_rand.hh"
+#include "BLI_rect.h"
 #include "BLI_span.hh"
 #include "BLI_vector.hh"
 
@@ -206,7 +209,8 @@ CurvePatchApplyStatus curve_patch_apply_with_status(
     const CurvePatchEffectType effect_type,
     const CurvePatchApplyInput &input,
     ReportList *reports,
-    const bool record_undo)
+    const bool record_undo,
+    rcti *r_written_px)
 {
   BLI_assert(control_curves.size() == params.size());
   /* The passive re-stamp's exact shape, and nothing else: it never opens an undo step and only
@@ -422,6 +426,15 @@ CurvePatchApplyStatus curve_patch_apply_with_status(
   const bool applied = session->has_valid_target();
   if (applied) {
     curve_patch_finish_commit(scene, depsgraph, *session);
+  }
+
+  /* The session owns the only effect that knows what its final re-stamp wrote, so read the
+   * rectangle before the teardown below. An empty result is explicit rather than left untouched:
+   * the caller must never act on a rectangle it did not receive. */
+  if (r_written_px != nullptr) {
+    if (!session->has_primary_effect() || !session->effect().written_pixel_rect(*r_written_px)) {
+      *r_written_px = rcti{0, 0, 0, 0};
+    }
   }
 
   /* Cache first, then the session -- the order #curve_patch_commit_on_session_end established, and
@@ -763,6 +776,69 @@ void SCULPT_OT_curve_patch_apply(wmOperatorType *ot)
                   "Stamp a patch along every spline of the paint curve instead of a single one. "
                   "Overlapping patches blend through the same accumulator symmetry passes use, so "
                   "they average rather than stack");
+}
+
+/* -------------------------------------------------------------------- */
+/** \name Memory Probe (diagnostic)
+ *
+ * Builds the production shape a Curve Patch row has when it is painted -- a tiled map with only
+ * the base tile 1001, created by the same #ED_paint_layers_curve_patch_row_maps_ensure the
+ * interactive entry runs -- and then runs the real crop on a synthetic written rectangle. The
+ * `[DEBUG-cpatch-mem]` lines this prints are the evidence the memory test reads; without a session
+ * there is no other writer to produce them in a background run.
+ * \{ */
+
+static bool curve_patch_mem_probe_poll(bContext *C)
+{
+  Object *ob = CTX_data_active_object(C);
+  return ob != nullptr && ob->type == OB_MESH;
+}
+
+static wmOperatorStatus curve_patch_mem_probe_exec(bContext *C, wmOperator * /*op*/)
+{
+  Main &bmain = *CTX_data_main(C);
+  Object *ob = CTX_data_active_object(C);
+  if (ob == nullptr || ob->type != OB_MESH) {
+    return OPERATOR_CANCELLED;
+  }
+  const short slot = ob->actcol > 0 ? ob->actcol : 1;
+  Material *ma = BKE_object_material_get(ob, slot);
+  if (ma == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+
+  /* A plain Paint row owns the effect, exactly as the Outliner's Add does. */
+  MaterialPaintLayer *row = BKE_paint_layers_add(
+      *ma, "Memory Probe Row", nullptr, PaintLayerPlace::Above);
+  if (row == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+  MaterialPaintLayer *effect = BKE_paint_layers_curve_patch_effect_add(
+      *ma, row, "Curve Patch Memory Probe", bmain);
+  if (effect == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+  if (!ED_paint_layers_curve_patch_row_maps_ensure(*C, *ma, *effect)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  const int map_side = ma->paint_layers_image_size > 0 ? int(ma->paint_layers_image_size) : 4096;
+  rcti written;
+  BLI_rcti_init(&written, map_side / 4, map_side / 2, map_side / 4, map_side / 2);
+  curve_patch_layer_content_crop(*ma, *effect, written);
+  return OPERATOR_FINISHED;
+}
+
+void SCULPT_OT_curve_patch_mem_probe(wmOperatorType *ot)
+{
+  ot->name = "Curve Patch Memory Probe";
+  ot->description =
+      "Diagnostic: build a Curve Patch row's production maps and crop them to a synthetic rectangle";
+  ot->idname = "SCULPT_OT_curve_patch_mem_probe";
+
+  ot->exec = curve_patch_mem_probe_exec;
+  ot->poll = curve_patch_mem_probe_poll;
+  ot->flag = OPTYPE_REGISTER;
 }
 
 /** \} */

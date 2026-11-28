@@ -286,6 +286,8 @@ set(SRC
   intern/paint_layers/paint_layers_hash_intern.hh
   intern/paint_layers/paint_layers_copy.cc
   intern/paint_layers/paint_layers_convert.cc
+  intern/paint_layers/paint_layers_content_rect.cc
+  intern/paint_layers/paint_layers_content_image.cc
   intern/paint_layers/paint_layers_blend_tier.cc
   intern/paint_layers/paint_layers_kind.cc
   intern/paint_layers/paint_layers_kind_dynamic.cc
@@ -488,6 +490,7 @@ set(SRC
   BKE_constraint.h
   BKE_context.hh
   BKE_cpp_types.hh
+  BKE_cpatch_perf.hh
   BKE_crazyspace.hh
   BKE_cryptomatte.h
   BKE_cryptomatte.hh

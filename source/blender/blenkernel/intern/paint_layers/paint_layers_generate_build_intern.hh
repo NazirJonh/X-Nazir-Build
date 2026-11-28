@@ -793,6 +793,48 @@ class PaintLayersTreeBuilder {
                      Vector<bNode *> &r_nodes);
 
   /**
+   * Place the cropped content maps of \a row in the UV space the rectangle was cut from: a `Point`
+   * Mapping with `location = -rect.min / rect.size` and `scale = 1 / rect.size`, fed by the
+   * object's UV (#uv_coordinate_ensure) and read by \a map, which is then set to Clip. The crop
+   * composes the raw content UV, so it is refused while \a row projects or has active UV transform
+   * effects; a row without a valid crop (#BKE_paint_layers_content_rect_get) gets nothing.
+   *
+   * \return the Mapping node, or null when no crop applies or a node cannot be made. \a map is left
+   * untouched on failure, and a Mapping this call made joins \a r_nodes so the caller's rollback
+   * removes it.
+   */
+  bNode *content_crop_mapping_add(bNodeTree &tree,
+                                  const MaterialPaintLayer &row,
+                                  bNode &map,
+                                  Vector<bNode *> &r_nodes);
+
+  /**
+   * Read \a read through the crop of \a row: #content_crop_mapping_add places the stored map in
+   * its UV rectangle, and the part of the map outside that rectangle is then made truly
+   * transparent and black. The image's Clip extension alone is not enough for the production
+   * tiled map: a tiled Image Texture addresses another UDIM tile outside the unit square, and a
+   * missing tile samples the magenta missing-data colour (the GPU's `node_tex_tile_linear`).
+   * Multiplying the map's Alpha by the crop's inside-the-unit-square factor drops those texels
+   * from the row's coverage, and mixing the colour toward black by the same factor makes the
+   * shading match the CPU resample, which writes zero RGBA outside a clipping read.
+   *
+   * The change is not transactional: when the mask cannot be completed after the crop Mapping was
+   * placed, the Mapping (and its Clip extension) stays on the map, and a successfully built Alpha
+   * product may stay while the colour Mix failed. Only #content_crop_mapping_add returning null
+   * leaves \a read fully unchanged. Nodes made are appended to \a r_nodes.
+   *
+   * Note for future readers of the map's Alpha: for a cropped row \a read.color.node is the Mix
+   * node, which has no Alpha output. Any consumer that needs the map's alpha must read \a
+   * read.alpha, not `socket_out(read.color.node, "Alpha")`. No Curve Patch path reaches such a
+   * consumer today (#map_encoding_nodes_add's glossiness-alpha encoding is unreachable for these
+   * rows), but the rule holds.
+   */
+  MapRead content_crop_apply(bNodeTree &tree,
+                             const MaterialPaintLayer &row,
+                             MapRead read,
+                             Vector<bNode *> &r_nodes);
+
+  /**
    * The UV \a row's own content reads start from: the chains of its transform effects, first in
    * the list closest to the texture coordinate. The one place that order is written, so a map read
    * and the clip factor and the Normal remap of the same row cannot disagree. An effect whose
@@ -921,6 +963,19 @@ class PaintLayersTreeBuilder {
                                      const MaterialPaintLayer &row,
                                      NodeOutput mapped,
                                      Vector<bNode *> &r_nodes);
+
+  /**
+   * The 0/1 test of \a mapped against the unit square on the axes \a clip_u / \a clip_v request:
+   * one when the coordinate lies in `[0, 1)` on every requested axis, zero outside. The shared
+   * primitive of #mapping_clip_inside_add (the row's UV clip) and #content_crop_apply (the crop
+   * rectangle's own clip). Empty when neither axis is requested or a node cannot be made; the
+   * nodes made are appended to \a r_nodes.
+   */
+  NodeOutput unit_inside_add(bNodeTree &tree,
+                             NodeOutput mapped,
+                             bool clip_u,
+                             bool clip_v,
+                             Vector<bNode *> &r_nodes);
 
   /**
    * Remove \a nodes from \a tree, forgetting any row Mapping among them. A Mapping made by an

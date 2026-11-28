@@ -45,6 +45,7 @@
 #include "BLI_uuid.h"
 #include "BLI_vector.hh"
 
+#include "BKE_cpatch_perf.hh"
 #include "BKE_image.hh"
 #include "BKE_idprop.hh"
 #include "BKE_main.hh"
@@ -222,6 +223,65 @@ static void composite_projection_describe(const Material &ma,
 }
 
 /**
+ * Place the cropped content maps of \a row in the UV space the rectangle was cut from: the same
+ * `Point` Mapping the generated graph inserts (see
+ * #PaintLayersTreeBuilder::content_crop_mapping_add), folded into the evaluator's affine. The map
+ * is read at `uv' = uv / rect.size - rect.min / rect.size` -- a `location = -rect.min / rect.size`,
+ * `scale = 1 / rect.size`, rotation-free Mapping -- and clips outside the rectangle, so the texels
+ * the crop dropped leave the coverage.
+ *
+ * The crop composes the raw content UV. A projection or a transform effect addresses the map
+ * through coordinates of its own, so the rectangle no longer says where its pixels sit; such a row
+ * reads its map uncropped, the guard the graph applies. A row with no valid rectangle (a mask item,
+ * an ordinary layer, a user mapping that remaps) gets nothing.
+ *
+ * \a describe_only says this call is the per-draw description, which may trust the stored rectangle
+ * without acquiring the maps (#BKE_paint_layers_content_rect_get_unchecked). Every real composite
+ * or sampling call passes false and uses the checked #BKE_paint_layers_content_rect_get, so a
+ * stale payload reads as full-size exactly as the generated graph's checked build does.
+ */
+static void composite_content_crop_describe(const Material &ma,
+                                            const MaterialPaintLayer &row,
+                                            PaintMaterialCompositeMapping &out,
+                                            const bool describe_only)
+{
+  if (out.projection.present) {
+    return;
+  }
+  /* A transform effect addresses the map through coordinates of its own, exactly like a projection:
+   * the rectangle no longer says where its pixels sit. The generated graph refuses the crop for
+   * the same row (#PaintLayersTreeBuilder::content_crop_mapping_add), so both paths read it
+   * uncropped. */
+  if (!BKE_paint_layers_active_uv_transform_effects(ma, row).is_empty()) {
+    return;
+  }
+  float rect[4];
+  /* The per-draw description may skip validation: the sync hook clears a stale payload on its own
+   * events. A real composite must use the checked read the generated graph uses, or a stale
+   * payload would crop the CPU side while the graph still reads the full map. */
+  const bool crop = describe_only ? BKE_paint_layers_content_rect_get_unchecked(ma, row, rect) :
+                                    BKE_paint_layers_content_rect_get(ma, row, rect);
+  if (!crop) {
+    return;
+  }
+  const float size_x = rect[2] - rect[0];
+  const float size_y = rect[3] - rect[1];
+  if (!(size_x > 0.0f) || !(size_y > 0.0f)) {
+    return;
+  }
+  out.enabled = true;
+  out.offset[0] = -rect[0] / size_x;
+  out.offset[1] = -rect[1] / size_y;
+  out.scale[0] = 1.0f / size_x;
+  out.scale[1] = 1.0f / size_y;
+  out.rotation = 0.0f;
+  out.wrap = MA_PAINT_LAYER_MAPPING_WRAP_CLIP;
+  out.mirror_axes = 0;
+  /* The crop is a move of the read point alone: the tangent-space flag stays what the row's own
+   * mapping made it. */
+}
+
+/**
  * Describe \a row's projection and UV mapping to the evaluator for the map it reads in \a channel.
  * A space that does not apply is left disabled, so the evaluator reads the map as it is. A
  * projection takes precedence over the UV adjust; the bake applies both in the same order as the
@@ -233,25 +293,29 @@ static void composite_mapping_describe(const Material &ma,
                                        PaintMaterialCompositeMapping &out,
                                        const int tile_number,
                                        PaintLayerSurfaceRef painted_object,
-                                       const Image *source_image = nullptr)
+                                       const Image *source_image = nullptr,
+                                       const bool describe_only = false)
 {
   composite_projection_describe(ma, row, tile_number, source_image, painted_object, out.projection);
   /* The wrap is read even when the 2D adjust is off: a projected lookup still follows it, as the
    * generated Image Texture's extension does. */
   out.wrap = BKE_paint_layers_mapping_wrap_get(row);
-  if (!BKE_paint_layers_mapping_remaps(ma, row)) {
-    return;
+  if (BKE_paint_layers_mapping_remaps(ma, row)) {
+    out.enabled = true;
+    copy_v2_v2(out.offset, row.mapping.offset);
+    copy_v2_v2(out.scale, row.mapping.scale);
+    out.rotation = row.mapping.rotation;
+    /* A content row never owns the fold: the axes here are always off, and the center is read only
+     * alongside them. The fold is the Mirror effect's own step (see
+     * #composite_transform_step_numbers_get). */
+    out.mirror_axes = BKE_paint_layers_mapping_mirror_get(row);
+    BKE_paint_layers_mapping_mirror_center_get(row, out.mirror_center);
+    out.tangent_normal = channel == PAINT_MATERIAL_CHANNEL_NORMAL;
   }
-  out.enabled = true;
-  copy_v2_v2(out.offset, row.mapping.offset);
-  copy_v2_v2(out.scale, row.mapping.scale);
-  out.rotation = row.mapping.rotation;
-  /* A content row never owns the fold: the axes here are always off, and the center is read only
-   * alongside them. The fold is the Mirror effect's own step (see
-   * #composite_transform_step_numbers_get). */
-  out.mirror_axes = BKE_paint_layers_mapping_mirror_get(row);
-  BKE_paint_layers_mapping_mirror_center_get(row, out.mirror_center);
-  out.tangent_normal = channel == PAINT_MATERIAL_CHANNEL_NORMAL;
+  /* The crop composes after the user mapping, as the graph places its Mapping behind the row's
+   * own. A remapping row has no valid rectangle (#BKE_paint_layers_content_rect_get), so the two
+   * never both apply. Only the per-draw description skips the map validation. */
+  composite_content_crop_describe(ma, row, out, describe_only);
 }
 
 /**
@@ -797,7 +861,8 @@ static bool composite_row_source_describe(const Material &ma,
                                               &context_surface,
                                           const int tile_number,
                                           PaintLayerSurfaceRef painted_object,
-                                          PaintMaterialCompositeImageLayer &out)
+                                          PaintMaterialCompositeImageLayer &out,
+                                          const bool describe_only = false)
 {
   if (paint_layer_row_is_adjustment(layer)) {
     /* The filter of the stack below. Inside an isolating folder the generator leaves it out, as
@@ -865,8 +930,14 @@ static bool composite_row_source_describe(const Material &ma,
      * for the source's separate coverage map; a constant colour still needs it when only the
      * coverage is a map. */
     const Image *mapping_image = (source.image != nullptr) ? source.image : coverage.image;
-    composite_mapping_describe(
-        ma, layer, channel, out.mapping, tile_number, painted_object, mapping_image);
+    composite_mapping_describe(ma,
+                               layer,
+                               channel,
+                               out.mapping,
+                               tile_number,
+                               painted_object,
+                               mapping_image,
+                               describe_only);
     /* The row's transform effects move what the row itself lays: the source's maps go through
      * their steps first, the row's own mapping last, wherever the acquisition reads them. */
     BKE_paint_layers_input_transforms_get(
@@ -1007,8 +1078,14 @@ static bool composite_row_source_describe(const Material &ma,
     out.normal_directx = channel == PAINT_MATERIAL_CHANNEL_NORMAL &&
                          (record->flag & MA_PAINT_LAYER_CHANNEL_NORMAL_DIRECTX) != 0;
     out.map_encoding = int8_t(paint_layer_map_encoding_get(*record));
-    composite_mapping_describe(
-        ma, layer, channel, out.mapping, tile_number, painted_object, record->image);
+    composite_mapping_describe(ma,
+                               layer,
+                               channel,
+                               out.mapping,
+                               tile_number,
+                               painted_object,
+                               record->image,
+                               describe_only);
     /* The same for a map of the row's own: a painted buffer or a Fill's image reads through the
      * transform effects' steps first, the row's own mapping last. */
     BKE_paint_layers_input_transforms_get(
@@ -1774,7 +1851,8 @@ static bool composite_effect_source_describe(const Material &ma,
                                              const int channel,
                                              const int tile_number,
                                              PaintLayerSurfaceRef painted_object,
-                                             PaintMaterialCompositeCorrection &correction)
+                                             PaintMaterialCompositeCorrection &correction,
+                                             const bool describe_only = false)
 {
   /* What the source supplies, as a Material row's colour: its plain value, its plain texture
    * or the map rendered from it. A graph with no map yet is the generator's to show alone, so
@@ -1801,8 +1879,14 @@ static bool composite_effect_source_describe(const Material &ma,
      * a Material row's map is: the Image Editor's composite and the gizmo go through this. The
      * image is handed over too, so a projected canvas correction with FIT_ASPECT takes the
      * canvas's own width and height, the way the generated graph reads its map. */
-    composite_mapping_describe(
-        ma, effect, channel, correction.mapping, tile_number, painted_object, source.image);
+    composite_mapping_describe(ma,
+                               effect,
+                               channel,
+                               correction.mapping,
+                               tile_number,
+                               painted_object,
+                               source.image,
+                               describe_only);
   }
   if (coverage.kind == PaintLayerMaterialCoverageKind::LiveConstant) {
     correction.opacity *= clamp_f(coverage.constant, 0.0f, 1.0f);
@@ -1816,7 +1900,8 @@ static bool composite_effect_map_describe(const Material &ma,
                                           const int channel,
                                           const int tile_number,
                                           PaintLayerSurfaceRef painted_object,
-                                          PaintMaterialCompositeCorrection &correction)
+                                          PaintMaterialCompositeCorrection &correction,
+                                          const bool describe_only = false)
 {
   const MaterialPaintLayerChannel *effect_record = paint_layer_channel_find(effect, channel);
   if (effect.source == MA_PAINT_LAYER_SOURCE_MESH_MAP) {
@@ -1831,7 +1916,14 @@ static bool composite_effect_map_describe(const Material &ma,
   }
   else if (effect_record->image != nullptr) {
     correction.image = effect_record->image;
-    composite_mapping_describe(ma, effect, channel, correction.mapping, tile_number, painted_object);
+    composite_mapping_describe(ma,
+                               effect,
+                               channel,
+                               correction.mapping,
+                               tile_number,
+                               painted_object,
+                               nullptr,
+                               describe_only);
   }
   else {
     /* Only a Fill correction lays without a map: its flat colour. */
@@ -2523,11 +2615,11 @@ static void composite_effect_append(
   }
   else if (paint_layer_kind_has_flag(effect, PAINT_LAYER_KIND_READS_SOURCE)) {
     described = composite_effect_source_describe(
-        ma, effect, channel, tile_number, painted_object, correction);
+        ma, effect, channel, tile_number, painted_object, correction, describe_only);
   }
   else {
     described = composite_effect_map_describe(
-        ma, effect, channel, tile_number, painted_object, correction);
+        ma, effect, channel, tile_number, painted_object, correction, describe_only);
   }
   if (!described) {
     return;
@@ -2712,8 +2804,15 @@ bool composite_image_layer_build(const Material &ma,
       out.children.assign(std::make_move_iterator(children.begin()),
                           std::make_move_iterator(children.end()));
     }
-    else if (!composite_row_source_describe(
-                 ma, layer, channel, isolating, context_surface, tile_number, painted_object, out))
+    else if (!composite_row_source_describe(ma,
+                                            layer,
+                                            channel,
+                                            isolating,
+                                            context_surface,
+                                            tile_number,
+                                            painted_object,
+                                            out,
+                                            describe_only))
     {
       return false;
     }
@@ -2879,6 +2978,92 @@ void composite_image_layers_collect(const Material &ma,
   }
 }
 
+/**
+ * One detailed line per layer when the per-draw description's hash moved: the hash only says
+ * "something changed", and finding which field did is the point of the diagnostic. Rate-limited to
+ * one print per second so a per-frame instability shows a few samples instead of a flood.
+ */
+static void debug_print_described_stack(const char *tag,
+                                        Span<PaintMaterialCompositeImageLayer> layers,
+                                        const uint64_t hash)
+{
+  /* The description is also made by workers; their lines would interleave with the main thread's. */
+  if (!bke::cpatch_perf::enabled() || !BLI_thread_is_main()) {
+    return;
+  }
+  static double last_print = 0.0;
+  const double now = BLI_time_now_seconds();
+  if (now - last_print < 1.0) {
+    return;
+  }
+  last_print = now;
+  printf("[DEBUG-cpatch-perf] %s hash=%016llx layers=%d\n",
+         tag,
+         static_cast<unsigned long long>(hash),
+         int(layers.size()));
+  for (const int i : layers.index_range()) {
+    const PaintMaterialCompositeImageLayer &layer = layers[i];
+    printf("  L%d uid=%u mask_uid=%u blend=%d enabled=%d folder=%d empty=%d op=%.3f "
+           "map(en=%d off=%.4f,%.4f scale=%.4f,%.4f rot=%.4f wrap=%d mirror=%d tan=%d proj=%d) "
+           "corr=%d items=%d transforms=%d anchor=%016llx adj=%d grad=%d\n",
+           i,
+           layer.color_image != nullptr ? layer.color_image->id.session_uid : 0u,
+           layer.mask_image != nullptr ? layer.mask_image->id.session_uid : 0u,
+           int(layer.blend),
+           int(layer.enabled),
+           int(layer.is_folder),
+           int(layer.empty_base),
+           layer.opacity,
+           int(layer.mapping.enabled),
+           layer.mapping.offset[0],
+           layer.mapping.offset[1],
+           layer.mapping.scale[0],
+           layer.mapping.scale[1],
+           layer.mapping.rotation,
+           int(layer.mapping.wrap),
+           int(layer.mapping.mirror_axes),
+           int(layer.mapping.tangent_normal),
+           int(layer.mapping.projection.present),
+           int(layer.content_corrections.size()),
+           int(layer.mask_items.size()),
+           int(layer.input_transforms.size()),
+           static_cast<unsigned long long>(layer.anchor_point_hash),
+           int(layer.adjustment_filter),
+           int(layer.gradient.enabled));
+    for (const PaintMaterialCompositeCorrection &correction : layer.content_corrections) {
+      printf("    C uid=%u cov=%u eff=%u effect_hash=%016llx blend=%d op=%.3f map(en=%d "
+             "scale=%.4f,%.4f off=%.4f,%.4f wrap=%d) filter=%d\n",
+             correction.image != nullptr ? correction.image->id.session_uid : 0u,
+             correction.coverage_image != nullptr ? correction.coverage_image->id.session_uid : 0u,
+             correction.effect_image != nullptr ? correction.effect_image->id.session_uid : 0u,
+             static_cast<unsigned long long>(correction.effect_hash),
+             int(correction.blend),
+             correction.opacity,
+             int(correction.mapping.enabled),
+             correction.mapping.scale[0],
+             correction.mapping.scale[1],
+             correction.mapping.offset[0],
+             correction.mapping.offset[1],
+             int(correction.mapping.wrap),
+             int(correction.filter));
+    }
+    for (const PaintMaterialCompositeMaskItem &item : layer.mask_items) {
+      printf("    M uid=%u cov=%u blend=%d op=%.3f map(en=%d scale=%.4f,%.4f) anchor=%016llx "
+             "filter=%d\n",
+             item.image != nullptr ? item.image->id.session_uid : 0u,
+             item.coverage_image != nullptr ? item.coverage_image->id.session_uid : 0u,
+             int(item.blend),
+             item.opacity,
+             int(item.mapping.enabled),
+             item.mapping.scale[0],
+             item.mapping.scale[1],
+             static_cast<unsigned long long>(item.anchor_point_hash),
+             int(item.filter));
+    }
+  }
+  fflush(stdout);
+}
+
 bool BKE_paint_layers_composite_image_layers(
     const Material &ma,
     const int channel,
@@ -2889,6 +3074,13 @@ bool BKE_paint_layers_composite_image_layers(
     const int tile_number,
     PaintLayerSurfaceRef painted_object)
 {
+  using namespace bke::cpatch_perf;
+  const bool perf_enabled = enabled();
+  double describe_start = 0.0;
+  if (perf_enabled) {
+    describe_start = BLI_time_now_seconds();
+    count(describe_only ? stats().composite_describe_calls : stats().composite_full_calls);
+  }
   r_layers.clear();
   if (channel < 0 || channel >= PAINT_MATERIAL_CHANNEL_NUM) {
     return false;
@@ -2924,6 +3116,27 @@ bool BKE_paint_layers_composite_image_layers(
                                  describe_only,
                                  height_won_cache,
                                  painted_object);
+  if (perf_enabled) {
+    count(stats().composite_layers, uint64_t(r_layers.size()));
+    /* The hash and its per-channel memory are main-thread only, and the extra hash is exactly the
+     * cost this diagnostic must not add in a release build: without the flag the Combined gather's
+     * own per-channel hash is the only one computed. */
+    if (describe_only && BLI_thread_is_main()) {
+      const uint64_t describe_hash = BKE_paint_material_composite_stack_hash(r_layers);
+      const int slot = (channel >= 0 && channel < 16) ? channel : 15;
+      if (!stats().have_describe_hash[slot] || describe_hash != stats().last_describe_hash[slot]) {
+        if (stats().have_describe_hash[slot]) {
+          count(stats().describe_hash_changes);
+        }
+        stats().have_describe_hash[slot] = true;
+        stats().last_describe_hash[slot] = describe_hash;
+        debug_print_described_stack("described_stack", r_layers, describe_hash);
+      }
+    }
+    const double elapsed_ms = (BLI_time_now_seconds() - describe_start) * 1000.0;
+    add(describe_only ? stats().composite_describe_ms : stats().composite_full_ms, elapsed_ms);
+    maybe_log("composite_image_layers");
+  }
   return !r_layers.is_empty();
 }
 

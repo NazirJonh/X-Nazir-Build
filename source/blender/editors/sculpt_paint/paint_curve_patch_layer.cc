@@ -13,6 +13,9 @@
 #include "paint_curve_patch_layer_object_source_intern.hh"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,6 +35,7 @@
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.h"
 #include "BLI_math_vector.hh"
+#include "BLI_rect.h"
 #include "BLI_span.hh"
 #include "BLI_string.h"
 #include "BLI_string_ref.hh"
@@ -1030,6 +1034,314 @@ static MaterialPaintLayer *curve_patch_layer_session_row(const CurvePatchSession
 }
 
 /* -------------------------------------------------------------------- */
+/** \name Cropped row lifecycle
+ * \{ */
+
+namespace {
+
+/** The map side the row's maps are created at when neither the payload nor the material names one:
+ * the same scene default the map creation path falls back to. */
+constexpr int CURVE_PATCH_CONTENT_DEFAULT_MAP_SIDE = 4096;
+
+/** The side of a full map the material describes right now. */
+int curve_patch_content_current_side(const Material &ma)
+{
+  return ma.paint_layers_image_size > 0 ? ma.paint_layers_image_size :
+                                          CURVE_PATCH_CONTENT_DEFAULT_MAP_SIDE;
+}
+
+/** Round \a value up to a multiple of 64. */
+int curve_patch_content_round_up_64(const int value)
+{
+  return (value + 63) & ~63;
+}
+
+/**
+ * Print the row's stored-map footprint at a lifecycle step. Always on (the project's rule for
+ * diagnostics): one line per expand/crop/crop-skip, so a test can read the memory the cropped-row
+ * optimization actually moved. `bytes` sums the unique channel maps' buffers, `side` is the stored
+ * pixel size.
+ */
+void curve_patch_content_mem_log(const char *stage,
+                                 const Material &ma,
+                                 const MaterialPaintLayer &row,
+                                 const char *detail = nullptr)
+{
+  int maps = 0;
+  int2 side(0);
+  const int64_t bytes = BKE_paint_layers_content_maps_memory(ma, row, &maps, &side);
+  printf("[DEBUG-cpatch-mem] stage=%s ma=\"%s\" row=\"%s\" maps=%d side=%dx%d bytes=%lld%s%s\n",
+         stage,
+         ma.id.name + 2,
+         row.name,
+         maps,
+         side.x,
+         side.y,
+         static_cast<long long>(bytes),
+         detail != nullptr ? " " : "",
+         detail != nullptr ? detail : "");
+  fflush(stdout);
+}
+
+}  // namespace
+
+void curve_patch_layer_content_expand(Material &ma, MaterialPaintLayer &row)
+{
+  if (row.source != MA_PAINT_LAYER_SOURCE_CURVE_PATCH || row.curve_patch == nullptr) {
+    return;
+  }
+  float rect[4];
+  if (!BKE_paint_layers_content_rect_get(ma, row, rect)) {
+    /* Not cropped: nothing to expand and the flag already describes the full maps. Logged so a
+     * test can tell "entered a full row" from "the entry never ran": without it the happy path of
+     * an uncropped row leaves no trace at all. */
+    curve_patch_content_mem_log("expand-skip", ma, row, "reason=not-cropped");
+    return;
+  }
+
+  /* The stored logical side, not the material's current one: the payload records the side the crop
+   * was measured against, and the stored pixel size is what the rectangle describes. */
+  int map_side = row.curve_patch->content_map_size;
+  if (map_side <= 0) {
+    map_side = curve_patch_content_current_side(ma);
+  }
+  const int2 pixel_size = BKE_paint_layers_content_pixel_size(ma, row);
+  if (map_side <= 0 || pixel_size.x <= 0 || pixel_size.y <= 0) {
+    /* Nothing sensible to expand into. Leave the maps and the flag exactly as they are: clearing
+     * the flag here would make a still-cropped map read as full-size. */
+    curve_patch_content_mem_log("expand-skip", ma, row, "reason=invalid-size");
+    return;
+  }
+
+  curve_patch_content_mem_log("expand-start", ma, row);
+
+  const int2 content_pos(int(std::lround(rect[0] * float(map_side))),
+                         int(std::lround(rect[1] * float(map_side))));
+  if (!BKE_paint_layers_content_maps_resize(ma,
+                                            row,
+                                            int2(map_side, map_side),
+                                            int2(0, 0),
+                                            content_pos,
+                                            pixel_size,
+                                            float4(0.0f)))
+  {
+    /* #BKE_paint_layers_content_maps_resize validates every target before touching any, so a
+     * failure leaves the cropped maps exactly as they were. The flag must keep describing them. */
+    curve_patch_content_mem_log("expand-skip", ma, row, "reason=resize-failed");
+    return;
+  }
+  BKE_paint_layers_content_rect_clear(ma, row);
+  curve_patch_content_mem_log("expand-done", ma, row);
+}
+
+bool curve_patch_layer_content_crop(Material &ma,
+                                    MaterialPaintLayer &row,
+                                    const rcti &written_px,
+                                    const bool exact)
+{
+  if (row.source != MA_PAINT_LAYER_SOURCE_CURVE_PATCH || row.curve_patch == nullptr) {
+    return false;
+  }
+  /* Never crop an already cropped row: the lifecycle always expands first, and a second crop would
+   * shrink the stored rectangle by its own offset. */
+  float existing[4];
+  if (BKE_paint_layers_content_rect_get(ma, row, existing)) {
+    /* A second crop would shrink the stored rectangle by its own offset; log it because reaching
+     * here means the caller skipped the expand. */
+    curve_patch_content_mem_log("crop-skip", ma, row, "reason=already-cropped");
+    return false;
+  }
+  if (BLI_rcti_is_empty(&written_px)) {
+    /* No pixel was written: the row stays full and the flag says so. */
+    curve_patch_content_mem_log("crop-skip", ma, row, "reason=empty");
+    BKE_paint_layers_content_rect_clear(ma, row);
+    return false;
+  }
+  if (BKE_paint_layers_mapping_remaps(ma, row)) {
+    /* A remapping row reads its map through a user transform; the crop composition assumes the
+     * raw content UV. Leave it full. */
+    curve_patch_content_mem_log("crop-skip", ma, row, "reason=remap");
+    BKE_paint_layers_content_rect_clear(ma, row);
+    return false;
+  }
+
+  const int2 pixel_size = BKE_paint_layers_content_pixel_size(ma, row);
+  const int map_side = pixel_size.x;
+  if (map_side <= 0 || pixel_size.y != map_side ||
+      map_side != curve_patch_content_current_side(ma))
+  {
+    /* A non-square or already-inconsistent canvas, or one whose stored side no longer matches the
+     * material: #BKE_paint_layers_content_rect_set records the material's current side, so a rect
+     * measured against another side would not validate. Leave the maps full. */
+    curve_patch_content_mem_log("crop-skip", ma, row, "reason=side");
+    BKE_paint_layers_content_rect_clear(ma, row);
+    return false;
+  }
+
+  /* v1 supports a single UDIM tile, the base tile 1001: a tiled map stores several tiles in one
+   * image and a rectangle crossing into another tile has no matching UV rectangle in the base
+   * tile. A tiled map that holds only tile 1001 is the shape production creates and is accepted. */
+  int seam_margin = 0;
+  for (const MaterialPaintLayerChannel &record :
+       Span<MaterialPaintLayerChannel>(row.channels, row.channels_num))
+  {
+    const Image *image = record.image;
+    if (image == nullptr) {
+      continue;
+    }
+    if (!BKE_paint_layers_content_image_is_single_tile(*image)) {
+      curve_patch_content_mem_log("crop-skip", ma, row, "reason=multi-tile");
+      BKE_paint_layers_content_rect_clear(ma, row);
+      return false;
+    }
+    seam_margin = std::max(seam_margin, int(image->seam_margin));
+  }
+
+  if (written_px.xmin < 0 || written_px.ymin < 0 || written_px.xmax > map_side ||
+      written_px.ymax > map_side)
+  {
+    /* Outside the base tile. */
+    curve_patch_content_mem_log("crop-skip", ma, row, "reason=outside-tile");
+    BKE_paint_layers_content_rect_clear(ma, row);
+    return false;
+  }
+
+  /* The crop expands the written rectangle by the seam margin so the stored map keeps the filter's
+   * reach; the exact mode reproduces an existing rectangle and must add nothing. */
+  const int margin = exact ? 0 : seam_margin + 2;
+  const int x0_raw = std::max(0, written_px.xmin - margin);
+  const int y0_raw = std::max(0, written_px.ymin - margin);
+  const int x1 = std::min(map_side, written_px.xmax + margin);
+  const int y1 = std::min(map_side, written_px.ymax + margin);
+
+  int width = x1 - x0_raw;
+  int height = y1 - y0_raw;
+  int x0 = x0_raw;
+  int y0 = y0_raw;
+  if (!exact) {
+    width = std::min(curve_patch_content_round_up_64(width), map_side);
+    height = std::min(curve_patch_content_round_up_64(height), map_side);
+    width = std::max(width, std::min(64, map_side));
+    height = std::max(height, std::min(64, map_side));
+    /* Keep the rounded rectangle inside the map: shift it back toward the origin when the rounding
+     * pushed its far edge past the side. */
+    x0 = std::clamp(x0_raw, 0, map_side - width);
+    y0 = std::clamp(y0_raw, 0, map_side - height);
+  }
+
+  if (width >= map_side && height >= map_side) {
+    /* Cropping would not make the map smaller: keep it full rather than store a pointless rect. */
+    curve_patch_content_mem_log("crop-skip", ma, row, "reason=not-smaller");
+    BKE_paint_layers_content_rect_clear(ma, row);
+    return false;
+  }
+
+  curve_patch_content_mem_log("crop-start", ma, row);
+  if (!BKE_paint_layers_content_maps_resize(ma,
+                                            row,
+                                            int2(width, height),
+                                            int2(x0, y0),
+                                            int2(0, 0),
+                                            int2(width, height),
+                                            float4(0.0f)))
+  {
+    /* Nothing was touched: the map is still full and the flag is already clear. */
+    curve_patch_content_mem_log("crop-skip", ma, row, "reason=resize-failed");
+    BKE_paint_layers_content_rect_clear(ma, row);
+    return false;
+  }
+
+  const float uv_rect[4] = {float(x0) / float(map_side),
+                            float(y0) / float(map_side),
+                            float(x0 + width) / float(map_side),
+                            float(y0 + height) / float(map_side)};
+  BKE_paint_layers_content_rect_set(ma, row, uv_rect);
+  /* The resize above is the authoritative step: the maps are cropped now, so the row is cropped.
+   * `content_rect_set` is void and can only refuse for the remapping/empty cases already guarded
+   * above, so do not downgrade a successful crop to "not cropped" by re-reading the flag. */
+  curve_patch_content_mem_log("crop-done", ma, row);
+  return true;
+}
+
+bool curve_patch_layer_session_written_rect(const CurvePatchSession &session, rcti &r_rect)
+{
+  return session.has_primary_effect() && session.effect().written_pixel_rect(r_rect);
+}
+
+void curve_patch_layer_content_crop_after_session(Material *ma,
+                                                  const bUUID &row_marker,
+                                                  const rcti *written_px,
+                                                  const bool was_cropped,
+                                                  const bool exact,
+                                                  bContext *C)
+{
+  if (ma == nullptr || BLI_uuid_is_nil(row_marker) || !curve_patch_layer_material_alive(ma)) {
+    return;
+  }
+  MaterialPaintLayer *row = BKE_paint_layers_find(*ma, row_marker);
+  if (row == nullptr || row->source != MA_PAINT_LAYER_SOURCE_CURVE_PATCH ||
+      row->curve_patch == nullptr)
+  {
+    return;
+  }
+  const MaterialPaintLayerCurvePatch &payload_before = *row->curve_patch;
+  const int flag_before = payload_before.content_flag;
+  const int side_before = payload_before.content_map_size;
+  float rect_before[4];
+  for (int i = 0; i < 4; i++) {
+    rect_before[i] = payload_before.content_rect[i];
+  }
+
+  if (written_px != nullptr) {
+    /* A commit crops whatever the session wrote, including the FIRST commit of a row that entered
+     * full: that crop is the bootstrap of the optimization. A cancel/restore path passes the
+     * stored entry rectangle instead, and only for a row that was cropped on entry. */
+    curve_patch_layer_content_crop(*ma, *row, *written_px, exact);
+  }
+  else {
+    /* No image pixels were written: the expanded map stays full and the flag is truthful. */
+    curve_patch_content_mem_log("crop-skip",
+                                *ma,
+                                *row,
+                                was_cropped ? "reason=no-written-rect" : "reason=no-written-rect-full-row");
+    BKE_paint_layers_content_rect_clear(*ma, *row);
+  }
+
+  const MaterialPaintLayerCurvePatch &payload_after = *row->curve_patch;
+  bool changed = payload_after.content_flag != flag_before ||
+                 payload_after.content_map_size != side_before;
+  for (int i = 0; i < 4 && !changed; i++) {
+    changed = payload_after.content_rect[i] != rect_before[i];
+  }
+  if (!changed) {
+    /* A refused or no-op crop: `content_rect_clear` may already have tagged the material even
+     * when nothing moved, so this cannot suppress that tag. It does skip the forced regeneration
+     * and depsgraph evaluation here; the ordinary update path still runs them. */
+    return;
+  }
+
+  /* The crop ran after the session's own update, so its tag alone would reach the viewport only
+   * on the next unrelated update -- the full-size read the user saw after leaving the effect.
+   * Bring the generated tree current now and make the editors redraw. The crop already tagged
+   * the material through #BKE_paint_layers_content_rect_set / _clear; the sync hook in the
+   * regeneration is safe here because the stored rectangle describes the maps that were just
+   * resized. */
+  if (C == nullptr) {
+    /* No context (a test or a headless caller): the material tag is all that can be done. */
+    WM_main_add_notifier(NC_MATERIAL | ND_SHADING, &ma->id);
+    return;
+  }
+  if (Main *bmain = CTX_data_main(C)) {
+    BKE_paint_layers_regenerate_tagged(*bmain);
+    CTX_data_ensure_evaluated_depsgraph(C);
+  }
+  WM_event_add_notifier(C, NC_MATERIAL | ND_SHADING, &ma->id);
+  WM_event_add_notifier(C, NC_SPACE | ND_SPACE_IMAGE, nullptr);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name Entry steps shared by the 3D and 2D activation
  *
  * The two entries differ in the editor, the paint and the session they publish; everything below is
@@ -1404,6 +1716,30 @@ bool curve_patch_layer_activate_2d(bContext &C, Material &ma, MaterialPaintLayer
   if (restore == nullptr) {
     return false;
   }
+  /* A cropped row is expanded to its full logical map before the session resets and stamps it:
+   * the stored rectangle's pixels move to their UV place and the rest is transparent. The commit
+   * (or the cancel) crops the result back down; a row that cannot be expanded must not be stamped
+   * through full-UV coordinates into cropped storage, so refuse the entry here.
+   *
+   * This runs only after every step that can refuse WITHOUT a session (the brush switch above);
+   * the refusals below have no session to crop the row back either, so they restore the entry
+   * rectangle explicitly. */
+  bool content_was_cropped = false;
+  rcti entry_content_px = {0, 0, 0, 0};
+  if (!ed::sculpt_paint::image_curve_patch_content_entry(
+          ma, row, content_was_cropped, entry_content_px))
+  {
+    BKE_report(reports, RPT_WARNING, "Could not expand the cropped Curve Patch maps");
+    return false;
+  }
+  /* The cancel's own restore, for the refusals between the expand and the session begin: the row
+   * would otherwise stay full-size with its cropped flag cleared and nothing to crop it back. */
+  const auto restore_entry_crop = [&]() {
+    if (content_was_cropped) {
+      ed::sculpt_paint::curve_patch_layer_content_crop_after_session(
+          &ma, row.marker, &entry_content_px, true, /*exact=*/true, &C);
+    }
+  };
 
   /* The maps hold the previous render of these very curves: stamping over it would leave the old
    * result under a moved or deleted curve, so the maps the session writes start empty and it
@@ -1442,6 +1778,7 @@ bool curve_patch_layer_activate_2d(bContext &C, Material &ma, MaterialPaintLayer
   }
   if (ref_image == nullptr) {
     BKE_report(reports, RPT_WARNING, curve_patch_refusal_message(CurvePatchRefusal::NoImageCanvas));
+    restore_entry_crop();
     return false;
   }
 
@@ -1453,12 +1790,17 @@ bool curve_patch_layer_activate_2d(bContext &C, Material &ma, MaterialPaintLayer
     if (maps_reset) {
       BKE_paint_layers_bake_request(row);
     }
+    restore_entry_crop();
     return false;
   }
   /* Owned by the session: its destructor is the single path that puts the user's brush back, on
    * commit and on cancel alike (see #ImageCurvePatchSession::layer_brush_restore). */
   session->layer_brush_restore = std::move(restore);
   session->editor_uv_origin = image_curve_patch_editor_uv_origin(sima);
+  /* What a cancel crops the row back to; the commit crops to the final re-stamp's pixels instead
+   * (see #image_curve_patch_session_commit). */
+  session->layer_content_was_cropped = content_was_cropped;
+  session->layer_entry_content_px = entry_content_px;
 
   curve_patch_layer_entry_finish(C, ma, row);
 
@@ -1660,10 +2002,43 @@ bool curve_patch_layer_activate(bContext &C, Material &ma, MaterialPaintLayer &r
   if (!curve_patch_layer_entry_maps_prepare(C, ma, row, reports)) {
     return false;
   }
+  /* Capture the stored entry rectangle BEFORE the expand (the expand clears it). The expansion
+   * itself waits for the brush switch below: a refused switch must leave the row's storage
+   * exactly as it was, with the crop still describing it. */
+  float content_rect_before[4];
+  const bool content_was_cropped = BKE_paint_layers_content_rect_get(ma, row, content_rect_before);
+
   std::unique_ptr<PrevBrushRestore> restore = curve_patch_layer_entry_brush_switch(
       C, *scene, sd->paint, *brush, "Sculpt Mode", reports);
   if (restore == nullptr) {
     return false;
+  }
+
+  /* The tool can run now, so expand the cropped row to its full logical map before the session
+   * resets and stamps it: the stored rectangle's pixels move to their UV place and the rest is
+   * transparent. The commit (or the passive re-stamp) crops the result back down. A row that
+   * cannot be expanded must not be stamped through full-UV coordinates into cropped storage, so
+   * refuse the entry here; the still-cropped maps are left untouched. */
+  curve_patch_layer_content_expand(ma, row);
+  float still_cropped[4];
+  if (BKE_paint_layers_content_rect_get(ma, row, still_cropped)) {
+    BKE_report(reports, RPT_WARNING, "Could not expand the cropped Curve Patch maps");
+    return false;
+  }
+
+  /* The entry rectangle in pixels of the now-full map: the exact storage a failure after this
+   * point must put back (the same shape the 2D entry stores for its cancel). Empty when the row
+   * entered full or the map size is unreadable; the crop helper's empty branch then keeps the row
+   * full with a truthful flag. */
+  rcti entry_px = {0, 0, 0, 0};
+  if (content_was_cropped) {
+    const int2 map_size = BKE_paint_layers_content_pixel_size(ma, row);
+    if (map_size.x > 0 && map_size.y > 0) {
+      entry_px = rcti{int(std::lround(content_rect_before[0] * float(map_size.x))),
+                      int(std::lround(content_rect_before[2] * float(map_size.x))),
+                      int(std::lround(content_rect_before[1] * float(map_size.y))),
+                      int(std::lround(content_rect_before[3] * float(map_size.y)))};
+    }
   }
 
   /* The maps hold the previous render of these very curves: stamping over it would leave the old
@@ -1692,10 +2067,18 @@ bool curve_patch_layer_activate(bContext &C, Material &ma, MaterialPaintLayer &r
     if (maps_reset) {
       BKE_paint_layers_bake_request(row);
     }
+    /* The expand above already turned the cropped storage into a full map. With no session there
+     * is nothing that will crop it back, so restore the exact entry rectangle now: no seam
+     * margin, no rounding, idempotent (the same semantics the 2D cancel uses). */
+    if (content_was_cropped) {
+      curve_patch_layer_content_crop_after_session(
+          &ma, row.marker, &entry_px, true, /*exact=*/true, &C);
+    }
     return false;
   }
   session->layer_brush_restore = std::move(restore);
   curve_patch_layer_attach_row(*session, ma, row);
+  session->layer_content_was_cropped = content_was_cropped;
 
   /* The interactive effect now owns the row's maps. */
   curve_patch_layer_entry_finish(C, ma, row);

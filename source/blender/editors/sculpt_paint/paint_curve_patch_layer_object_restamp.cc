@@ -356,11 +356,25 @@ static CurvePatchLayerRestampStatus curve_patch_layer_object_source_rebuild_pass
                                  row.marker,
                                  row.role == MA_PAINT_LAYER_ROLE_MASK_ITEM);
 
+  /* The same lifecycle a session entry runs: expand a cropped row first so the stamp writes into
+   * full UV space, then crop whatever the one-shot apply actually wrote. A row that cannot be
+   * expanded is not stamped through full-UV coordinates into cropped storage. The crop runs for a
+   * row that entered full too: this passive rebuild is often the first writer after Add, and its
+   * crop is the bootstrap of the optimization. */
+  curve_patch_layer_content_expand(ma, row);
+  {
+    float content_rect[4];
+    if (BKE_paint_layers_content_rect_get(ma, row, content_rect)) {
+      return CurvePatchLayerRestampStatus::Unsupported;
+    }
+  }
+
   const bool maps_reset = curve_patch_layer_object_maps_reset(
       *stamp_object, ma, row, paint_mode, *sd, *snapshot);
 
   CurvePatchApplyInput input;
   input.stamp_textures_disabled = row.role == MA_PAINT_LAYER_ROLE_MASK_ITEM;
+  rcti written_px = {0, 0, 0, 0};
   const CurvePatchApplyStatus stamp_status = curve_patch_apply_with_status(
       *scene,
       *depsgraph,
@@ -372,7 +386,8 @@ static CurvePatchLayerRestampStatus curve_patch_layer_object_source_rebuild_pass
       CurvePatchEffectType::Image,
       input,
       /*reports=*/nullptr,
-      /*record_undo=*/false);
+      /*record_undo=*/false,
+      &written_px);
   if (stamp_status != CurvePatchApplyStatus::Done && maps_reset) {
     /* The stamp refused after the reset: the maps are empty where they held the old shape. The
      * bake the refresh requested recomposes them, and the next session entry re-stamps
@@ -381,6 +396,10 @@ static CurvePatchLayerRestampStatus curve_patch_layer_object_source_rebuild_pass
     BKE_paint_layers_bake_request(row);
   }
   if (stamp_status == CurvePatchApplyStatus::Done) {
+    /* The stamp wrote into the expanded full map; store only the pixels it wrote, for a full row as
+     * well (the first commit bootstraps the crop). An empty rectangle (nothing was accepted) keeps
+     * the row full with the flag cleared. */
+    curve_patch_layer_content_crop(ma, row, written_px);
     /* No bContext reaches the refresh: the images the stamp wrote tag themselves dirty and the
      * material the refresh tagged carries the shading, so the viewports redraw through the ID
      * tags. This only brings the UI panels up to date with it (the same call the 2D session's

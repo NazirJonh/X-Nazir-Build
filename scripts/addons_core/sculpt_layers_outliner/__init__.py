@@ -35,7 +35,45 @@ else:
     from . import menus, operators, source
 
 
+def _refresh_stale_modules():
+    """Re-execute the modules when their class inherits a previous RNA base type.
+
+    The add-on can be enabled after the base type's Python type was re-created (a factory
+    reset, a second enable, a script reload). The class defined by the earlier import then
+    inherits that dead type, and ``register_class`` refuses it with "expected OutlinerStackSource
+    subclass". Dropping the stale registration and re-executing ``source`` (then the modules that
+    import from it) defines the class against the current base.
+    """
+    import bpy
+    from importlib import reload
+
+    global source, menus, operators
+    if issubclass(source.OutlinerStackSourceSculptLayers, bpy.types.OutlinerStackSource):
+        return
+    # A script reload can leave the operator and menu classes registered while the source class
+    # is already stale. Take them out too, or the new modules' register() raises on a duplicate.
+    # Each class is tried on its own: some may not have been registered by the earlier import.
+    for module in (operators, menus):
+        for cls in reversed(module.classes):
+            try:
+                bpy.utils.unregister_class(cls)
+            except (RuntimeError, ValueError):
+                pass
+    try:
+        source.unregister()
+    except (RuntimeError, ValueError, KeyError):
+        # The source's menu entry or class may already be gone; drop the class directly then.
+        try:
+            bpy.utils.unregister_class(source.OutlinerStackSourceSculptLayers)
+        except (RuntimeError, ValueError):
+            pass
+    source = reload(source)
+    operators = reload(operators)
+    menus = reload(menus)
+
+
 def register():
+    _refresh_stale_modules()
     operators.register()
     menus.register()
     source.register()

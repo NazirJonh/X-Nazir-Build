@@ -677,6 +677,24 @@ ImBuf *combined_preview_ensure(Main &bmain,
    * choice derived from the zoom alone makes the step down and the step up share a threshold, so a
    * zoom resting on it alternates between two octaves and rebuilds everything every frame. */
   const int2 canvas_size(width, height);
+  /* The composite cache's budget floor is one composite per channel of this gather, so it must be
+   * sized for the largest stack gathered, not for the canonical canvas alone: a cropped Curve Patch
+   * row can shrink a scalar channel's stack below the colour channel's, and using that smaller
+   * canvas as the floor would evict the large entry on the next channel's pass. */
+  int2 budget_canvas(0);
+  for (const int i : IndexRange(int64_t(combined_shading_channels.size()))) {
+    if (!has_stack[i]) {
+      continue;
+    }
+    int stack_width = 0;
+    int stack_height = 0;
+    if (BKE_paint_material_composite_stack_dimensions(
+            stacks[i], stack_width, stack_height))
+    {
+      budget_canvas.x = std::max(budget_canvas.x, stack_width);
+      budget_canvas.y = std::max(budget_canvas.y, stack_height);
+    }
+  }
   int2 previous_input = int2(0);
   int2 previous_output = int2(0);
   BKE_paint_material_combined_cache_sizes_get(ma, previous_input, previous_output);
@@ -769,7 +787,10 @@ ImBuf *combined_preview_ensure(Main &bmain,
              * composites are kept float and unclamped, so a filter that overshoots (Exposure, Add)
              * keeps its HDR value. The scalar channels stay byte -- their range is [0, 1] by
              * definition, and the byte canvas costs a quarter of the memory. */
-            combined_channel_is_color(channel));
+            combined_channel_is_color(channel),
+            /* The largest stack gathered, not this channel's own: a cropped row can shrink a
+             * scalar channel's map below the colour channel's, and the budget must hold them all. */
+            budget_canvas);
         perf_channel.note("channel=%d layers=%d changed=%dx%d out=%dx%d",
                           int(channel),
                           int(layers.size()),

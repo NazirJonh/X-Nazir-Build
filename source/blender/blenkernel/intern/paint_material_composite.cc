@@ -10,6 +10,7 @@
 
 #include "BKE_attribute.hh"
 #include "BKE_colorband.hh"
+#include "BKE_cpatch_perf.hh"
 #include "BKE_customdata.hh"
 #include "BKE_idprop.hh"
 #include "BKE_image.hh"
@@ -4140,6 +4141,10 @@ uint64_t BKE_paint_material_composite_stack_hash(
                                     item.coverage_mapping);
     }
   }
+  if (bke::cpatch_perf::enabled()) {
+    bke::cpatch_perf::count(bke::cpatch_perf::stats().stack_hash_calls);
+    bke::cpatch_perf::maybe_log("stack_hash");
+  }
   return hash;
 }
 
@@ -4338,9 +4343,18 @@ static int64_t composite_one_set_bytes_per_texel()
  */
 static void composite_cache_enforce_budget(const CompositeCacheKey &keep,
                                            const int width,
-                                           const int height)
+                                           const int height,
+                                           const int2 budget_canvas)
 {
-  const int64_t one_set_bytes = int64_t(width) * height * composite_one_set_bytes_per_texel();
+  /* The floor has to cover the whole set the caller is gathering, not just the channel being
+   * evaluated: a cropped Curve Patch row can make a scalar channel's stack 1088 while the Base
+   * Color composite of the same preview is 4096. Computing the floor from the smaller stack would
+   * evict the 4096 entry on the next channel's pass, and the gather would recompute it every
+   * redraw. */
+  const int floor_width = std::max(width, budget_canvas.x);
+  const int floor_height = std::max(height, budget_canvas.y);
+  const int64_t one_set_bytes = int64_t(floor_width) * floor_height *
+                                composite_one_set_bytes_per_texel();
   const int64_t budget_bytes = std::max(g_composite_cache_budget, one_set_bytes);
   bke::paint_material_cache::enforce_budget(
       g_cache.entries, keep, budget_bytes, composite_entry_size_in_bytes);
@@ -4461,7 +4475,8 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
     FunctionRef<bool(Vector<PaintMaterialCompositeImageLayer> &)> full_layers,
     const int2 &output_size,
     const int tile_number,
-    const bool float_output)
+    const bool float_output,
+    const int2 &budget_canvas)
 {
   bke::paint_perf::ScopedTimer perf_timer("composite_cache_ensure");
   if (r_changed_region != nullptr) {
@@ -4475,6 +4490,11 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
   const char *byte_colorspace = nullptr;
   if (!composite_stack_bottom_layer_info(image_layers, width, height, &byte_colorspace)) {
     return nullptr;
+  }
+  /* Past the early null return: `cache_calls` counts calls that actually ensure an entry, so its
+   * total lines up with the rebuild/none counts below. */
+  if (bke::cpatch_perf::enabled()) {
+    bke::cpatch_perf::count(bke::cpatch_perf::stats().cache_calls);
   }
   if (byte_colorspace == nullptr) {
     /* A Gradient-only stack has no image to take the encoding from: use the channel's role, the
@@ -4491,6 +4511,7 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
 
   const CompositeCacheKey key = composite_cache_key(ma, channel, tile_number, float_output);
 
+  const bool entry_existed = g_cache.entries.contains(key);
   CompositeCacheEntry &entry = g_cache.entries.lookup_or_add_default(key);
   entry.last_use = ++g_cache.use_counter;
 
@@ -4556,7 +4577,27 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
 
   const bool rebuild_all = size_changed || entry.stack_hash != stack_hash || entry.dirty_full;
   const bool rebuild_region = !rebuild_all && !BLI_rcti_is_empty(&entry.dirty_region);
-  perf_timer.note("channel=%d %dx%d out=%dx%d layers=%d rebuild=%s (size=%d hash=%d dirty_full=%d) region=%dx%d",
+  if (bke::cpatch_perf::enabled()) {
+    using namespace bke::cpatch_perf;
+    if (rebuild_all) {
+      count(stats().cache_rebuild_all);
+    }
+    else if (rebuild_region) {
+      count(stats().cache_region);
+    }
+    else {
+      count(stats().cache_none);
+    }
+    if (entry.stack_hash != stack_hash) {
+      count(stats().cache_hash_mismatch);
+    }
+    if (entry.dirty_full) {
+      count(stats().cache_dirty_full);
+    }
+    maybe_log("composite_cache_ensure");
+  }
+  perf_timer.note("channel=%d %dx%d out=%dx%d layers=%d rebuild=%s (size=%d hash=%d dirty_full=%d) "
+                  "region=%dx%d existed=%d pass=%016llx entry=%016llx",
                   channel,
                   width,
                   height,
@@ -4568,7 +4609,10 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
                   int(entry.stack_hash != stack_hash),
                   int(entry.dirty_full),
                   BLI_rcti_size_x(&entry.dirty_region),
-                  BLI_rcti_size_y(&entry.dirty_region));
+                  BLI_rcti_size_y(&entry.dirty_region),
+                  int(entry_existed),
+                  static_cast<unsigned long long>(stack_hash),
+                  static_cast<unsigned long long>(entry.stack_hash));
   if (rebuild_all) {
     if (float_output) {
       /* Scene linear, so the display transform applies to it as it does to a render result. The
@@ -4679,7 +4723,7 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
   if (r_revision != nullptr) {
     *r_revision = entry.revision;
   }
-  composite_cache_enforce_budget(key, width, height);
+  composite_cache_enforce_budget(key, width, height, budget_canvas);
   return entry.ibuf.get();
 }
 

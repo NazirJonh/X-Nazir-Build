@@ -31,6 +31,7 @@
 #include <utility>
 
 #include "paint_curve_patch_effect.hh"
+#include "paint_image_written_bounds.hh"
 
 #include "DNA_image_types.h"
 #include "DNA_mesh_types.h"
@@ -217,6 +218,10 @@ class ImageColorEffect : public CurvePatchEffect {
   {
     return painted_slots_;
   }
+  bool written_pixel_rect(rcti &r_rect) const override;
+  /** The union of the pixels the last re-stamp wrote, exclusive as #WrittenBounds reports it; an
+   * empty `{0, 0, 0, 0}` when nothing was written. */
+  const rcti &written_rect() const;
 
  private:
   /** True when the resolved canvas (Single Image or Texture Slots, including which `Image *` it
@@ -288,6 +293,14 @@ class ImageColorEffect : public CurvePatchEffect {
    * destructor for the four teardown paths and what this reads as on each. */
   bool patch_pixels_on_canvas_ = false;
 
+  /** Union of the pixels the CURRENT re-stamp wrote, across every channel and symmetry pass.
+   * Reset in #begin_restamp, so a commit reads only the final-quality pass. The cropped row
+   * lifecycle turns this into the stored content rectangle. */
+  WrittenBounds written_bounds_;
+  /** Materialized form returned by #written_rect; kept beside the union so the accessor can return
+   * a reference without dangling. */
+  mutable rcti written_rect_cache_ = {0, 0, 0, 0};
+
 #if CURVE_PATCH_PROFILING
   /* DEBUG-cpatch-image: per-restamp wall-clock accumulators (seconds), reset at the top of
    * `begin_restamp()` and reported as one line at the end of `end_restamp()`. Every restamp calls
@@ -349,6 +362,23 @@ ImageColorEffect::ImageColorEffect(PaintModeSettings &paint_mode_settings, std::
    *
    * The step is opened from `session_undo_begin()` instead, which the handoff calls after that
    * abort. */
+}
+
+bool ImageColorEffect::written_pixel_rect(rcti &r_rect) const
+{
+  const rcti &rect = written_rect();
+  if (BLI_rcti_is_empty(&rect)) {
+    return false;
+  }
+  r_rect = rect;
+  return true;
+}
+
+const rcti &ImageColorEffect::written_rect() const
+{
+  written_rect_cache_ = written_bounds_.is_empty() ? rcti{0, 0, 0, 0} :
+                                                     written_bounds_.as_exclusive_rcti();
+  return written_rect_cache_;
 }
 
 void ImageColorEffect::session_undo_begin()
@@ -1126,6 +1156,8 @@ void ImageColorEffect::begin_restamp(const Depsgraph &depsgraph, CurvePatchTarge
    * See `TileSnapshot::accum_gen`. */
   restamp_generation_++;
   painted_slots_ = 0;
+  /* A commit crops to the pixels of its OWN final-quality pass, never to an earlier preview's. */
+  written_bounds_ = WrittenBounds();
 
   /* Curve Patch bypasses `do_brush_action()` entirely for its anchor dab, so the ordinary per-dab
    * call site that builds `PixelNode` pixel data (`sculpt_pbvh_update_pixels()`) never runs for a
@@ -2328,6 +2360,16 @@ void ImageColorEffect::apply_pass(const Depsgraph &depsgraph,
       int cached_tile_x = -1;
       TileSnapshot *cached_snapshot = nullptr;
 
+      /* The accepted pixels of a chunk are produced in ascending `local` order; the span between
+       * the first and the last is the union of every texel this chunk wrote. */
+      if (!chunk.accepted.is_empty()) {
+        add_accepted_run(written_bounds_,
+                         row_start_x,
+                         abs_y,
+                         chunk.accepted.first().local,
+                         chunk.accepted.last().local);
+      }
+
       for (const AcceptedPixel &pixel : chunk.accepted) {
         const int abs_x = row_start_x + pixel.local;
         const int tile_x = abs_x / tile_size;
@@ -2599,6 +2641,26 @@ void ImageColorEffect::end_restamp(CurvePatchTargetState &target)
     }
     if (!dirty_tiles.is_empty()) {
       paint::image::fix_non_manifold_seam_bleeding(*pbvh, image_data.buffers, dirty_tiles);
+    }
+  }
+  /* The seam fix writes bleed texels NEXT TO the patch, outside the `apply_pass()` bounds. Fold
+   * the exact extent those copy commands write into the same union, so the commit crop covers the
+   * bleed without relying on the seam margin alone. The groups address a tile, not the raw image:
+   * v1 only crops the base tile, and a tiled row is refused by the crop anyway. */
+  for (const auto tile_number : dirty_tiles) {
+    if (int(tile_number) != 1001) {
+      continue;
+    }
+    const std::optional<std::reference_wrapper<bke::pbvh::pixels::CopyPixelTile>> copy_tile =
+        pixel_data.tiles_copy_pixels.find_tile(tile_number);
+    if (!copy_tile.has_value()) {
+      continue;
+    }
+    for (const bke::pbvh::pixels::CopyPixelGroup &group : copy_tile->get().groups) {
+      /* `copy_pixels` applies one delta before each write; #add_copy_group_run carries that shift
+       * convention, which its own test pins. */
+      add_copy_group_run(
+          written_bounds_, group.start_destination.x, group.num_deltas, group.start_destination.y);
     }
   }
   /* #mark_image_dirty CONSUMES the dirty state: it clears #PixelNode::flags.dirty and every

@@ -25,6 +25,7 @@
 
 #include "BLI_function_ref.hh"
 #include "BLI_math_base.h"
+#include "BLI_math_vector_types.hh"
 #include "BLI_set.hh"
 #include "BLI_span.hh"
 #include "BLI_string.h"
@@ -974,6 +975,162 @@ MaterialPaintLayer *BKE_paint_layers_curve_patch_effect_add(Material &ma,
                                                             MaterialPaintLayer *owner,
                                                             const char *name,
                                                             Main &bmain);
+
+/* -------------------------------------------------------------------- */
+/** \name Cropped row canvas (Curve Patch effects)
+ *
+ * A Curve Patch effect may store its channel maps cropped to the UV rectangle it actually covers,
+ * keeping the resolution 1:1. The rectangle and the flag saying it is valid live in the payload
+ * (#MaterialPaintLayerCurvePatch::content_rect); every reader asks the helper below, which validates
+ * the rectangle against the maps actually stored, so a stale flag (an expanded map, an undo that
+ * restored a full buffer) is read as "full-size map", never silently stretched.
+ *
+ * Crop applies only to a row of #MA_PAINT_LAYER_SOURCE_CURVE_PATCH with a payload, and only while
+ * #BKE_paint_layers_mapping_remaps reports false.
+ * \{ */
+
+/**
+ * Record \a rect (min_u, min_v, max_u, max_v in the raw content UV of the base tile) as the stored
+ * content rectangle of \a row, and mark the row cropped. The logical map side is taken from
+ * \a ma's current map size (4096 when it names none). Refused (the payload is left as it was) when
+ * \a row is not a Curve Patch row with a payload, \a rect has no positive area, or the row's
+ * mapping remaps the content.
+ */
+void BKE_paint_layers_content_rect_set(Material &ma,
+                                       MaterialPaintLayer &row,
+                                       const float rect[4]);
+
+/**
+ * Read the stored content rectangle of \a row into \a r_rect and return true only when the flag is
+ * set and the rectangle matches the maps actually stored: every channel record that carries a map
+ * (enabled or disabled -- a disabled record keeps its map) has the size
+ * `round(rect_size * logical_side)` (within one texel of the others and of the rectangle), where the
+ * logical side is the side recorded with the crop (#MaterialPaintLayerCurvePatch::content_map_size,
+ * or the material's current size only for a payload that has none), the row's mapping does not
+ * remap, and at least one such map exists. A material size change therefore does not invalidate a
+ * crop whose maps were not resized. False means every caller must read the maps as full-size; a map
+ * whose buffer cannot be read also yields false (nothing about the crop can be validated then),
+ * while #BKE_paint_layers_content_rect_sync keeps such a crop.
+ */
+bool BKE_paint_layers_content_rect_get(const Material &ma,
+                                       const MaterialPaintLayer &row,
+                                       float r_rect[4]);
+
+/**
+ * The stored content rectangle of \a row without validating it against the stored maps: the same
+ * payload, flag, positive-area test and mapping-remap guard as #BKE_paint_layers_content_rect_get,
+ * but no image buffer is acquired. The caller must know it is a description-only path (for example
+ * the Image Editor's per-draw composite description) where the validation cost would be paid every
+ * redraw; every real sampling/composite path must use the checked
+ * #BKE_paint_layers_content_rect_get, or a stale payload would crop the CPU side while the generated
+ * graph still reads the full map. The rectangle is kept honest by
+ * #BKE_paint_layers_content_rect_sync, which runs on the load/undo/edit validation events and clears
+ * a payload that no longer describes its maps.
+ */
+bool BKE_paint_layers_content_rect_get_unchecked(const Material &ma,
+                                                 const MaterialPaintLayer &row,
+                                                 float r_rect[4]);
+
+/** Drop the stored rectangle and the cropped flag of \a row: its maps are full-size again. */
+void BKE_paint_layers_content_rect_clear(Material &ma, MaterialPaintLayer &row);
+
+/**
+ * Re-validate every stored content rectangle of \a ma against the row's stored maps and clear the
+ * stored rectangle of a row whose maps no longer match it. This is the self-heal after a load or an
+ * undo: the file then no longer claims a crop whose maps were replaced. No map is ever written,
+ * resized or replaced. Reading a map's size goes through the image buffer (a file-backed map may be
+ * loaded), so it is done only for a row whose payload claims a crop; a row without
+ * #MA_CURVE_PATCH_CONTENT_CROPPED is never touched.
+ * A map whose buffer cannot be read is *not* treated as a size mismatch: the stored rectangle is
+ * kept and a later sync decides, so a temporary I/O failure cannot make the loss permanent.
+ * Only a material that actually lost a crop is tagged for a rebuild.
+ *
+ * A row is kept when it is a Curve Patch row whose rectangle, measured against
+ * #MaterialPaintLayerCurvePatch::content_map_size, still matches every stored map. The material's
+ * current #Material::paint_layers_image_size is deliberately not consulted: a size change does not
+ * resize existing maps, so the stored crop remains valid for them until they are actually replaced.
+ * A remapping row keeps its stored crop (its maps still match; the crop simply does not apply while
+ * the mapping exists). Call on the main thread; it walks the stack and may tag \a ma.
+ */
+void BKE_paint_layers_content_rect_sync(Material &ma);
+
+/**
+ * The pixel size of the map stored in \a row's first channel record that carries one (whatever its
+ * enabled state -- this is the same set #BKE_paint_layers_content_rect_get validates), or `{0, 0}`
+ * when the row has no maps at all or none of them has a readable buffer. This is the actual
+ * (possibly cropped) map size, so consumers that resample the row's maps use it, not the logical
+ * side of the material.
+ */
+int2 BKE_paint_layers_content_pixel_size(const Material &ma, const MaterialPaintLayer &row);
+
+/**
+ * The bytes the stored maps of \a row occupy in memory, summed over the unique images of its
+ * channel records (enabled or not), and their number and (first readable) pixel size. This is the
+ * value the cropped-row optimization moves, so diagnostics and tests read it instead of guessing
+ * from the logical side. A map whose buffer cannot be read contributes nothing.
+ */
+int64_t BKE_paint_layers_content_maps_memory(const Material &ma,
+                                             const MaterialPaintLayer &row,
+                                             int *r_maps_num,
+                                             int2 *r_side);
+
+/**
+ * Whether \a image stores its content in one buffer that a crop can resize: a non-tiled image, or a
+ * tiled image with exactly one tile whose number is the base tile 1001. Production Curve Patch maps
+ * are tiled even when they hold only tile 1001, so the crop and the buffer swap accept that shape;
+ * a multi-tile map, or a tiled map whose only tile is not 1001, is refused.
+ */
+bool BKE_paint_layers_content_image_is_single_tile(const Image &image);
+
+/**
+ * Give \a image a buffer of \a new_size, copy the \a copy_size rectangle at \a src_pos of the old
+ * buffer to \a dst_pos of the new one, and fill everything outside that rectangle with \a fill.
+ * The byte / float nature of the buffer is kept (a map that carries both keeps both), and every
+ * paint-layer map stays four-channel.
+ *
+ * The copy rectangle is clipped to both the source and the destination buffer, so a position that
+ * hangs over an edge copies only the part inside. The rest of the new buffer is \a fill; a caller
+ * expanding a cropped row passes transparent black.
+ *
+ * A single-buffer image is swapped through #BKE_image_replace_imbuf, so a generated image's stored
+ * size and float flag follow it and a full partial update is marked. A tiled image with only tile
+ * 1001 has that tile's buffer resized in place, with the tile's generation size and the image's
+ * dirty flag updated to match. The Image datablock itself is never replaced.
+ *
+ * \return false when \a new_size or \a copy_size is invalid (a side of zero or less, or a negative
+ * copy size), when \a image has no buffer, or when the image is not single-buffer or a tiled
+ * single-tile map. \a image is then left as it was.
+ */
+bool BKE_paint_layers_content_image_resize(Image &image,
+                                           int2 new_size,
+                                           int2 src_pos,
+                                           int2 dst_pos,
+                                           int2 copy_size,
+                                           const float4 &fill);
+
+/**
+ * Apply #BKE_paint_layers_content_image_resize to every map of \a row: every channel record that
+ * carries an image, whether its channel is enabled or disabled (a disabled record keeps its map
+ * and may be switched back on). A map shared by two records is resized once.
+ *
+ * Every target is validated before any of them is touched, so a row with a missing buffer or a
+ * map of an unsupported kind is left as it was instead of being half resized. A row with no maps
+ * at all has nothing to do and reports true.
+ *
+ * The material is not tagged here: resizing storage preserves the row's look, and the caller that
+ * records or clears the content rectangle tags the description itself.
+ *
+ * \return false when the arguments are invalid, or when any target map cannot be resized.
+ */
+bool BKE_paint_layers_content_maps_resize(Material &ma,
+                                          MaterialPaintLayer &row,
+                                          int2 new_size,
+                                          int2 src_pos,
+                                          int2 dst_pos,
+                                          int2 copy_size,
+                                          const float4 &fill);
+
+/** \} */
 
 /**
  * Add a Curve Patch mask correction to \a layer's mask stack: one Base Color map, stamped by the

@@ -43,6 +43,82 @@ TEST(paint_image_written_bounds, adjacent_texels_share_the_shared_edge)
   EXPECT_EQ(rect.ymax, 1);
 }
 
+TEST(paint_image_written_bounds, a_span_is_an_exclusive_run_on_one_row)
+{
+  WrittenBounds bounds;
+  bounds.add_span(3, 7, 4);
+  ASSERT_FALSE(bounds.is_empty());
+  const rcti rect = bounds.as_exclusive_rcti();
+  EXPECT_EQ(rect.xmin, 3);
+  EXPECT_EQ(rect.xmax, 7);
+  EXPECT_EQ(rect.ymin, 4);
+  EXPECT_EQ(rect.ymax, 5);
+}
+
+TEST(paint_image_written_bounds, an_empty_span_changes_nothing)
+{
+  WrittenBounds bounds;
+  bounds.add_span(5, 5, 2);
+  EXPECT_TRUE(bounds.is_empty());
+  bounds.add_span(8, 3, 2);
+  EXPECT_TRUE(bounds.is_empty());
+}
+
+TEST(paint_image_written_bounds, an_accepted_run_matches_adding_each_texel)
+{
+  /* A run with gaps: the accepted pixels are 3, 5 and 8, but the span union is [3, 9). */
+  WrittenBounds run;
+  add_accepted_run(run, 100, 7, 3, 8);
+  WrittenBounds texels;
+  for (const int local : {3, 5, 8}) {
+    texels.add(100 + local, 7);
+  }
+  const rcti run_rect = run.as_exclusive_rcti();
+  const rcti texel_rect = texels.as_exclusive_rcti();
+  EXPECT_EQ(run_rect.xmin, texel_rect.xmin);
+  EXPECT_EQ(run_rect.xmax, texel_rect.xmax);
+  EXPECT_EQ(run_rect.ymin, texel_rect.ymin);
+  EXPECT_EQ(run_rect.ymax, texel_rect.ymax);
+
+  /* A contiguous run is the same case with no gap. */
+  WrittenBounds contiguous;
+  add_accepted_run(contiguous, 10, 2, 4, 6);
+  WrittenBounds single_texels;
+  for (const int local : {4, 5, 6}) {
+    single_texels.add(10 + local, 2);
+  }
+  const rcti contiguous_rect = contiguous.as_exclusive_rcti();
+  const rcti single_rect = single_texels.as_exclusive_rcti();
+  EXPECT_EQ(contiguous_rect.xmin, single_rect.xmin);
+  EXPECT_EQ(contiguous_rect.xmax, single_rect.xmax);
+  EXPECT_EQ(contiguous_rect.ymin, single_rect.ymin);
+  EXPECT_EQ(contiguous_rect.ymax, single_rect.ymax);
+}
+
+TEST(paint_image_written_bounds, an_inverted_accepted_run_changes_nothing)
+{
+  WrittenBounds bounds;
+  add_accepted_run(bounds, 0, 0, 5, 4);
+  EXPECT_TRUE(bounds.is_empty());
+}
+
+TEST(paint_image_written_bounds, a_copy_group_run_starts_one_texel_past_its_destination)
+{
+  /* The seam-bleed shift convention: a group writes `[start + 1, start + num_deltas + 1)`. */
+  WrittenBounds bounds;
+  add_copy_group_run(bounds, 10, 4, 6);
+  ASSERT_FALSE(bounds.is_empty());
+  const rcti rect = bounds.as_exclusive_rcti();
+  EXPECT_EQ(rect.xmin, 11);
+  EXPECT_EQ(rect.xmax, 15);
+  EXPECT_EQ(rect.ymin, 6);
+  EXPECT_EQ(rect.ymax, 7);
+
+  WrittenBounds empty;
+  add_copy_group_run(empty, 10, 0, 6);
+  EXPECT_TRUE(empty.is_empty());
+}
+
 TEST(paint_image_written_bounds, merging_two_unions_keeps_the_far_corners)
 {
   WrittenBounds first;

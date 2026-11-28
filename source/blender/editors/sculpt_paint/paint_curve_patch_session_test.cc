@@ -2,32 +2,46 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "testing/testing.h"
 
 #include "BKE_gtest_base.hh"
 #include "BKE_brush.hh"
+#include "BKE_global.hh"
+#include "BKE_image.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
+#include "BKE_material.hh"
 #include "BKE_object_types.hh"
 #include "BKE_paint_layers.hh"
 
 #include "DNA_brush_types.h"
+#include "DNA_image_types.h"
 #include "DNA_material_types.h"
 #include "DNA_object_types.h"
+
+#include "IMB_imbuf.hh"
+#include "IMB_imbuf_types.hh"
+
+#include "MEM_guardedalloc.h"
 
 #include "ED_curve_patch.hh"
 
 #include "BLI_math_matrix.hh"
 #include "BLI_math_rotation.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_index_range.hh"
 #include "BLI_set.hh"
 
 #include "paint_curve_patch_layer.hh"
 #include "paint_curve_patch_session.hh"
 #include "paint_curve_patch_targets.hh"
+#include "paint_image_curve_patch.hh"
+#include "paint_image_written_bounds.hh"
 
 #include "mesh/sculpt_intern.hh"
 
@@ -207,7 +221,11 @@ TEST_F(paint_curve_patch_session, target_for_misses_unknown_object)
 /** Minimal effect used to exercise the target predicates without a sculpt session. */
 class test_effect : public CurvePatchEffect {
  public:
-  explicit test_effect(const bool has_content) : has_content_(has_content) {}
+  explicit test_effect(const bool has_content,
+                       const std::optional<rcti> written = std::nullopt)
+      : has_content_(has_content), written_(written)
+  {
+  }
 
   UpdateType update_type() const override
   {
@@ -241,9 +259,18 @@ class test_effect : public CurvePatchEffect {
   {
     return 0;
   }
+  bool written_pixel_rect(rcti &r_rect) const override
+  {
+    if (!written_.has_value()) {
+      return false;
+    }
+    r_rect = *written_;
+    return true;
+  }
 
  private:
   bool has_content_;
+  std::optional<rcti> written_;
 };
 
 /** A non-null sentinel is enough: none of these tests dereferences the cache. */
@@ -299,6 +326,27 @@ TEST_F(paint_curve_patch_session, commit_without_content_opens_no_step)
   EXPECT_FALSE(curve_patch_session_has_commit_content(session));
   primary.effect = std::make_unique<test_effect>(true);
   EXPECT_TRUE(curve_patch_session_has_commit_content(session));
+}
+
+TEST_F(paint_curve_patch_session, session_written_rect_reads_the_primary_effect)
+{
+  /* The exact read the modal and mode-exit commit paths perform: the session's primary effect is
+   * the only source of the final re-stamp's written rectangle. */
+  CurvePatchSession session;
+  CurvePatchObjectTarget &primary = session.targets[session.targets.append_and_get_index_as()];
+  primary.is_primary = true;
+  primary.effect = std::make_unique<test_effect>(false, rcti{10, 20, 30, 40});
+
+  rcti rect = {0, 0, 0, 0};
+  ASSERT_TRUE(curve_patch_layer_session_written_rect(session, rect));
+  EXPECT_EQ(rect.xmin, 10);
+  EXPECT_EQ(rect.xmax, 20);
+  EXPECT_EQ(rect.ymin, 30);
+  EXPECT_EQ(rect.ymax, 40);
+
+  /* An effect that wrote nothing reports false rather than handing back a rectangle. */
+  primary.effect = std::make_unique<test_effect>(false);
+  EXPECT_FALSE(curve_patch_layer_session_written_rect(session, rect));
 }
 
 TEST_F(paint_curve_patch_session, shared_mesh_dedup_uses_the_data_id)
@@ -581,5 +629,835 @@ TEST_F(paint_curve_patch_session, curve_patch_stroke_target_table)
 
   BKE_main_free(bmain);
 }
+
+/* -------------------------------------------------------------------- */
+/** \name Cropped row lifecycle
+ *
+ * The helpers below build the smallest real material a Curve Patch row needs: a generated map
+ * whose pixels record their own coordinate, so a moved or re-cropped map is checked pixel by
+ * pixel. The lifecycle functions under test only need the material and the row -- no object, no
+ * sculpt session.
+ * \{ */
+
+namespace {
+
+Image *add_lifecycle_image(Main &bmain, const char *name, const int side)
+{
+  const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  Image *image = BKE_image_add_generated(
+      &bmain, side, side, name, 32, false, IMA_GENTYPE_BLANK, clear, false, true, false);
+  if (image == nullptr) {
+    return nullptr;
+  }
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+  if (ibuf == nullptr) {
+    return nullptr;
+  }
+  uchar *pixels = ibuf->byte_data_for_write();
+  for (const int y : IndexRange(ibuf->y)) {
+    for (const int x : IndexRange(ibuf->x)) {
+      const int64_t i = (int64_t(y) * ibuf->x + x) * 4;
+      pixels[i + 0] = uchar(x % 251);
+      pixels[i + 1] = uchar(y % 251);
+      pixels[i + 2] = 128;
+      pixels[i + 3] = 255;
+    }
+  }
+  BKE_image_release_ibuf(image, ibuf, lock);
+  return image;
+}
+
+/** The production shape of a row map: a generated UDIM image with only the base tile 1001, as
+ * #BKE_paint_layers_target_ensure_writable creates every paint-layer map. */
+Image *add_lifecycle_tiled_image(Main &bmain, const char *name, const int side)
+{
+  const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  Image *image = BKE_image_add_generated(
+      &bmain, side, side, name, 32, false, IMA_GENTYPE_BLANK, clear, false, true, /*tiled=*/true);
+  if (image == nullptr) {
+    return nullptr;
+  }
+  ImageUser iuser;
+  BKE_imageuser_default(&iuser);
+  iuser.tile = 1001;
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(image, &iuser, &lock);
+  if (ibuf == nullptr) {
+    return nullptr;
+  }
+  uchar *pixels = ibuf->byte_data_for_write();
+  for (const int y : IndexRange(ibuf->y)) {
+    for (const int x : IndexRange(ibuf->x)) {
+      const int64_t i = (int64_t(y) * ibuf->x + x) * 4;
+      pixels[i + 0] = uchar(x % 251);
+      pixels[i + 1] = uchar(y % 251);
+      pixels[i + 2] = 128;
+      pixels[i + 3] = 255;
+    }
+  }
+  BKE_image_release_ibuf(image, ibuf, lock);
+  return image;
+}
+
+/** A Curve Patch row with one enabled Base Color map. */
+MaterialPaintLayer *add_lifecycle_row(Main &bmain, Material &ma, Image &image)
+{
+  MaterialPaintLayer *owner = BKE_paint_layers_add(ma, "Owner", nullptr, PaintLayerPlace::Above);
+  if (owner == nullptr) {
+    return nullptr;
+  }
+  MaterialPaintLayer *row = BKE_paint_layers_curve_patch_effect_add(
+      ma, owner, "Patch", bmain);
+  if (row == nullptr) {
+    return nullptr;
+  }
+  if (!BKE_paint_layers_channel_set_image(ma, row, PAINT_MATERIAL_CHANNEL_BASE_COLOR, &image)) {
+    return nullptr;
+  }
+  return row;
+}
+
+void read_lifecycle_pixel(Image &image, const int x, const int y, uchar r_rgba[4])
+{
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(&image, nullptr, &lock);
+  ASSERT_NE(ibuf, nullptr);
+  const uchar *pixels = ibuf->byte_data();
+  ASSERT_NE(pixels, nullptr);
+  const int64_t i = (int64_t(y) * ibuf->x + x) * 4;
+  for (const int channel : IndexRange(4)) {
+    r_rgba[channel] = pixels[i + channel];
+  }
+  BKE_image_release_ibuf(&image, ibuf, lock);
+}
+
+/** Write a distinguishable pattern into the exclusive pixel rectangle of \a image. */
+void stamp_lifecycle_rect(Image &image, const rcti &rect)
+{
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(&image, nullptr, &lock);
+  ASSERT_NE(ibuf, nullptr);
+  uchar *pixels = ibuf->byte_data_for_write();
+  ASSERT_NE(pixels, nullptr);
+  for (int y = rect.ymin; y < rect.ymax; y++) {
+    for (int x = rect.xmin; x < rect.xmax; x++) {
+      const int64_t i = (int64_t(y) * ibuf->x + x) * 4;
+      pixels[i + 0] = uchar(x % 251);
+      pixels[i + 1] = uchar(y % 251);
+      pixels[i + 2] = 77;
+      pixels[i + 3] = 255;
+    }
+  }
+  BKE_image_release_ibuf(&image, ibuf, lock);
+}
+
+/** Crop \a row's full map to the \a side square at (\a x0, \a y0), recording the matching rect. */
+bool crop_lifecycle_row(Material &ma,
+                        MaterialPaintLayer &row,
+                        const int map_side,
+                        const int x0,
+                        const int y0,
+                        const int side)
+{
+  if (!BKE_paint_layers_content_maps_resize(ma,
+                                            row,
+                                            int2(side, side),
+                                            int2(x0, y0),
+                                            int2(0, 0),
+                                            int2(side, side),
+                                            float4(0.0f)))
+  {
+    return false;
+  }
+  const float rect[4] = {float(x0) / float(map_side),
+                         float(y0) / float(map_side),
+                         float(x0 + side) / float(map_side),
+                         float(y0 + side) / float(map_side)};
+  BKE_paint_layers_content_rect_set(ma, row, rect);
+  float check[4];
+  return BKE_paint_layers_content_rect_get(ma, row, check);
+}
+
+}  // namespace
+
+class paint_curve_patch_content_lifecycle : public bke::BlenderGTestBase {
+ public:
+  Main *bmain = nullptr;
+
+  void SetUp() override
+  {
+    bmain = BKE_main_new();
+    G_MAIN = bmain;
+  }
+  void TearDown() override
+  {
+    G_MAIN = nullptr;
+    BKE_main_free(bmain);
+  }
+};
+
+TEST_F(paint_curve_patch_content_lifecycle, entry_expands_a_cropped_row)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "CropLifecycle");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "CropLifecycleMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  /* Entry: the stored rect moves its pixels to their UV place and clears the flag. */
+  curve_patch_layer_content_expand(*ma, *row);
+
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+
+  uchar pixel[4];
+  read_lifecycle_pixel(*image, 0, 0, pixel);
+  EXPECT_EQ(pixel[0], 0) << "outside the stored rect is transparent fill";
+  EXPECT_EQ(pixel[1], 0);
+  EXPECT_EQ(pixel[2], 0);
+  EXPECT_EQ(pixel[3], 0);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, tiled_production_map_runs_the_whole_crop_lifecycle)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "CropTiled");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_tiled_image(*bmain, "CropTiledMap", map_side);
+  ASSERT_NE(image, nullptr);
+  image->seam_margin = 8;
+  ASSERT_EQ(image->source, IMA_SRC_TILED)
+      << "production rows create their maps through the tiled path";
+  ASSERT_TRUE(BKE_paint_layers_content_image_is_single_tile(*image));
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  /* Crop a tiled map: the storage helper must resize tile 1001 in place, not refuse it. */
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512));
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  int width = 0;
+  int height = 0;
+  BKE_image_get_size(image, nullptr, &width, &height);
+  EXPECT_EQ(width, 512);
+  EXPECT_EQ(height, 512);
+
+  /* Entry expands what the session will paint; the commit crops the final written bounds. */
+  bool was_cropped = false;
+  rcti entry_px = {0, 0, 0, 0};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px));
+  EXPECT_TRUE(was_cropped);
+  EXPECT_EQ(entry_px.xmin, 256);
+  EXPECT_EQ(entry_px.xmax, 768);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+
+  const rcti written{300, 600, 300, 600};
+  curve_patch_layer_content_crop_after_session(ma, row->marker, &written, true);
+
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(320));
+  BKE_image_get_size(image, nullptr, &width, &height);
+  EXPECT_EQ(width, 320);
+  EXPECT_EQ(height, 320);
+
+  uchar pixel[4];
+  read_lifecycle_pixel(*image, 0, 0, pixel);
+  EXPECT_EQ(pixel[0], uchar(290 % 251)) << "the crop starts at the expanded map's (290,290)";
+  EXPECT_EQ(pixel[1], uchar(290 % 251));
+  EXPECT_EQ(pixel[2], 128);
+  EXPECT_EQ(pixel[3], 255);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, entry_preserves_the_cropped_pixels)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "CropPreserve");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "CropPreserveMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  curve_patch_layer_content_expand(*ma, *row);
+
+  uchar pixel[4];
+  read_lifecycle_pixel(*image, 256, 256, pixel);
+  EXPECT_EQ(pixel[0], uchar(256 % 251)) << "the old map's (0,0) now sits at (256,256)";
+  EXPECT_EQ(pixel[1], uchar(256 % 251));
+  EXPECT_EQ(pixel[2], 128);
+  EXPECT_EQ(pixel[3], 255);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, commit_crops_to_the_written_rectangle)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "CropCommit");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "CropCommitMap", map_side);
+  ASSERT_NE(image, nullptr);
+  image->seam_margin = 8;
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+  /* Entry expands the row; the commit then crops the pixels the final re-stamp wrote. */
+  curve_patch_layer_content_expand(*ma, *row);
+
+  /* 300x300 written area + 8 seam texels + 2 more = 310, rounded up to 320. */
+  const rcti written{300, 600, 300, 600};
+  ASSERT_TRUE(curve_patch_layer_content_crop(*ma, *row, written));
+
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(320));
+  EXPECT_NEAR(rect[0], 290.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[1], 290.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[2], 610.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[3], 610.0f / float(map_side), 1e-6f);
+
+  uchar pixel[4];
+  read_lifecycle_pixel(*image, 0, 0, pixel);
+  EXPECT_EQ(pixel[0], uchar(290 % 251)) << "the cropped map starts at the expanded map's (290,290)";
+  EXPECT_EQ(pixel[1], uchar(290 % 251));
+  EXPECT_EQ(pixel[2], 128);
+  EXPECT_EQ(pixel[3], 255);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, crop_never_shrinks_twice)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "CropTwice");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "CropTwiceMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+  curve_patch_layer_content_expand(*ma, *row);
+
+  const rcti written{300, 600, 300, 600};
+  ASSERT_TRUE(curve_patch_layer_content_crop(*ma, *row, written));
+  const int2 first_size = BKE_paint_layers_content_pixel_size(*ma, *row);
+
+  /* A second crop of the same row is a no-op: the stored rect keeps describing the first one. */
+  EXPECT_FALSE(curve_patch_layer_content_crop(*ma, *row, written));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), first_size);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, empty_written_rectangle_keeps_the_row_full)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "CropEmpty");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "CropEmptyMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  EXPECT_FALSE(curve_patch_layer_content_crop(*ma, *row, rcti{0, 0, 0, 0}));
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, cropped_row_session_end_crops_after_the_free)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "CropSessionEnd");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "CropSessionEndMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  /* The state the session leaves behind when it ends: the row was cropped at entry, expanded for
+   * the edit, and the final re-stamp wrote inside the expanded map. This calls the same function
+   * both commit paths call AFTER `curve_patch_session_free`. */
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+  curve_patch_layer_content_expand(*ma, *row);
+
+  const rcti written{300, 600, 300, 600};
+  curve_patch_layer_content_crop_after_session(ma, row->marker, &written, true);
+
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(320));
+  EXPECT_NEAR(rect[0], 290.0f / float(map_side), 1e-6f);
+
+  uchar pixel[4];
+  read_lifecycle_pixel(*image, 0, 0, pixel);
+  EXPECT_EQ(pixel[0], uchar(290 % 251)) << "crop starts at the expanded map's (290,290)";
+  EXPECT_EQ(pixel[1], uchar(290 % 251));
+  EXPECT_EQ(pixel[2], 128);
+  EXPECT_EQ(pixel[3], 255);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, esc_on_a_layer_effect_still_commits_and_crops)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "CropEscApplies");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "CropEscAppliesMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+  curve_patch_layer_content_expand(*ma, *row);
+
+  /* The exact predicate `curve_patch_edit_session_finish` uses: a Stack Layers row has no Cancel,
+   * so Esc takes the commit branch (`committed` becomes true) and the crop below must run. */
+  CurvePatchSession session;
+  session.layer_material = ma;
+  session.layer_row_marker = row->marker;
+  session.layer_content_was_cropped = true;
+
+  const bool is_cancel = true;
+  const bool cancel_patch = curve_patch_session_cancel_applies(session, is_cancel);
+  EXPECT_FALSE(cancel_patch) << "Esc applies on a layer effect, it does not cancel";
+  const bool committed = !cancel_patch;
+  ASSERT_TRUE(committed);
+
+  const rcti written{300, 600, 300, 600};
+  curve_patch_layer_content_crop_after_session(
+      ma, session.layer_row_marker, &written, session.layer_content_was_cropped);
+
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(320));
+  EXPECT_NEAR(rect[0], 290.0f / float(map_side), 1e-6f);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, full_row_commit_bootstraps_the_crop)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "CropFullRow");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "CropFullRowMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  /* A row that entered full is cropped by its first commit: the crop of a fresh effect is the
+   * bootstrap of the optimization, not a storage change reserved for already-cropped rows. */
+  const rcti written{100, 400, 100, 400};
+  curve_patch_layer_content_crop_after_session(ma, row->marker, &written, false);
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(320));
+  EXPECT_NEAR(rect[0], 90.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[1], 90.0f / float(map_side), 1e-6f);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_entry_expands_and_captures_the_entry_rect)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDEntry");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDEntryMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  /* The exact entry step of #curve_patch_layer_activate_2d: remember the stored rectangle and
+   * expand to the full logical map before the session resets and stamps it. */
+  bool was_cropped = false;
+  rcti entry_px = {0, 0, 0, 0};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px));
+
+  EXPECT_TRUE(was_cropped);
+  EXPECT_EQ(entry_px.xmin, 256);
+  EXPECT_EQ(entry_px.xmax, 768);
+  EXPECT_EQ(entry_px.ymin, 256);
+  EXPECT_EQ(entry_px.ymax, 768);
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_commit_crops_to_the_final_raster_bounds)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDCommit");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDCommitMap", map_side);
+  ASSERT_NE(image, nullptr);
+  image->seam_margin = 8;
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  bool was_cropped = false;
+  rcti entry_px = {0, 0, 0, 0};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px));
+  ASSERT_TRUE(was_cropped);
+
+  /* The final re-stamp accumulates the texels it stored into one #WrittenBounds; the commit turns
+   * that into the exclusive rectangle it hands to the crop. */
+  WrittenBounds bounds;
+  bounds.add_span(300, 600, 300);
+  bounds.add_span(300, 600, 599);
+  ASSERT_FALSE(bounds.is_empty());
+  const rcti written = bounds.as_exclusive_rcti();
+  EXPECT_EQ(written.xmin, 300);
+  EXPECT_EQ(written.xmax, 600);
+  EXPECT_EQ(written.ymin, 300);
+  EXPECT_EQ(written.ymax, 600);
+
+  /* What #image_curve_patch_session_commit runs after the session (and its row pointer) is gone. */
+  curve_patch_layer_content_crop_after_session(ma, row->marker, &written, was_cropped);
+
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(320));
+  EXPECT_NEAR(rect[0], 290.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[1], 290.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[2], 610.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[3], 610.0f / float(map_side), 1e-6f);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_commit_without_written_pixels_keeps_the_row_full)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDNoPixels");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDNoPixelsMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  bool was_cropped = false;
+  rcti entry_px = {0, 0, 0, 0};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px));
+  ASSERT_TRUE(was_cropped);
+
+  /* A final re-stamp that wrote nothing hands the commit an empty rectangle (nullptr), which must
+   * leave the expanded map full with the flag cleared rather than recrop it blindly. */
+  curve_patch_layer_content_crop_after_session(ma, row->marker, nullptr, was_cropped);
+
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_commit_epilogue_crops_after_its_session_free)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDEpilogue");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDEpilogueMap", map_side);
+  ASSERT_NE(image, nullptr);
+  image->seam_margin = 8;
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  bool was_cropped = false;
+  rcti entry_px = {0, 0, 0, 0};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px));
+  ASSERT_TRUE(was_cropped);
+
+  /* The exact tail of #image_curve_patch_session_commit, driven without a bContext: the session
+   * carries only the row address and the crop state, and the written bounds the final re-stamp
+   * would have accumulated. The session is owned by the call, so reading it afterwards is not an
+   * option -- the crop has to come from the state captured before the free. */
+  WrittenBounds bounds;
+  bounds.add_span(300, 600, 300);
+  bounds.add_span(300, 600, 599);
+  ASSERT_FALSE(bounds.is_empty());
+  ImageCurvePatchSession *session = MEM_new<ImageCurvePatchSession>(__func__);
+  session->image = image;
+  session->layer_material = ma;
+  session->layer_row_marker = row->marker;
+  session->layer_content_was_cropped = was_cropped;
+  image_curve_patch_session_commit_epilogue(session, bounds);
+
+  EXPECT_FALSE(image_curve_patch_session_active()) << "the epilogue releases the session slot";
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(320));
+  EXPECT_NEAR(rect[0], 290.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[2], 610.0f / float(map_side), 1e-6f);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_commit_keeps_the_row_full_on_a_swapped_map)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDSwap");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDSwapMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  /* A second channel map: the crop resizes and measures EVERY map of the row, so the guard has to
+   * cover every one of them, not only the reference (the first) map. */
+  Image *roughness = add_lifecycle_image(*bmain, "TwoDSwapRoughness", map_side);
+  ASSERT_NE(roughness, nullptr);
+  ASSERT_NE(BKE_paint_layers_channel_add(*ma, row, PAINT_MATERIAL_CHANNEL_ROUGHNESS), nullptr);
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*ma, row, PAINT_MATERIAL_CHANNEL_ROUGHNESS, roughness));
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  bool was_cropped = false;
+  rcti entry_px = {0, 0, 0, 0};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px));
+  ASSERT_TRUE(was_cropped);
+  /* The session's reference image is the row's first map; both maps are the full side now. */
+  ASSERT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+
+  /* Mid-session replacement of the non-first channel with a map of another size. The written
+   * rectangle is still measured in the reference map's pixels, so cropping every map to it would
+   * place this channel's window in the wrong UV spot -- and, once all maps were the same size, the
+   * validator would no longer be able to notice. The row must stay full instead. */
+  Image *swapped = add_lifecycle_image(*bmain, "TwoDSwapReplaced", 700);
+  ASSERT_NE(swapped, nullptr);
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*ma, row, PAINT_MATERIAL_CHANNEL_ROUGHNESS, swapped));
+  ASSERT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side))
+      << "the reference (first) map still has the reference size";
+
+  WrittenBounds bounds;
+  bounds.add_span(300, 600, 300);
+  bounds.add_span(300, 600, 599);
+  ImageCurvePatchSession *session = MEM_new<ImageCurvePatchSession>(__func__);
+  session->image = image;
+  session->layer_material = ma;
+  session->layer_row_marker = row->marker;
+  session->layer_content_was_cropped = was_cropped;
+  image_curve_patch_session_commit_epilogue(session, bounds);
+
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *row, rect))
+      << "the flag is cleared, so the row is read as full-size";
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+  void *lock = nullptr;
+  ImBuf *swapped_ibuf = BKE_image_acquire_ibuf(swapped, nullptr, &lock);
+  ASSERT_NE(swapped_ibuf, nullptr);
+  EXPECT_EQ(swapped_ibuf->x, 700) << "no map was cropped";
+  EXPECT_EQ(swapped_ibuf->y, 700);
+  BKE_image_release_ibuf(swapped, swapped_ibuf, lock);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_entry_refuses_when_a_cropped_row_cannot_expand)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDNoExpand");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDNoExpandMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  /* A paint-layer map must be a File or Generated image with the Image (or legacy UV_TEST) type;
+   * any other type makes `BKE_paint_layers_content_maps_resize` refuse while the stored rectangle
+   * still validates (the buffer stays readable), which is exactly the "cropped but cannot expand"
+   * state the entry must not stamp through. */
+  image->type = IMA_TYPE_COMPOSITE;
+
+  bool was_cropped = false;
+  rcti entry_px = {0, 0, 0, 0};
+  EXPECT_FALSE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px));
+  EXPECT_TRUE(was_cropped);
+  EXPECT_TRUE(BLI_rcti_is_empty(&entry_px));
+
+  /* The row is still cropped: the failed expand left the storage and the flag exactly as they
+   * were, so the entry refuses without corrupting the description. */
+  float rect[4];
+  EXPECT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512));
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_cancel_restores_the_entry_crop)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDCancel");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDCancelMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  bool was_cropped = false;
+  rcti entry_px = {0, 0, 0, 0};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px));
+  ASSERT_TRUE(was_cropped);
+
+  /* The cancel restores the pristine pixels -- which the entry expanded to a full map -- and then
+   * re-crops to the exact rectangle the session opened with (no seam margin, no rounding), so
+   * cancel changes no storage at all. */
+  curve_patch_layer_content_crop_after_session(
+      ma, row->marker, &entry_px, was_cropped, /*exact=*/true);
+
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512));
+  EXPECT_NEAR(rect[0], 256.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[1], 256.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[2], 768.0f / float(map_side), 1e-6f);
+  EXPECT_NEAR(rect[3], 768.0f / float(map_side), 1e-6f);
+
+  /* A second cancel restores the same rectangle: the exact mode does not grow the storage the way
+   * the seam-margin crop of the same rectangle would. */
+  bool second_was_cropped = false;
+  rcti second_entry_px = {0, 0, 0, 0};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, second_was_cropped, second_entry_px));
+  ASSERT_TRUE(second_was_cropped);
+  ASSERT_FALSE(BLI_rcti_is_empty(&second_entry_px));
+  curve_patch_layer_content_crop_after_session(
+      ma, row->marker, &second_entry_px, second_was_cropped, /*exact=*/true);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512));
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_full_row_commit_bootstraps_the_crop)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDFull");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDFullMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  bool was_cropped = true;
+  rcti entry_px = {1, 2, 3, 4};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px));
+
+  EXPECT_FALSE(was_cropped);
+  EXPECT_TRUE(BLI_rcti_is_empty(&entry_px));
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+
+  /* A full row is cropped by its first commit: the crop of a fresh effect is the bootstrap of the
+   * optimization. (A cancel passes nullptr and leaves it full.) */
+  const rcti written{100, 400, 100, 400};
+  curve_patch_layer_content_crop_after_session(ma, row->marker, &written, was_cropped);
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(320));
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, three_d_refused_entry_keeps_the_entry_crop)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "ThreeDRefusedEntry");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "ThreeDRefusedEntryMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  /* The brush switch now runs BEFORE the expand, so a refused switch returns with the storage
+   * untouched: the crop still describes the 512 map. */
+  float entry_rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, entry_rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512));
+  EXPECT_NEAR(entry_rect[0], 0.25f, 1e-6f);
+  EXPECT_NEAR(entry_rect[2], 0.75f, 1e-6f);
+
+  /* Once the switch succeeds the entry expands; a later refusal (no session) must restore the
+   * exact entry rectangle, not leave the full map behind. The entry_px computation mirrors the
+   * production one in `curve_patch_layer_activate`. */
+  curve_patch_layer_content_expand(*ma, *row);
+  ASSERT_FALSE(BKE_paint_layers_content_rect_get(*ma, *row, entry_rect));
+  ASSERT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+
+  const int2 map_size = BKE_paint_layers_content_pixel_size(*ma, *row);
+  const rcti entry_px{int(std::lround(0.25f * float(map_size.x))),
+                      int(std::lround(0.75f * float(map_size.x))),
+                      int(std::lround(0.25f * float(map_size.y))),
+                      int(std::lround(0.75f * float(map_size.y)))};
+  curve_patch_layer_content_crop_after_session(
+      ma, row->marker, &entry_px, /*was_cropped=*/true, /*exact=*/true);
+
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, entry_rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512));
+  EXPECT_NEAR(entry_rect[0], 0.25f, 1e-6f);
+  EXPECT_NEAR(entry_rect[1], 0.25f, 1e-6f);
+  EXPECT_NEAR(entry_rect[2], 0.75f, 1e-6f);
+  EXPECT_NEAR(entry_rect[3], 0.75f, 1e-6f);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, passive_wrap_matches_the_full_row_result)
+{
+  const int map_side = 1024;
+  Material *control_ma = BKE_material_add(bmain, "PassiveControl");
+  control_ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  control_ma->paint_layers_image_size = map_side;
+  Image *control_image = add_lifecycle_image(*bmain, "PassiveControlMap", map_side);
+  ASSERT_NE(control_image, nullptr);
+  MaterialPaintLayer *control_row = add_lifecycle_row(*bmain, *control_ma, *control_image);
+  ASSERT_NE(control_row, nullptr);
+
+  Material *test_ma = BKE_material_add(bmain, "PassiveCropped");
+  test_ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  test_ma->paint_layers_image_size = map_side;
+  Image *test_image = add_lifecycle_image(*bmain, "PassiveCroppedMap", map_side);
+  ASSERT_NE(test_image, nullptr);
+  MaterialPaintLayer *test_row = add_lifecycle_row(*bmain, *test_ma, *test_image);
+  ASSERT_NE(test_row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*test_ma, *test_row, map_side, 256, 256, 512));
+
+  /* What the passive re-stamp wraps: expand -> stamp -> crop. The full row is the reference. */
+  const rcti written{300, 700, 300, 700};
+  stamp_lifecycle_rect(*control_image, written);
+
+  curve_patch_layer_content_expand(*test_ma, *test_row);
+  stamp_lifecycle_rect(*test_image, written);
+  ASSERT_TRUE(curve_patch_layer_content_crop(*test_ma, *test_row, written));
+
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*test_ma, *test_row, rect));
+  const int2 cropped_size = BKE_paint_layers_content_pixel_size(*test_ma, *test_row);
+  ASSERT_EQ(cropped_size, int2(448)) << "400 written texels + 10 margin each side rounds to 448";
+  const int x0 = int(std::lround(rect[0] * float(map_side)));
+  const int y0 = int(std::lround(rect[1] * float(map_side)));
+
+  /* Every texel the stamp wrote must equal the full row's texel of the same UV. The crop starts
+   * 10 texels before the written rectangle (8 seam + 2), so offset 10 is the first written texel. */
+  for (const int y : {10, 60, 160, 400}) {
+    for (const int x : {10, 90, 210, 400}) {
+      uchar expected[4];
+      uchar actual[4];
+      read_lifecycle_pixel(*control_image, x0 + x, y0 + y, expected);
+      read_lifecycle_pixel(*test_image, x, y, actual);
+      EXPECT_EQ(actual[0], expected[0]) << "at " << x << ", " << y;
+      EXPECT_EQ(actual[1], expected[1]) << "at " << x << ", " << y;
+      EXPECT_EQ(actual[2], expected[2]) << "at " << x << ", " << y;
+      EXPECT_EQ(actual[3], expected[3]) << "at " << x << ", " << y;
+    }
+  }
+}
+
+/** \} */
 
 }  // namespace blender::ed::sculpt_paint::tests

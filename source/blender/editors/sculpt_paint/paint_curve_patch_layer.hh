@@ -22,6 +22,7 @@
 
 #include "BLI_math_matrix_types.hh"
 #include "BLI_math_vector_types.hh"
+#include "BLI_rect.h"
 #include "BLI_vector.hh"
 
 #include "DNA_material_types.h"
@@ -520,6 +521,86 @@ bool ED_paint_layers_curve_patch_row_maps_ensure(bContext &C,
  * branch.
  */
 bool curve_patch_layer_row_map_reset(Material &ma, MaterialPaintLayer &row, int channel);
+
+/* -------------------------------------------------------------------- */
+/** \name Cropped row lifecycle
+ *
+ * A cropped row is expanded to its full logical map while its session edits it, and cropped again
+ * to the pixels the session actually wrote when the session ends. A cancelled session restores the
+ * exact rectangle it opened with instead. Every storage change of this lifecycle goes through the
+ * calls below, so the content flag always describes the maps on disk.
+ * \{ */
+
+/**
+ * Expand \a row's cropped maps to the full logical side before a session writes into them: the
+ * stored rectangle's origin becomes the map's origin and the rest is transparent. Clears the
+ * cropped flag. A row that is not cropped, or cannot be expanded, is left exactly as it was (the
+ * flag still describes its maps).
+ *
+ * The side comes from the payload's stored `content_map_size` (the side the rectangle was measured
+ * against), falling back to the material's current map size. Crop below, by contrast, requires the
+ * ACTUAL map side to equal the material's current side, because `BKE_paint_layers_content_rect_set`
+ * records that current side in the re-created rectangle.
+ */
+void curve_patch_layer_content_expand(Material &ma, MaterialPaintLayer &row);
+
+/**
+ * Crop \a row's full maps to \a written_px (the exclusive pixel rectangle the re-stamp wrote, in
+ * the map's coordinates): expanded by the image's seam margin and two texels, rounded up to a
+ * multiple of 64 with a minimum side of 64, and clamped to the map. Records the matching UV
+ * rectangle and sets the cropped flag.
+ *
+ * With \a exact the rectangle is used as is -- no seam margin, no rounding, no minimum side -- and
+ * the maps are resized to exactly that rectangle. That is the cancel counterpart of
+ * #curve_patch_layer_content_expand: the rectangle already describes storage the row had, so it is
+ * reproduced, not re-cropped. Every other rule (single non-UDIM tile, map side matching the
+ * material, no-op on an already cropped row, empty / not-smaller rectangles leaving the row full)
+ * is shared by both modes.
+ *
+ * v1 supports one UDIM tile only (the base tile 1001): a tiled map, a rectangle outside the base
+ * tile, or a map whose side no longer matches the material is left full with the flag cleared. An
+ * already cropped row is left exactly as it is (the lifecycle always expands before cropping, and
+ * a second crop must not shrink the stored rectangle again). A rectangle that does not make the map
+ * smaller clears the flag (the row stays full). An empty rectangle clears the flag (the row stays
+ * full).
+ *
+ * \return whether the row is now cropped.
+ */
+bool curve_patch_layer_content_crop(Material &ma,
+                                    MaterialPaintLayer &row,
+                                    const rcti &written_px,
+                                    bool exact = false);
+
+/**
+ * The written-pixel rectangle of a live layer session's final re-stamp, or false when the session
+ * has no image effect or wrote no pixels.
+ */
+bool curve_patch_layer_session_written_rect(const CurvePatchSession &session, rcti &r_rect);
+
+/**
+ * Crop (or, with \a written_px null/empty, leave full and clear the flag) the row \a row_marker of
+ * \a ma after its session ended. A commit crops whatever it wrote, including the FIRST commit of a
+ * row that entered full -- that is the bootstrap of the optimization. The cancel/restore paths
+ * instead pass the stored entry rectangle and only for a row that entered cropped. \a was_cropped
+ * only names the state for the diagnostics of the empty-rectangle case. \a exact is forwarded to
+ * #curve_patch_layer_content_crop -- the cancel passes true to reproduce the entry rectangle
+ * exactly. Safe with a material that has been freed in the meantime (the pointer is looked up by
+ * database identity): a dead material or missing row does nothing.
+ *
+ * \a C, when given, makes the new storage visible in the same pass: the generated tree is brought
+ * current (#BKE_paint_layers_regenerate_tagged), the depsgraph is evaluated, and the material and
+ * 2D editors are notified. Without it the change is only tagged (a headless caller or a test has
+ * no event loop to redraw); the crop would otherwise reach the viewport on the next unrelated
+ * update, leaving the full-size read until then.
+ */
+void curve_patch_layer_content_crop_after_session(Material *ma,
+                                                  const bUUID &row_marker,
+                                                  const rcti *written_px,
+                                                  bool was_cropped,
+                                                  bool exact = false,
+                                                  bContext *C = nullptr);
+
+/** \} */
 
 /** \} */
 

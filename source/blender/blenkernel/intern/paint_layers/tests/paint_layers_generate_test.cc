@@ -1652,6 +1652,423 @@ TEST_F(PaintLayersGenerateTest, an_unmapped_row_builds_no_mapping_and_no_coordin
   EXPECT_FALSE(BKE_paint_layers_mapping_set_enabled(*ma, painted, true));
 }
 
+/** A square map the crop tests validate against a 1024 logical side. \a tiled builds the production
+ * shape: a tiled image holding only the base tile 1001. */
+static Image *crop_map_add(Main &bmain, const char *name, const bool tiled = false)
+{
+  const float color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  return BKE_image_add_generated(
+      &bmain, 512, 512, name, 32, false, IMA_GENTYPE_BLANK, color, false, false, tiled);
+}
+
+/** A Curve Patch effect on \a owner with \a map in Base Color and, when given, the content
+ * rectangle it was cropped to. */
+static MaterialPaintLayer *curve_patch_crop_effect_add(PaintLayersGenerateTest &test,
+                                                       MaterialPaintLayer &owner,
+                                                       Image &map,
+                                                       const float *rect)
+{
+  MaterialPaintLayer *effect =
+      BKE_paint_layers_curve_patch_effect_add(*test.ma, &owner, "Patch", *test.bmain);
+  EXPECT_NE(effect, nullptr);
+  if (effect == nullptr) {
+    return nullptr;
+  }
+  EXPECT_TRUE(BKE_paint_layers_channel_set_image(
+      *test.ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, &map));
+  if (rect != nullptr) {
+    BKE_paint_layers_content_rect_set(*test.ma, *effect, rect);
+  }
+  return effect;
+}
+
+/** The Image Texture node of \a tree reading \a image, or null. */
+static bNode *image_map_node_find(const bNodeTree &tree, const Image &image)
+{
+  for (const bNode &node : tree.nodes) {
+    if (node.type_legacy == SH_NODE_TEX_IMAGE && node.id == &image.id) {
+      return const_cast<bNode *>(&node);
+    }
+  }
+  return nullptr;
+}
+
+/**
+ * Assert \a map reads through the test rectangle's crop Mapping: a Point Mapping fed by the
+ * object's UV, `location = -0.5`, `scale = 2`, onto a Clip-sampling map node.
+ */
+static void expect_test_rect_crop_mapping(const bNodeTree &group, const Image &map)
+{
+  bNode *map_node = image_map_node_find(group, map);
+  ASSERT_NE(map_node, nullptr);
+
+  /* The image reads from the crop Mapping, which itself reads the object's UV: an unlinked Mapping
+   * Vector would be its constant (0,0,0), not the UV. */
+  bNodeSocket *vector = bke::node_find_socket(*map_node, SOCK_IN, "Vector"_ustr);
+  ASSERT_NE(vector, nullptr);
+  const bNodeLink *crop_link = PaintLayersGenerateTest::fed_by_one(group, *vector);
+  ASSERT_NE(crop_link, nullptr);
+  bNode *crop = crop_link->fromnode;
+  ASSERT_EQ(crop->type_legacy, int(SH_NODE_MAPPING));
+  EXPECT_EQ(crop->custom1, NODE_MAPPING_TYPE_POINT);
+  bNodeSocket *crop_vector = bke::node_find_socket(*crop, SOCK_IN, "Vector"_ustr);
+  ASSERT_NE(crop_vector, nullptr);
+  const bNodeLink *uv_link = PaintLayersGenerateTest::fed_by_one(group, *crop_vector);
+  ASSERT_NE(uv_link, nullptr);
+  ASSERT_EQ(uv_link->fromnode->type_legacy, int(SH_NODE_TEX_COORD));
+  EXPECT_STREQ(uv_link->fromsock->identifier, "UV");
+
+  bNodeSocket *location = bke::node_find_socket(*crop, SOCK_IN, "Location"_ustr);
+  bNodeSocket *scale = bke::node_find_socket(*crop, SOCK_IN, "Scale"_ustr);
+  ASSERT_NE(location, nullptr);
+  ASSERT_NE(scale, nullptr);
+  const auto *location_value = static_cast<const bNodeSocketValueVector *>(
+      location->default_value);
+  const auto *scale_value = static_cast<const bNodeSocketValueVector *>(scale->default_value);
+  ASSERT_NE(location_value, nullptr);
+  ASSERT_NE(scale_value, nullptr);
+  EXPECT_FLOAT_EQ(location_value->value[0], -0.5f);
+  EXPECT_FLOAT_EQ(location_value->value[1], -0.5f);
+  EXPECT_FLOAT_EQ(location_value->value[2], 0.0f);
+  EXPECT_FLOAT_EQ(scale_value->value[0], 2.0f);
+  EXPECT_FLOAT_EQ(scale_value->value[1], 2.0f);
+  EXPECT_FLOAT_EQ(scale_value->value[2], 1.0f);
+
+  const NodeTexImage *storage = static_cast<const NodeTexImage *>(map_node->storage);
+  ASSERT_NE(storage, nullptr);
+  EXPECT_EQ(storage->extension, SHD_IMAGE_EXTENSION_CLIP);
+}
+
+/**
+ * Assert the map's Alpha and Color are masked by the crop rectangle's own unit-square factor:
+ * `Alpha = map alpha x inside`, and `Color = mix(black, map color, inside)`. The factor is the
+ * product of the two Compare nodes (`floor(a) == 0`) over the crop Mapping's output, so the texels
+ * outside the stored rectangle are zero even on a tiled map, whose missing UDIM tile would otherwise
+ * sample the magenta fallback. This is the graph-side guarantee that the CPU resample's transparent
+ * outside is matched.
+ */
+static void expect_test_rect_crop_mask(const bNodeTree &group, const Image &map)
+{
+  bNode *map_node = image_map_node_find(group, map);
+  ASSERT_NE(map_node, nullptr);
+
+  bNodeSocket *alpha = bke::node_find_socket(*map_node, SOCK_OUT, "Alpha"_ustr);
+  ASSERT_NE(alpha, nullptr);
+  const bNodeLink *alpha_link = PaintLayersGenerateTest::fed_by_one(group, *alpha);
+  ASSERT_NE(alpha_link, nullptr);
+  /* `alpha` is an output socket, so the link's consumer is `tonode`, not `fromnode` (the map). */
+  bNode *alpha_mul = alpha_link->tonode;
+  ASSERT_EQ(alpha_mul->type_legacy, int(SH_NODE_MATH));
+  EXPECT_EQ(alpha_mul->custom1, NODE_MATH_MULTIPLY);
+
+  bNodeSocket *alpha_a = bke::node_find_socket(*alpha_mul, SOCK_IN, "Value"_ustr);
+  bNodeSocket *alpha_b = bke::node_find_socket(*alpha_mul, SOCK_IN, "Value_001"_ustr);
+  ASSERT_NE(alpha_a, nullptr);
+  ASSERT_NE(alpha_b, nullptr);
+  bNodeSocket *mask_input = (alpha_link->tosock == alpha_a) ? alpha_b : alpha_a;
+  const bNodeLink *mask_link = PaintLayersGenerateTest::fed_by_one(group, *mask_input);
+  ASSERT_NE(mask_link, nullptr);
+  bNode *mask_both = mask_link->fromnode;
+  ASSERT_EQ(mask_both->type_legacy, int(SH_NODE_MATH));
+  EXPECT_EQ(mask_both->custom1, NODE_MATH_MULTIPLY) << "both crop axes are clipped";
+
+  /* Each axis is Compare(floor(separate(axis)), 0): the same `[0, 1)` test the CPU's clipping read
+   * applies. The SeparateXYZ is fed by the crop Mapping's output. */
+  for (const char *value_name : {"Value", "Value_001"}) {
+    bNodeSocket *axis_mul_in = bke::node_find_socket(
+        *mask_both, SOCK_IN, UString(StringRef(value_name)));
+    ASSERT_NE(axis_mul_in, nullptr);
+    const bNodeLink *compare_link = PaintLayersGenerateTest::fed_by_one(group, *axis_mul_in);
+    ASSERT_NE(compare_link, nullptr);
+    bNode *compare = compare_link->fromnode;
+    ASSERT_EQ(compare->type_legacy, int(SH_NODE_MATH));
+    EXPECT_EQ(compare->custom1, NODE_MATH_COMPARE);
+
+    bNodeSocket *compare_in = bke::node_find_socket(*compare, SOCK_IN, "Value"_ustr);
+    ASSERT_NE(compare_in, nullptr);
+    const bNodeLink *floor_link = PaintLayersGenerateTest::fed_by_one(group, *compare_in);
+    ASSERT_NE(floor_link, nullptr);
+    bNode *floor_node = floor_link->fromnode;
+    ASSERT_EQ(floor_node->type_legacy, int(SH_NODE_MATH));
+    EXPECT_EQ(floor_node->custom1, NODE_MATH_FLOOR);
+
+    bNodeSocket *floor_in = bke::node_find_socket(*floor_node, SOCK_IN, "Value"_ustr);
+    ASSERT_NE(floor_in, nullptr);
+    const bNodeLink *separate_link = PaintLayersGenerateTest::fed_by_one(group, *floor_in);
+    ASSERT_NE(separate_link, nullptr);
+    ASSERT_STREQ(separate_link->fromnode->idname, "ShaderNodeSeparateXYZ");
+
+    bNodeSocket *separate_in = bke::node_find_socket(
+        *separate_link->fromnode, SOCK_IN, "Vector"_ustr);
+    ASSERT_NE(separate_in, nullptr);
+    const bNodeLink *mapping_link = PaintLayersGenerateTest::fed_by_one(group, *separate_in);
+    ASSERT_NE(mapping_link, nullptr);
+    EXPECT_EQ(mapping_link->fromnode->type_legacy, int(SH_NODE_MAPPING))
+        << "the mask reads the crop Mapping, not the raw UV";
+  }
+
+  /* The colour is mixed to black by the same factor, so a data channel that reads the map without
+   * its alpha (glossiness alpha) does not keep the magenta missing-tile value either. */
+  bNodeSocket *color = bke::node_find_socket(*map_node, SOCK_OUT, "Color"_ustr);
+  ASSERT_NE(color, nullptr);
+  const bNodeLink *color_link = PaintLayersGenerateTest::fed_by_one(group, *color);
+  ASSERT_NE(color_link, nullptr);
+  /* `color` is an output socket, so the link's consumer is `tonode`. */
+  bNode *mix = color_link->tonode;
+  ASSERT_EQ(mix->type_legacy, int(SH_NODE_MIX));
+  const NodeShaderMix *storage = static_cast<const NodeShaderMix *>(mix->storage);
+  ASSERT_NE(storage, nullptr);
+  EXPECT_EQ(storage->data_type, SOCK_RGBA);
+  bNodeSocket *factor = bke::node_find_socket(*mix, SOCK_IN, "Factor_Float"_ustr);
+  ASSERT_NE(factor, nullptr);
+  const bNodeLink *factor_link = PaintLayersGenerateTest::fed_by_one(group, *factor);
+  ASSERT_NE(factor_link, nullptr);
+  EXPECT_EQ(factor_link->fromnode, mask_both) << "colour and alpha share the crop factor";
+}
+
+TEST_F(PaintLayersGenerateTest, a_cropped_curve_patch_map_reads_through_a_crop_mapping)
+{
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *base = add_paint_layer("Base", add_image("BaseMap"));
+  ASSERT_NE(base, nullptr);
+  Image *patch_map = crop_map_add(*bmain, "CropMap");
+  ASSERT_NE(patch_map, nullptr);
+  const float rect[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+  MaterialPaintLayer *effect = curve_patch_crop_effect_add(*this, *base, *patch_map, rect);
+  ASSERT_NE(effect, nullptr);
+  float stored[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, stored));
+  ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *ma));
+
+  bNodeTree *group = layer_tree_find(*bmain, "Base");
+  ASSERT_NE(group, nullptr);
+  expect_test_rect_crop_mapping(*group, *patch_map);
+}
+
+/** The production shape: the cropped map is a tiled image holding only tile 1001, and the crop
+ * Mapping is described exactly as for a plain generated map. */
+TEST_F(PaintLayersGenerateTest, a_cropped_tiled_curve_patch_map_reads_through_a_crop_mapping)
+{
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *base = add_paint_layer("Base", add_image("BaseMap"));
+  ASSERT_NE(base, nullptr);
+  Image *patch_map = crop_map_add(*bmain, "CropTiledMap", true);
+  ASSERT_NE(patch_map, nullptr);
+  ASSERT_EQ(patch_map->source, IMA_SRC_TILED) << "the production map shape";
+  ASSERT_TRUE(BKE_paint_layers_content_image_is_single_tile(*patch_map));
+  const float rect[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+  MaterialPaintLayer *effect = curve_patch_crop_effect_add(*this, *base, *patch_map, rect);
+  ASSERT_NE(effect, nullptr);
+  float stored[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, stored));
+  ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *ma));
+
+  bNodeTree *group = layer_tree_find(*bmain, "Base");
+  ASSERT_NE(group, nullptr);
+  expect_test_rect_crop_mapping(*group, *patch_map);
+  /* A tiled map cannot rely on the Clip extension: outside the stored rectangle its UVs address
+   * another UDIM tile, and a missing tile samples magenta. The explicit crop mask is what makes
+   * that region transparent. */
+  expect_test_rect_crop_mask(*group, *patch_map);
+}
+
+/** A crop set on a material whose tree already exists must rebuild the tree: the crop Mapping and
+ * the outside mask are structure, not values. Clearing it must rebuild them away again. */
+TEST_F(PaintLayersGenerateTest, setting_and_clearing_a_crop_rebuilds_an_existing_tree)
+{
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *base = add_paint_layer("Base", add_image("BaseMap"));
+  ASSERT_NE(base, nullptr);
+  Image *patch_map = crop_map_add(*bmain, "CropToggledMap", true);
+  ASSERT_NE(patch_map, nullptr);
+  MaterialPaintLayer *effect = curve_patch_crop_effect_add(*this, *base, *patch_map, nullptr);
+  ASSERT_NE(effect, nullptr);
+
+  /* The tree exists before the crop, as it does in the user's session: the crop must not be kept
+   * out by the hash gate. */
+  ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *ma));
+  ASSERT_NE(ma->paint_layers_tree, nullptr);
+  bNodeTree *group = layer_tree_find(*bmain, "Base");
+  ASSERT_NE(group, nullptr);
+  EXPECT_EQ(count_type(*group, SH_NODE_MAPPING), 0);
+  bNode *map = image_map_node_find(*group, *patch_map);
+  ASSERT_NE(map, nullptr);
+  bNodeSocket *vector = bke::node_find_socket(*map, SOCK_IN, "Vector"_ustr);
+  ASSERT_NE(vector, nullptr);
+  EXPECT_EQ(PaintLayersGenerateTest::fed_by_one(*group, *vector), nullptr);
+
+  const float rect[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, rect);
+  BKE_paint_layers_regenerate_tagged(*bmain);
+
+  group = layer_tree_find(*bmain, "Base");
+  ASSERT_NE(group, nullptr);
+  expect_test_rect_crop_mapping(*group, *patch_map);
+  expect_test_rect_crop_mask(*group, *patch_map);
+
+  BKE_paint_layers_content_rect_clear(*ma, *effect);
+  BKE_paint_layers_regenerate_tagged(*bmain);
+
+  group = layer_tree_find(*bmain, "Base");
+  ASSERT_NE(group, nullptr);
+  EXPECT_EQ(count_type(*group, SH_NODE_MAPPING), 0) << "the crop Mapping is gone";
+  map = image_map_node_find(*group, *patch_map);
+  ASSERT_NE(map, nullptr);
+  vector = bke::node_find_socket(*map, SOCK_IN, "Vector"_ustr);
+  ASSERT_NE(vector, nullptr);
+  EXPECT_EQ(PaintLayersGenerateTest::fed_by_one(*group, *vector), nullptr)
+      << "the map reads the raw UV again";
+}
+
+TEST_F(PaintLayersGenerateTest, an_uncropped_curve_patch_map_keeps_its_read_and_extension)
+{
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *base = add_paint_layer("Base", add_image("BaseMap"));
+  ASSERT_NE(base, nullptr);
+  Image *patch_map = crop_map_add(*bmain, "CropMap");
+  ASSERT_NE(patch_map, nullptr);
+  MaterialPaintLayer *effect = curve_patch_crop_effect_add(*this, *base, *patch_map, nullptr);
+  ASSERT_NE(effect, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *ma));
+
+  bNodeTree *group = layer_tree_find(*bmain, "Base");
+  ASSERT_NE(group, nullptr);
+  bNode *map = image_map_node_find(*group, *patch_map);
+  ASSERT_NE(map, nullptr);
+  bNodeSocket *vector = bke::node_find_socket(*map, SOCK_IN, "Vector"_ustr);
+  ASSERT_NE(vector, nullptr);
+  EXPECT_EQ(fed_by_one(*group, *vector), nullptr) << "no crop Mapping is inserted";
+  EXPECT_EQ(count_type(*group, SH_NODE_MAPPING), 0);
+
+  /* The extension is the map node's default, untouched by a crop that does not apply. */
+  const NodeTexImage *storage = static_cast<const NodeTexImage *>(map->storage);
+  ASSERT_NE(storage, nullptr);
+  EXPECT_EQ(storage->extension, SHD_IMAGE_EXTENSION_REPEAT);
+}
+
+TEST_F(PaintLayersGenerateTest, a_cropped_curve_patch_row_with_a_uv_transform_effect_is_not_cropped)
+{
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *base = add_paint_layer("Base", add_image("BaseMap"));
+  ASSERT_NE(base, nullptr);
+  Image *patch_map = crop_map_add(*bmain, "CropMap");
+  ASSERT_NE(patch_map, nullptr);
+  const float rect[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+  MaterialPaintLayer *effect = curve_patch_crop_effect_add(*this, *base, *patch_map, rect);
+  ASSERT_NE(effect, nullptr);
+
+  /* A Curve Patch effect takes no effects through the Add path; hang the step on it directly, the
+   * shape the refusal guards against, so the crop is refused before it composes a moved UV. The
+   * step is made and configured on the stack row first (that is where the Add path owns it), then
+   * moved under the patch. */
+  MaterialPaintLayer *mirror = BKE_paint_layers_filter_add(
+      *ma, base, MA_PAINT_LAYER_FILTER_MIRROR, "Mirror");
+  ASSERT_NE(mirror, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_mapping_set_mirror(*ma, mirror, MA_PAINT_LAYER_MAPPING_MIRROR_U));
+  mirror->flag |= MA_PAINT_LAYER_ENABLED;
+  BLI_remlink(&base->effects, mirror);
+  BLI_addtail(&effect->effects, mirror);
+  ASSERT_FALSE(BKE_paint_layers_active_uv_transform_effects(*ma, *effect).is_empty());
+  ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *ma));
+  /* Put the step back where the ownership walk frees it. */
+  BLI_remlink(&effect->effects, mirror);
+  BLI_addtail(&base->effects, mirror);
+
+  bNodeTree *group = layer_tree_find(*bmain, "Base");
+  ASSERT_NE(group, nullptr);
+  bNode *map = image_map_node_find(*group, *patch_map);
+  ASSERT_NE(map, nullptr);
+  bNodeSocket *vector = bke::node_find_socket(*map, SOCK_IN, "Vector"_ustr);
+  ASSERT_NE(vector, nullptr);
+  /* The transform step's own Mapping still reads the map (mapping_apply), but no crop Mapping is
+   * stacked on top of it: the crop would have added a second one and set Clip. */
+  const bNodeLink *link = fed_by_one(*group, *vector);
+  ASSERT_NE(link, nullptr);
+  ASSERT_EQ(link->fromnode->type_legacy, int(SH_NODE_MAPPING));
+  EXPECT_EQ(count_type(*group, SH_NODE_MAPPING), 1);
+  bNodeSocket *location = bke::node_find_socket(*link->fromnode, SOCK_IN, "Location"_ustr);
+  ASSERT_NE(location, nullptr);
+  const auto *location_value = static_cast<const bNodeSocketValueVector *>(
+      location->default_value);
+  ASSERT_NE(location_value, nullptr);
+  EXPECT_FLOAT_EQ(location_value->value[0], 0.0f) << "not the crop's -0.5";
+  const NodeTexImage *storage = static_cast<const NodeTexImage *>(map->storage);
+  ASSERT_NE(storage, nullptr);
+  EXPECT_EQ(storage->extension, SHD_IMAGE_EXTENSION_REPEAT);
+}
+
+TEST_F(PaintLayersGenerateTest, a_curve_patch_row_cannot_project_so_the_crop_guard_has_no_input)
+{
+  /* The Curve Patch kind supports no projection (#paint_layer_projection_payload_supported), so no
+   * public call can put a croppable row into the projected state the guard refuses. Pin that
+   * precondition: the crop applies, and asking for a projection is refused. */
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *base = add_paint_layer("Base", add_image("BaseMap"));
+  ASSERT_NE(base, nullptr);
+  Image *patch_map = crop_map_add(*bmain, "CropMap");
+  ASSERT_NE(patch_map, nullptr);
+  const float rect[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+  MaterialPaintLayer *effect = curve_patch_crop_effect_add(*this, *base, *patch_map, rect);
+  ASSERT_NE(effect, nullptr);
+  EXPECT_FALSE(BKE_paint_layers_projection_supported(*ma, *effect));
+  EXPECT_FALSE(BKE_paint_layers_projection_set_space(
+      *ma, effect, MA_PAINT_LAYER_MAPPING_SPACE_PLANAR));
+  EXPECT_EQ(effect->mapping.space, MA_PAINT_LAYER_MAPPING_SPACE_UV);
+  EXPECT_FALSE(BKE_paint_layers_projection_applies(*ma, *effect));
+  ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *ma));
+
+  bNodeTree *group = layer_tree_find(*bmain, "Base");
+  ASSERT_NE(group, nullptr);
+  bNode *map = image_map_node_find(*group, *patch_map);
+  ASSERT_NE(map, nullptr);
+  bNodeSocket *vector = bke::node_find_socket(*map, SOCK_IN, "Vector"_ustr);
+  ASSERT_NE(vector, nullptr);
+  const bNodeLink *crop_link = fed_by_one(*group, *vector);
+  ASSERT_NE(crop_link, nullptr);
+  EXPECT_EQ(crop_link->fromnode->type_legacy, int(SH_NODE_MAPPING));
+}
+
+TEST_F(PaintLayersGenerateTest, a_mask_map_under_a_cropped_owner_stays_uncropped)
+{
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *base = add_paint_layer("Base", add_image("BaseMap"));
+  ASSERT_NE(base, nullptr);
+  Image *patch_map = crop_map_add(*bmain, "CropMap");
+  ASSERT_NE(patch_map, nullptr);
+  const float rect[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+  MaterialPaintLayer *effect = curve_patch_crop_effect_add(*this, *base, *patch_map, rect);
+  ASSERT_NE(effect, nullptr);
+
+  ASSERT_NE(BKE_paint_layers_mask_add(*ma, base, 1.0f), nullptr);
+  MaterialPaintLayer *item = BKE_paint_layers_mask_item_add(
+      *ma, base, MA_PAINT_LAYER_SOURCE_CONSTANT, "MaskFill", 1.0f);
+  ASSERT_NE(item, nullptr);
+  Image *mask_map = add_image("MaskMap");
+  ASSERT_NE(mask_map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, item, PAINT_MATERIAL_CHANNEL_BASE_COLOR, mask_map));
+  ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *ma));
+
+  bNodeTree *group = layer_tree_find(*bmain, "Base");
+  ASSERT_NE(group, nullptr);
+  /* The patch map is cropped; the mask item has no curve-patch payload and keeps its own read. */
+  bNode *patch_map_node = image_map_node_find(*group, *patch_map);
+  bNode *mask_map_node = image_map_node_find(*group, *mask_map);
+  ASSERT_NE(patch_map_node, nullptr);
+  ASSERT_NE(mask_map_node, nullptr);
+  bNodeSocket *patch_vector = bke::node_find_socket(*patch_map_node, SOCK_IN, "Vector"_ustr);
+  bNodeSocket *mask_vector = bke::node_find_socket(*mask_map_node, SOCK_IN, "Vector"_ustr);
+  ASSERT_NE(patch_vector, nullptr);
+  ASSERT_NE(mask_vector, nullptr);
+  const bNodeLink *patch_link = fed_by_one(*group, *patch_vector);
+  ASSERT_NE(patch_link, nullptr);
+  EXPECT_EQ(patch_link->fromnode->type_legacy, int(SH_NODE_MAPPING));
+  EXPECT_EQ(fed_by_one(*group, *mask_vector), nullptr) << "a mask map is never cropped";
+  const NodeTexImage *mask_storage = static_cast<const NodeTexImage *>(mask_map_node->storage);
+  ASSERT_NE(mask_storage, nullptr);
+  EXPECT_EQ(mask_storage->extension, SHD_IMAGE_EXTENSION_REPEAT);
+}
+
 TEST_F(PaintLayersGenerateTest, toggling_the_mapping_changes_the_shape_and_dragging_does_not)
 {
   MaterialPaintLayer *fill = mapping_fill_add(*this, "Fill");

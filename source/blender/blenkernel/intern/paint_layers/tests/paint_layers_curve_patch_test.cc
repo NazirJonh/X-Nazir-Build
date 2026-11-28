@@ -15,22 +15,34 @@
 
 #include "BKE_brush.hh"
 #include "BKE_curves.hh"
+#include "BKE_appdir.hh"
+#include "BKE_blender.hh"
+#include "BKE_global.hh"
 #include "BKE_gtest_base.hh"
+#include "BKE_image.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_material.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_edit.hh"
+#include "BKE_paint_layers_generate.hh"
 #include "BKE_paint_vector.hh"
 #include "BKE_scene.hh"
 #include "BKE_texture.h"
 
 #include "../paint_layers_intern.hh"
 
+#include "BLI_fileops.h"
 #include "BLI_index_range.hh"
 #include "BLI_listbase.h"
+#include "BLI_path_utils.hh"
 #include "BLI_string.h"
+#include "BLI_utildefines.h"
+#include "BLI_uuid.h"
+
+#include "BLO_readfile.hh"
+#include "BLO_writefile.hh"
 
 #include "DNA_ID.h"
 #include "DNA_brush_types.h"
@@ -49,10 +61,16 @@ class PaintLayersCurvePatch : public bke::BlenderGTestBase {
   void SetUp() override
   {
     bmain = BKE_main_new();
+    /* The save/load test needs the same globals the other paint-layer round-trip fixtures set:
+     * the file reader resolves `G_MAIN` and the session temp directory while loading. */
+    BKE_blender_globals_main_replace(bmain);
+    BKE_tempdir_init(nullptr);
   }
   void TearDown() override
   {
+    G_MAIN = nullptr;
     BKE_main_free(bmain);
+    BKE_tempdir_session_purge();
   }
 
   /** A plain Paint layer for the effect to hang on. */
@@ -95,6 +113,14 @@ class PaintLayersCurvePatch : public bke::BlenderGTestBase {
   {
     EXPECT_TRUE(BKE_paint_layers_curve_patch_brush_set(ma, *bmain, effect, brush));
     return effect.curve_patch->brush;
+  }
+
+  /** A square map the tests can attach to a channel, as the map creation path makes one. */
+  Image *add_map(int side, const char *name)
+  {
+    const float color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    return BKE_image_add_generated(
+        bmain, side, side, name, 32, false, IMA_GENTYPE_BLANK, color, false, false, false);
   }
 };
 
@@ -433,6 +459,613 @@ TEST_F(PaintLayersCurvePatch, PresetsSkipBrushSnapshots)
 
   BKE_paint_material_brush_presets_prepare_for_save(bmain);
   EXPECT_EQ(BLI_listbase_count(&presets), 1) << "only the real brush's preset survives";
+}
+
+/** The crop state of a Curve Patch row: the flag, the UV rectangle and the logical map side. The
+ * validator must read an uncropped row as full-size, report a rectangle that matches the stored
+ * maps, and drop back to full-size the moment the maps no longer match it. */
+TEST_F(PaintLayersCurvePatch, ContentRectRoundTripAndValidation)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectMat");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+  ASSERT_NE(effect->curve_patch, nullptr);
+
+  float rect[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+  BKE_paint_layers_content_rect_clear(*ma, *effect);
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, rect))
+      << "an uncropped row reads as full-size";
+  EXPECT_EQ(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *effect), int2(0, 0))
+      << "a row without maps has no stored pixel size";
+
+  /* The maps of the row are the cropped ones: half the logical 1024 side. */
+  Image *map = add_map(512, "CPRectMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *effect), int2(512, 512));
+
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(rect[i], stored[i]);
+  }
+  EXPECT_EQ(effect->curve_patch->content_map_size, 1024)
+      << "the logical side is recorded at crop time";
+
+  /* A full-size map where the rectangle expects a half-side crop: the stale flag must not be
+   * trusted, or the crop would silently stretch. */
+  Image *full = add_map(1024, "CPRectFullMap");
+  ASSERT_NE(full, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, full));
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *effect), int2(1024, 1024));
+
+  /* The maps agreeing with the rectangle again is what validates, not a consumed flag. */
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+  EXPECT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+
+  /* Clearing forgets the rectangle without touching the maps. */
+  BKE_paint_layers_content_rect_clear(*ma, *effect);
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+  EXPECT_EQ(effect->curve_patch->content_map_size, 0);
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(effect->curve_patch->content_rect[i], 0.0f);
+  }
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *effect), int2(512, 512));
+}
+
+/** The rectangle is one invariant over the row's maps: a channel stored at another side means the
+ * flag no longer describes the row, so every reader falls back to full-size maps. */
+TEST_F(PaintLayersCurvePatch, ContentRectRequiresOneMapSide)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectChannels");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *color = add_map(512, "CPRectColor");
+  Image *metallic = add_map(512, "CPRectMetallic");
+  ASSERT_NE(color, nullptr);
+  ASSERT_NE(metallic, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, color));
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_METALLIC, metallic));
+
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+
+  /* One channel left at the full side: the row as a whole is no longer the cropped rectangle. */
+  Image *full = add_map(1024, "CPRectMetallicFull");
+  ASSERT_NE(full, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_METALLIC, full));
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+}
+
+/** A disabled channel record keeps its map, so the flag must describe it as well as the enabled
+ * ones: a disabled record at the cropped side still validates, and a full-size map in it must
+ * invalidate the crop. */
+TEST_F(PaintLayersCurvePatch, ContentRectValidatesDisabledChannelMaps)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectDisabled");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *color = add_map(512, "CPRectDisabledColor");
+  Image *metallic = add_map(512, "CPRectDisabledMetallic");
+  ASSERT_NE(color, nullptr);
+  ASSERT_NE(metallic, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, color));
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_METALLIC, metallic));
+
+  MaterialPaintLayerChannel *metallic_record = nullptr;
+  for (int i = 0; i < effect->channels_num; i++) {
+    if (effect->channels[i].channel == PAINT_MATERIAL_CHANNEL_METALLIC) {
+      metallic_record = &effect->channels[i];
+    }
+  }
+  ASSERT_NE(metallic_record, nullptr);
+  metallic_record->state = MA_PAINT_LAYER_CHANNEL_DISABLED;
+
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, rect))
+      << "a disabled record at the cropped side still matches";
+
+  /* The disabled record's map is still stored; a full-size one must invalidate the flag. */
+  Image *full = add_map(1024, "CPRectDisabledFull");
+  ASSERT_NE(full, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_METALLIC, full));
+  EXPECT_EQ(metallic_record->state, MA_PAINT_LAYER_CHANNEL_DISABLED)
+      << "assigning an image does not re-enable the record";
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+}
+
+/** Only a Curve Patch row with a payload can be cropped: a plain Paint row never reports one. */
+TEST_F(PaintLayersCurvePatch, ContentRectIgnoresOtherRows)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectPaint");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  Image *map = add_map(512, "CPRectPaintMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, layer, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *layer, stored);
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *layer, rect));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *layer), int2(512, 512))
+      << "the stored size is readable for any row, the rectangle is not";
+}
+
+/** A rectangle with no area describes no stored pixels: it is refused and never becomes valid. */
+TEST_F(PaintLayersCurvePatch, ContentRectRejectsDegenerateRect)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectDegenerate");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+  Image *map = add_map(512, "CPRectDegenerateMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+
+  const float flat_u[4] = {0.5f, 0.25f, 0.5f, 0.75f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, flat_u);
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+  EXPECT_EQ(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0)
+      << "a refused rectangle leaves the payload uncropped";
+
+  const float flat_v[4] = {0.25f, 0.5f, 0.75f, 0.5f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, flat_v);
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+  EXPECT_EQ(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+}
+
+/** A rectangle that still matches the row's maps survives a sync untouched. */
+TEST_F(PaintLayersCurvePatch, ContentRectSyncKeepsValidCrop)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectSyncKeep");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *map = add_map(512, "CPRectSyncKeepMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+
+  /* The set itself tags a rebuild; the sync must not add another one for a healthy crop. */
+  ma->paint_layers_flag &= ~MA_PAINT_LAYERS_REGEN;
+  BKE_paint_layers_content_rect_sync(*ma);
+
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(rect[i], stored[i]);
+  }
+  EXPECT_NE(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  EXPECT_EQ(effect->curve_patch->content_map_size, 1024);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *effect), int2(512, 512))
+      << "sync never resizes or replaces a map";
+  EXPECT_EQ(ma->paint_layers_flag & MA_PAINT_LAYERS_REGEN, 0)
+      << "a crop that still matches must not schedule a rebuild";
+}
+
+/** An undo that restored a full-size buffer behind the flag: sync clears the stored rectangle. */
+TEST_F(PaintLayersCurvePatch, ContentRectSyncClearsStaleFlag)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectSyncClear");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *cropped = add_map(512, "CPRectSyncClearCropped");
+  ASSERT_NE(cropped, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, cropped));
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+
+  /* The map the flag describes is gone, replaced by a full-size one, as after an expand. */
+  Image *full = add_map(1024, "CPRectSyncClearFull");
+  ASSERT_NE(full, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, full));
+  float stale[4];
+  ASSERT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, stale));
+
+  BKE_paint_layers_content_rect_sync(*ma);
+
+  EXPECT_EQ(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0)
+      << "the file no longer claims a crop";
+  EXPECT_EQ(effect->curve_patch->content_map_size, 0);
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(effect->curve_patch->content_rect[i], 0.0f);
+  }
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *effect), int2(1024, 1024));
+}
+
+/** A rectangle recorded against a side that no longer describes the stored maps is dropped. */
+TEST_F(PaintLayersCurvePatch, ContentRectSyncClearsDifferentSide)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectSyncSide");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *map = add_map(512, "CPRectSyncSideMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+  ASSERT_EQ(effect->curve_patch->content_map_size, 1024);
+
+  /* A payload whose recorded side expects a 1024 map while the stored map is 512: the rectangle
+   * no longer describes the pixels, whatever the material's current size. */
+  effect->curve_patch->content_map_size = 2048;
+  BKE_paint_layers_content_rect_sync(*ma);
+
+  EXPECT_EQ(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  EXPECT_EQ(effect->curve_patch->content_map_size, 0);
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+}
+
+/** A material size change (1K -> 2K) does not resize the existing maps, so the crop they describe
+ * stays valid: sync keeps it and readers keep using it. */
+TEST_F(PaintLayersCurvePatch, ContentRectSyncKeepsCropAfterSizeChange)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectSyncResize");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *map = add_map(512, "CPRectSyncResizeMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+  float before[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, before));
+
+  ma->paint_layers_flag &= ~MA_PAINT_LAYERS_REGEN;
+  ma->paint_layers_image_size = 2048;
+  BKE_paint_layers_content_rect_sync(*ma);
+
+  EXPECT_NE(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0)
+      << "the stored maps were not replaced, so the crop still describes them";
+  EXPECT_EQ(effect->curve_patch->content_map_size, 1024)
+      << "the side the crop was measured against travels with the payload";
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(rect[i], stored[i]);
+  }
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *effect), int2(512, 512));
+  EXPECT_EQ(ma->paint_layers_flag & MA_PAINT_LAYERS_REGEN, 0)
+      << "a still-valid crop must not schedule a rebuild";
+}
+
+/** An old file has no rectangle at all: it reads as full-size and sync leaves it alone. */
+TEST_F(PaintLayersCurvePatch, ContentRectSyncLeavesOldFileAlone)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectSyncOld");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *map = add_map(1024, "CPRectSyncOldMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+
+  /* The DNA an old file loads: every content field zeroed. */
+  effect->curve_patch->content_flag = 0;
+  effect->curve_patch->content_map_size = 0;
+  for (int i = 0; i < 4; i++) {
+    effect->curve_patch->content_rect[i] = 0.0f;
+  }
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+
+  BKE_paint_layers_content_rect_sync(*ma);
+
+  EXPECT_EQ(effect->curve_patch->content_flag, 0) << "sync writes nothing on an uncropped row";
+  EXPECT_EQ(effect->curve_patch->content_map_size, 0);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *effect), int2(1024, 1024));
+}
+
+/** A row that used to be a Curve Patch and kept its payload must not keep a stale crop in the
+ * file: the sync clears a payload whose row is no longer the effect. */
+TEST_F(PaintLayersCurvePatch, ContentRectSyncClearsLeftoverPayloadOfNonCurveRow)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectSyncLeftover");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *map = add_map(512, "CPRectSyncLeftoverMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+
+  /* The row stopped being the effect but the payload lives on: the flag describes nothing. */
+  effect->source = MA_PAINT_LAYER_SOURCE_IMAGE;
+  ASSERT_NE(effect->curve_patch, nullptr);
+
+  BKE_paint_layers_content_rect_sync(*ma);
+
+  EXPECT_EQ(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  EXPECT_EQ(effect->curve_patch->content_map_size, 0);
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(effect->curve_patch->content_rect[i], 0.0f);
+  }
+}
+
+/** A map whose buffer cannot be read is not evidence of a size mismatch: the crop stays stored so
+ * a temporary load failure cannot make its loss permanent, while every reader falls back to
+ * full-size (a read nobody can validate). */
+TEST_F(PaintLayersCurvePatch, ContentRectSyncKeepsCropOfUnreadableMap)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectSyncUnreadable");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *map = add_map(512, "CPRectSyncUnreadableMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+
+  /* A render-result image with no user answers every size query with the 256 fallback: the map
+   * has no readable buffer, which must not read as "the stored size changed". */
+  BKE_image_free_buffers(map);
+  map->source = IMA_SRC_VIEWER;
+  map->type = IMA_TYPE_R_RESULT;
+
+  float rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, rect))
+      << "nothing can be validated against an unreadable map";
+
+  BKE_paint_layers_content_rect_sync(*ma);
+
+  EXPECT_NE(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0)
+      << "an unreadable map must not wipe the crop";
+  EXPECT_EQ(effect->curve_patch->content_map_size, 1024);
+  EXPECT_FLOAT_EQ(effect->curve_patch->content_rect[0], 0.25f);
+}
+
+/** A mapping on a Curve Patch row never remaps (its kind owns no mappable map), so it neither
+ * invalidates the crop nor makes the sync drop it. The sync validating storage rather than
+ * `rect_get` is what keeps a remapping row's crop for the day the mapping is removed; on today's
+ * Curve Patch rows that branch is unreachable, which this test records. */
+TEST_F(PaintLayersCurvePatch, ContentRectSyncKeepsCropOfUnsupportedMapping)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectSyncMapping");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *map = add_map(512, "CPRectSyncMappingMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+
+  effect->mapping.offset[0] = 0.5f;
+  ASSERT_TRUE(BKE_paint_layers_mapping_enabled_get(*effect));
+  ASSERT_FALSE(BKE_paint_layers_mapping_remaps(*ma, *effect))
+      << "a Curve Patch row cannot carry a remapping today";
+
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, rect));
+
+  BKE_paint_layers_content_rect_sync(*ma);
+
+  EXPECT_NE(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  EXPECT_EQ(effect->curve_patch->content_map_size, 1024);
+}
+
+/** The hook the editor and the loader rely on: a tagged update runs the sync before the tree is
+ * brought current, so a stale crop is dropped and the material rebuilt in the same pass. */
+TEST_F(PaintLayersCurvePatch, RegenerateTaggedSyncsStaleContentRect)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectTagged");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *cropped = add_map(512, "CPRectTaggedCropped");
+  ASSERT_NE(cropped, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, cropped));
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+
+  /* The stale state a load or an undo leaves: the flag still claims a crop, the map is full. */
+  Image *full = add_map(1024, "CPRectTaggedFull");
+  ASSERT_NE(full, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, full));
+  ASSERT_NE(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  ASSERT_EQ(ma->paint_layers_tree, nullptr);
+
+  Main *previous_main = G_MAIN;
+  G_MAIN = bmain;
+  BKE_paint_layers_regenerate_tagged(*bmain);
+  G_MAIN = previous_main;
+
+  EXPECT_EQ(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0)
+      << "the hook cleared the stale crop";
+  EXPECT_EQ(effect->curve_patch->content_map_size, 0);
+  EXPECT_NE(ma->paint_layers_tree, nullptr)
+      << "dropping the crop tagged the rebuild, so the tree was made in this pass";
+  EXPECT_EQ(ma->paint_layers_flag & MA_PAINT_LAYERS_REGEN, 0);
+}
+
+/** A plain redraw (no rebuild scheduled, tree already present) must not acquire every cropped
+ * row's maps to re-validate them. The self-heal still runs on the next real validation event, a
+ * scheduled rebuild here. */
+TEST_F(PaintLayersCurvePatch, RegenerateTaggedSkipsContentRectSyncWithoutAValidationEvent)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectTaggedGate");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+
+  Image *cropped = add_map(512, "CPRectTaggedGateCropped");
+  ASSERT_NE(cropped, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, cropped));
+  float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+
+  Main *previous_main = G_MAIN;
+  G_MAIN = bmain;
+  /* A load's first pass: no tree yet, so the crop is validated and the tree is built. */
+  BKE_paint_layers_regenerate_tagged(*bmain);
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *effect, stored));
+  ASSERT_NE(ma->paint_layers_tree, nullptr);
+  const int regen_flag = ma->paint_layers_flag & MA_PAINT_LAYERS_REGEN;
+  ASSERT_EQ(regen_flag, 0) << "the validated crop did not schedule another rebuild";
+
+  /* The stale state a map swap leaves behind, with no structural edit pending: a redraw (pan/zoom)
+   * reaches the hook but must not touch the maps. */
+  Image *full = add_map(1024, "CPRectTaggedGateFull");
+  ASSERT_NE(full, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, full));
+  ma->paint_layers_flag &= ~(MA_PAINT_LAYERS_REGEN | MA_PAINT_LAYERS_BLEND_SYNC);
+
+  BKE_paint_layers_regenerate_tagged(*bmain);
+  EXPECT_NE(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0)
+      << "no validation event: the sync must not acquire the maps";
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *effect, stored));
+
+  /* A real validation event (a scheduled rebuild) self-heals the stale rectangle as before. */
+  ma->paint_layers_flag |= MA_PAINT_LAYERS_REGEN;
+  BKE_paint_layers_regenerate_tagged(*bmain);
+  G_MAIN = previous_main;
+
+  EXPECT_EQ(effect->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0)
+      << "the validation event cleared the stale crop";
+  EXPECT_EQ(effect->curve_patch->content_map_size, 0);
+}
+
+/** Save/load: the rectangle, the flag and the recorded side are DNA and must come back exactly,
+ * with the loaded row still reading the stored (cropped) map size. */
+TEST_F(PaintLayersCurvePatch, ContentRectSurvivesSaveLoad)
+{
+  Material *ma = BKE_material_add(bmain, "CPRectSaveLoad");
+  ma->paint_layers_image_size = 1024;
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+  ASSERT_NE(effect->curve_patch, nullptr);
+
+  Image *map = add_map(512, "CPRectSaveLoadMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+  const float stored[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *effect, stored);
+  const bUUID effect_marker = effect->marker;
+
+  char filepath[FILE_MAX];
+  BLI_path_join(
+      filepath, sizeof(filepath), BKE_tempdir_session(), "paint_layers_content_rect.blend");
+  BlendFileWriteParams write_params{};
+  ASSERT_TRUE(BLO_write_file(bmain, filepath, 0, &write_params, nullptr));
+
+  BlendFileReadReport read_report{};
+  BlendFileData *bfd = BLO_read_from_file(filepath, BLO_READ_SKIP_NONE, &read_report);
+  ASSERT_NE(bfd, nullptr);
+
+  Material *reloaded = nullptr;
+  for (Material &candidate : bfd->main->materials) {
+    if (STREQ(candidate.id.name + 2, "CPRectSaveLoad")) {
+      reloaded = &candidate;
+      break;
+    }
+  }
+  ASSERT_NE(reloaded, nullptr);
+  MaterialPaintLayer *reloaded_row = BKE_paint_layers_find(*reloaded, effect_marker);
+  ASSERT_NE(reloaded_row, nullptr);
+  ASSERT_NE(reloaded_row->curve_patch, nullptr);
+
+  EXPECT_EQ(reloaded_row->curve_patch->content_map_size, 1024)
+      << "the side the crop was measured against travels with the payload";
+  EXPECT_NE(reloaded_row->curve_patch->content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(reloaded_row->curve_patch->content_rect[i], stored[i]);
+  }
+
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*reloaded, *reloaded_row, rect));
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(rect[i], stored[i]);
+  }
+
+  BLO_blendfiledata_free(bfd);
+  BLI_delete(filepath, false, false);
 }
 
 }  // namespace blender::bke::tests

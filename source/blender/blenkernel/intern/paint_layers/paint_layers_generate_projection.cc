@@ -1643,13 +1643,16 @@ MapRead PaintLayersTreeBuilder::map_read_apply(bNodeTree &tree,
 
   if (!BKE_paint_layers_projection_applies(ma_, row)) {
     read.mapped = this->mapping_apply(tree, row, map, r_nodes);
-    return read;
+    /* The crop Mapping places the stored map in its rectangle; content_crop_apply also masks
+     * what lies outside it, which the Clip extension alone cannot do for a tiled map. */
+    return this->content_crop_apply(tree, row, read, r_nodes);
   }
 
   ProjectionNodes *projection = projection_nodes_ensure(tree, row, r_nodes);
   if (projection == nullptr || projection->uv[0] == nullptr) {
     /* The projection nodes could not be made: fall back to the UV path so the row still shows
-     * something rather than disappearing. */
+     * something rather than disappearing. No crop is applied here: #content_crop_mapping_add
+     * refuses a projected row outright, so the fallback would never add one. */
     read.mapped = this->mapping_apply(tree, row, map, r_nodes);
     return read;
   }

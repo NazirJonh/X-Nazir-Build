@@ -886,6 +886,15 @@ bool curve_patch_commit_on_session_end(bContext &C, Object &ob)
     return false;
   }
 
+  /* Capture the row before the session dies below. The written rectangle is read after the commit
+   * re-stamp, just before the free: the re-stamp resets the accumulator, so an earlier read would
+   * describe the preview. */
+  Material *layer_material = session->layer_material;
+  bUUID layer_row_marker = session->layer_row_marker;
+  const bool layer_content_was_cropped = session->layer_content_was_cropped;
+  rcti written_px = {0, 0, 0, 0};
+  bool has_written_px = false;
+
   /* Mirrors the commit branch of `curve_patch_edit_finish()` (`paint_curve_patch_edit.cc`), which
    * cannot be reused directly because it is tied to the modal operator's `customdata`. The modal
    * is left running; it notices the freed session on its next event and tears its own state down
@@ -917,6 +926,7 @@ bool curve_patch_commit_on_session_end(bContext &C, Object &ob)
   /* The session and its target list die below. Keep the OBJECT pointers, which stay valid across
    * the teardown (the mode-exit path owns them), so the evaluated-mesh republish afterwards does
    * not read freed session memory. */
+  has_written_px = curve_patch_layer_session_written_rect(*session, written_px);
   Vector<Object *> target_objects;
   target_objects.reserve(session->targets.size());
   session->for_each_usable_target([&](const CurvePatchObjectTarget &target) {
@@ -924,6 +934,20 @@ bool curve_patch_commit_on_session_end(bContext &C, Object &ob)
   });
 
   curve_patch_session_free(ob);
+
+  /* After the free: the image effect's destructor has closed the session's undo step, so the
+   * storage shrink belongs to the committed state rather than to an edit the step never saw. */
+  if (committed && layer_material != nullptr) {
+    /* No context here: this path already tags the mesh and runs
+     * `CTX_data_ensure_evaluated_depsgraph()` below, after the evaluated-mesh republish tags. That
+     * evaluation also runs the regeneration the crop scheduled, so an extra one inside the crop
+     * would evaluate the stale mesh first (see the ordering note below). */
+    curve_patch_layer_content_crop_after_session(layer_material,
+                                                 layer_row_marker,
+                                                 has_written_px ? &written_px : nullptr,
+                                                 layer_content_was_cropped,
+                                                 /*exact=*/false);
+  }
 
   /* Republish the relief to the EVALUATED mesh, which is what Object Mode draws. Without this the
    * mode exit left the original mesh correct -- the .blend saves and reloads with the relief, and

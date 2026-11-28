@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <utility>
 
 #include "BLI_array.hh"
@@ -556,6 +557,190 @@ bool mesh_map_bake_prepare_cage(MeshMapBakeWorld &world,
 }
 
 /**
+ * Fill a Packing pair by composing the primary atlases its slot's channel choices name. The
+ * composition is atlas-to-atlas: every chosen source atlas must exist at the pair's resolution,
+ * with a float buffer, and carry each of the tiles the packing raster covers. A channel set to
+ * #MA_MESH_MAP_PACKING_NONE stays black on purpose.
+ *
+ * Each channel resolves its source through #BKE_mesh_maps_slot_find, so it reads the source type's
+ * primary (uid 0) atlas and never a copy; the packing slot itself may be a copy and its own
+ * choices are the ones that compose.
+ *
+ * Returns false with the pair failed when a named source atlas is missing, is not float, sits at
+ * another resolution, or does not carry one of the tiles, or when this object's state for the
+ * source type is not VALID and current: composing a black or foreign channel and calling the pair
+ * a successful bake would hide the missing bake behind an all-black map. The state gate mirrors
+ * the Curvature Normal Filter's: the atlas is material-wide, so a source image existing is no proof
+ * that *this* object baked it.
+ */
+bool mesh_map_bake_fill_packing_atlases(MeshMapBakeWorld &world,
+                                        Material &ma,
+                                        MeshMapBakePairState &pair,
+                                        ObjectMeshMapState &state,
+                                        Object &ob,
+                                        const Object &ob_eval)
+{
+  const MaterialMeshMapSlot *packing_slot = BKE_mesh_maps_slot_find_uid(
+      ma, MA_MESH_MAP_PACKING, pair.slot_uid);
+  if (packing_slot == nullptr) {
+    /* The pair's atlas was ensured before the fill, so its slot must resolve; a uid with no slot
+     * falls back to the type's primary like the other per-slot readers do. */
+    packing_slot = BKE_mesh_maps_slot_find(ma, MA_MESH_MAP_PACKING);
+  }
+  if (packing_slot == nullptr) {
+    BKE_mesh_maps_bake_state_fail(state);
+    BLI_strncpy(
+        pair.error, "The Packing map has no atlas slot to compose from", sizeof(pair.error));
+    pair.failed = true;
+    return false;
+  }
+
+  static const char *const channel_names[3] = {"R", "G", "B"};
+  Image *source_images[3] = {nullptr, nullptr, nullptr};
+  for (const int channel : IndexRange(3)) {
+    const int8_t source_type = packing_slot->packing_sources[channel];
+    if (source_type == MA_MESH_MAP_PACKING_NONE) {
+      continue;
+    }
+    if (source_type < 0 || source_type >= MA_MESH_MAP_TYPE_NUM ||
+        !BKE_mesh_maps_bake_type_scalar(source_type))
+    {
+      /* RNA offers the scalar maps and None only; a value outside that set is corrupt data and
+       * reads as None, so one bad byte does not abort the two healthy channels. */
+      continue;
+    }
+    const MeshMapTypeInfo *source_info = BKE_mesh_maps_type_info_get(source_type);
+    const char *source_name = source_info != nullptr ? source_info->ui_name : "source";
+    /* The atlas is material-wide, so a source image may exist because *another* object baked it,
+     * and its pixels may predate the object's current geometry. Like the Curvature Normal Filter,
+     * the compose reads only a source this object baked and that still matches its content: a
+     * black or foreign island committed as a successful Packing bake would be invisible. */
+    ObjectMeshMapState *source_state = BKE_mesh_maps_object_state_find_uid(
+        ob, ma, source_type, 0);
+    if (source_state == nullptr || source_state->status != OB_MESH_MAP_STATUS_VALID) {
+      BKE_mesh_maps_bake_state_fail(state);
+      BLI_snprintf(pair.error,
+                   sizeof(pair.error),
+                   "The Packing map's %s channel needs the %s map baked first (its state is not "
+                   "valid)",
+                   channel_names[channel],
+                   source_name);
+      pair.failed = true;
+      return false;
+    }
+    if (!BKE_mesh_maps_object_state_is_current(*source_state, ob_eval, ma)) {
+      BKE_mesh_maps_bake_state_fail(state);
+      BLI_snprintf(pair.error,
+                   sizeof(pair.error),
+                   "The %s map is stale; bake it again before Packing",
+                   source_name);
+      pair.failed = true;
+      return false;
+    }
+    const MaterialMeshMapSlot *source_slot = BKE_mesh_maps_slot_find(ma, source_type);
+    Image *source_image = source_slot != nullptr ? source_slot->image : nullptr;
+    if (source_image == nullptr) {
+      BKE_mesh_maps_bake_state_fail(state);
+      BLI_snprintf(pair.error,
+                   sizeof(pair.error),
+                   "The Packing map's %s channel needs the %s map baked first",
+                   channel_names[channel],
+                   source_name);
+      pair.failed = true;
+      return false;
+    }
+    if (!BKE_mesh_maps_bake_atlas_is_float(*source_image)) {
+      BKE_mesh_maps_bake_state_fail(state);
+      BLI_snprintf(
+          pair.error, sizeof(pair.error), "The %s atlas is not a float buffer", source_name);
+      pair.failed = true;
+      return false;
+    }
+    int source_width = 0;
+    int source_height = 0;
+    BKE_image_get_size(source_image, nullptr, &source_width, &source_height);
+    if (source_width != pair.resolution || source_height != pair.resolution) {
+      BKE_mesh_maps_bake_state_fail(state);
+      BLI_snprintf(pair.error,
+                   sizeof(pair.error),
+                   "The %s atlas must be %dx%d; bake it at this resolution first",
+                   source_name,
+                   pair.resolution,
+                   pair.resolution);
+      pair.failed = true;
+      return false;
+    }
+    source_images[channel] = source_image;
+  }
+
+  for (const int tile : IndexRange(world.tiles_num)) {
+    const BakeImage &image = world.images[tile];
+    std::optional<ImageTileBufferScope> buffers[3];
+    Span<float> source_spans[3] = {{}, {}, {}};
+    for (const int channel : IndexRange(3)) {
+      Image *source_image = source_images[channel];
+      if (source_image == nullptr) {
+        continue;
+      }
+      const int8_t source_type = packing_slot->packing_sources[channel];
+      const MeshMapTypeInfo *source_info = BKE_mesh_maps_type_info_get(source_type);
+      const char *source_name = source_info != nullptr ? source_info->ui_name : "source";
+      if (BKE_image_get_tile(source_image, image.tile_number) == nullptr) {
+        /* The packing covers a tile the source bake never wrote (its UV layout differed), so the
+         * channel would silently read as black on that tile. */
+        BKE_mesh_maps_bake_state_fail(state);
+        BLI_snprintf(pair.error,
+                     sizeof(pair.error),
+                     "The %s atlas has no UDIM tile %d; bake it over this UV layout first",
+                     source_name,
+                     image.tile_number);
+        pair.failed = true;
+        return false;
+      }
+      ImageUser iuser;
+      BKE_imageuser_default(&iuser);
+      iuser.tile = image.tile_number;
+      buffers[channel].emplace(*source_image, &iuser);
+      ImageTileBufferScope &buffer = *buffers[channel];
+      if (buffer == nullptr || buffer->float_data() == nullptr) {
+        BKE_mesh_maps_bake_state_fail(state);
+        pair.failed = true;
+        BLI_snprintf(pair.error,
+                     sizeof(pair.error),
+                     "The %s atlas tile %d has no float pixels",
+                     source_name,
+                     image.tile_number);
+        return false;
+      }
+      /* A tiled image may hold a tile at another size; the fill writes a `resolution` block per
+       * tile, so a smaller tile must fail rather than be overrun. */
+      if (buffer->x != pair.resolution || buffer->y != pair.resolution) {
+        BKE_mesh_maps_bake_state_fail(state);
+        BLI_snprintf(pair.error,
+                     sizeof(pair.error),
+                     "The %s atlas tile %d is %dx%d, expected %dx%d",
+                     source_name,
+                     image.tile_number,
+                     buffer->x,
+                     buffer->y,
+                     pair.resolution,
+                     pair.resolution);
+        pair.failed = true;
+        return false;
+      }
+      source_spans[channel] = Span<float>(buffer->float_data(), size_t(world.pixels_num) * 4);
+    }
+    BKE_mesh_maps_bake_fill_packing(world.pixels + image.offset,
+                                    world.pixels_num,
+                                    source_spans[0],
+                                    source_spans[1],
+                                    source_spans[2],
+                                    world.result + size_t(image.offset) * 4);
+  }
+  return true;
+}
+
+/**
  * Fill a Curvature pair through the Normal Filter: read the object's baked Tangent Normal atlas
  * tile by tile and write its divergence as the curvature value. The filter is atlas-to-atlas: the
  * Tangent Normal atlas must exist at the same resolution, with a float buffer like every atlas.
@@ -725,11 +910,11 @@ void mesh_map_bake_fill_thickness_or_bent(MeshMapBakeWorld &world,
 }
 
 /**
- * Fill the pair's private result on the CPU, dispatching on the pair's type: Curvature (Normal
- * Filter) reads the primary Tangent Normal atlas, Thickness and
- * Bent Normal ray-march the high-poly sources, and the ID maps read the object or material
- * colours. A render pair reaches only the high-poly cast: its result is filled by the worker
- * instead.
+ * Fill the pair's private result on the CPU, dispatching on the pair's type: Packing composes the
+ * primary scalar atlases its slot names, Curvature (Normal Filter) reads the primary Tangent
+ * Normal atlas, Thickness and Bent Normal ray-march the high-poly sources, and the ID maps read the
+ * object or material colours. A render pair reaches only the high-poly cast: its result is filled
+ * by the worker instead.
  *
  * The per-type fill entry points keep their own signatures (documented in
  * #BKE_mesh_maps_bake.hh), so the dispatch is the local switch below rather than a forced
@@ -742,13 +927,20 @@ bool mesh_map_bake_fill_cpu_map(MeshMapBakeWorld &world,
                                 Material &ma,
                                 Object &ob,
                                 const Object &ob_eval,
-                                const MeshMapTypeInfo & /*type_info*/,
+                                const MeshMapTypeInfo &type_info,
                                 const bool is_render,
                                 const float cage_extrusion,
                                 const BakeRayLimits &ray_limits,
                                 Depsgraph &user_depsgraph)
 {
   const size_t pixels_total = world.pixels_num * size_t(world.tiles_num);
+  /* A composing fill reads atlases of the same material instead of the low-poly surface. Only
+   * Packing composes today; the flag keeps the dispatch and the source-skip in one place. */
+  const bool composes_other_atlas =
+      !is_render && (type_info.flags & MESH_MAP_TYPE_NEEDS_OTHER_ATLAS) != 0;
+  if (composes_other_atlas) {
+    return mesh_map_bake_fill_packing_atlases(world, ma, pair, state, ob, ob_eval);
+  }
   if (!is_render && pair.type == MA_MESH_MAP_CURVATURE) {
     return mesh_map_bake_fill_curvature_filter(world, ma, pair, state, ob, ob_eval);
   }
@@ -983,6 +1175,12 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
    * would only add a failure path (a broken source or a mismatched cage) to a pair that reads
    * neither. */
   const bool is_curvature_filter = !is_render && pair.type == MA_MESH_MAP_CURVATURE;
+  /* A composing pair (Packing, and the Curvature Normal Filter above) reads atlas-to-atlas and
+   * bakes no high-poly surface: resolving and copying the sources would only add a failure path to
+   * a pair that reads neither the sources nor the cage. */
+  const bool composes_other_atlas = is_curvature_filter ||
+                                    (!is_render &&
+                                     (type_info->flags & MESH_MAP_TYPE_NEEDS_OTHER_ATLAS) != 0);
 
   /* The UDIM tiles this pair can cover, from the UV bounds of the faces that use the material,
    * before anything is allocated: the memory budget below needs the candidate count, and a tile
@@ -1106,7 +1304,7 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
   /* The ray-cast limits the high-poly cast runs with: zero defaults when the object holds no
    * source, so the cast then reads the same limits an empty bake would. */
   BakeRayLimits ray_limits{};
-  if (!is_curvature_filter) {
+  if (!composes_other_atlas) {
     BKE_mesh_maps_source_resolve(*ob, *ma, source_objects, &cage);
     if (const ObjectMeshMapSource *source = BKE_mesh_maps_source_find(*ob, *ma)) {
       cage_extrusion = source->cage_extrusion;
@@ -1222,7 +1420,7 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
     }
   }
   else {
-    if (!is_curvature_filter) {
+    if (!composes_other_atlas) {
       if (!mesh_map_bake_prepare_sources(
               job.world, source_objects, false, nullptr, *user_depsgraph, pair, *state))
       {
@@ -2008,6 +2206,7 @@ constexpr EnumPropertyItem mesh_map_bake_type_flag_items_array[] = {
     mesh_map_bake_type_flag_item(MA_MESH_MAP_ID_MATERIAL),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_THICKNESS),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_BENT_NORMAL),
+    mesh_map_bake_type_flag_item(MA_MESH_MAP_PACKING),
     {0, nullptr, 0, nullptr, nullptr},
 };
 

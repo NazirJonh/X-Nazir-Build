@@ -2472,7 +2472,7 @@ TEST_F(MeshMapBakeTest, plan_pairs_active_and_all_scopes)
   Vector<MeshMapBakePair> active;
   BKE_mesh_maps_bake_plan_pairs(
       *bmain, a, *ma, MA_MESH_MAP_BAKE_ACTIVE_OBJECT, MESH_MAP_BAKE_TYPE_MASK_SUPPORTED, active);
-  ASSERT_EQ(active.size(), 11u);
+  ASSERT_EQ(active.size(), 12u);
   for (const MeshMapBakePair &pair : active) {
     EXPECT_EQ(pair.object, a);
     EXPECT_EQ(pair.material, ma);
@@ -2493,8 +2493,8 @@ TEST_F(MeshMapBakeTest, plan_pairs_active_and_all_scopes)
   Vector<MeshMapBakePair> all;
   BKE_mesh_maps_bake_plan_pairs(
       *bmain, nullptr, *ma, MA_MESH_MAP_BAKE_ALL_OBJECTS, MESH_MAP_BAKE_TYPE_MASK_SUPPORTED, all);
-  /* A and B use `ma`; each contributes the eleven supported types. */
-  ASSERT_EQ(all.size(), 22u);
+  /* A and B use `ma`; each contributes the twelve supported types. */
+  ASSERT_EQ(all.size(), 24u);
   bool saw_a = false;
   bool saw_b = false;
   bool saw_c = false;
@@ -2834,7 +2834,7 @@ TEST_F(MeshMapBakeTest, source_objects_are_not_foreign_or_baked)
   Vector<MeshMapBakePair> pairs;
   BKE_mesh_maps_bake_plan_pairs(
       *bmain, nullptr, *ma, MA_MESH_MAP_BAKE_ALL_OBJECTS, MESH_MAP_BAKE_TYPE_MASK_SUPPORTED, pairs);
-  ASSERT_EQ(pairs.size(), 11u);
+  ASSERT_EQ(pairs.size(), 12u);
   for (const MeshMapBakePair &pair : pairs) {
     EXPECT_EQ(pair.object, low);
   }
@@ -2978,11 +2978,12 @@ TEST_F(MeshMapBakeTest, fill_id_from_high_poly_skips_out_of_range_object)
 }
 
 /**
- * The atlas copies of one type are never bake sources: the Curvature Normal Filter resolves its
- * source atlas through #BKE_mesh_maps_slot_find, so the source is the source type's primary
- * (uid 0) atlas even while a copy of that type holds different pixels. Removing a copy empties
- * its readers -- the uid stops resolving for slots, for the MESH_MAP rows and for the fresh uids
- * -- instead of rebinding them to another copy's atlas.
+ * The atlas copies of one type are never bake sources: the Packing compose resolves each channel's
+ * atlas through #BKE_mesh_maps_slot_find, so the source is the source type's primary (uid 0) atlas
+ * even while a copy of that type holds different pixels, and the Curvature Normal Filter reads the
+ * primary Tangent Normal atlas the same way. Removing a copy empties its readers -- the uid stops
+ * resolving for slots, for the MESH_MAP rows and for the fresh uids -- instead of rebinding them
+ * to another copy's atlas.
  */
 TEST_F(MeshMapBakeTest, a_copy_never_reads_another_copy_s_atlas)
 {
@@ -2999,12 +3000,91 @@ TEST_F(MeshMapBakeTest, a_copy_never_reads_another_copy_s_atlas)
   ASSERT_NE(ao_copy_atlas, nullptr);
   EXPECT_NE(ao_copy_atlas, ao_primary);
 
+  /* The primary AO atlas carries a per-texel value in R and distinct G/B, the copy carries 0.75:
+   * a composition that read the copy, another channel or a single texel would show up below. */
+  for (Image *image : {ao_primary, ao_copy_atlas}) {
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+    ASSERT_NE(ibuf, nullptr);
+    float *data = ibuf->float_data_for_write();
+    ASSERT_NE(data, nullptr);
+    const int texels = ibuf->x * ibuf->y;
+    for (int i = 0; i < texels; i++) {
+      if (image == ao_primary) {
+        data[i * 4 + 0] = float(i) / float(texels);
+        data[i * 4 + 1] = 0.9f;
+        data[i * 4 + 2] = 0.8f;
+      }
+      else {
+        data[i * 4 + 0] = 0.75f;
+        data[i * 4 + 1] = 0.75f;
+        data[i * 4 + 2] = 0.75f;
+      }
+      data[i * 4 + 3] = 1.0f;
+    }
+    BKE_image_release_ibuf(image, ibuf, lock);
+  }
+
   /* The editors' source resolution, pinned here: a type with copies present still resolves to
    * the primary (uid 0) slot and its image, never to the copy. */
   const MaterialMeshMapSlot *source_slot = BKE_mesh_maps_slot_find(*ma, MA_MESH_MAP_AO);
   ASSERT_NE(source_slot, nullptr);
   EXPECT_EQ(source_slot->uid, 0);
   EXPECT_EQ(source_slot->image, ao_primary);
+
+  /* A copy of the Packing type is the atlas being composed: its own channel choices name the
+   * sources, but each channel still reads the source type's primary atlas. */
+  MaterialMeshMapSlot *packing_copy = BKE_mesh_maps_slot_new(
+      *ma, MA_MESH_MAP_PACKING, "Pack Copy");
+  ASSERT_NE(packing_copy, nullptr);
+  packing_copy->packing_sources[0] = MA_MESH_MAP_AO;
+  packing_copy->packing_sources[1] = MA_MESH_MAP_PACKING_NONE;
+  packing_copy->packing_sources[2] = MA_MESH_MAP_PACKING_NONE;
+
+  /* Compose one tile the way the packing bake does: the R channel reads the primary AO's 0.25,
+   * never the AO copy's 0.75, and the None channels stay black. */
+  const size_t pixels_num = 64;
+  Array<float> source_r(pixels_num * 4, 0.0f);
+  {
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(source_slot->image, nullptr, &lock);
+    ASSERT_NE(ibuf, nullptr);
+    const float *data = ibuf->float_data();
+    ASSERT_NE(data, nullptr);
+    memcpy(source_r.data(), data, source_r.size() * sizeof(float));
+    BKE_image_release_ibuf(source_slot->image, ibuf, lock);
+  }
+
+  Array<BakePixel> pixels(pixels_num);
+  for (size_t i = 0; i < pixels_num; i++) {
+    pixels[i].primitive_id = 0;
+    pixels[i].object_id = 0;
+  }
+  /* A couple of uncovered texels stay untouched, sentinel included. */
+  pixels[3].primitive_id = -1;
+  pixels[33].primitive_id = -1;
+
+  Array<float> packed(pixels_num * 4, 9.0f);
+  BKE_mesh_maps_bake_fill_packing(pixels.data(),
+                                  pixels_num,
+                                  Span<float>(source_r.data(), source_r.size()),
+                                  Span<float>(),
+                                  Span<float>(),
+                                  packed.data());
+  for (size_t i = 0; i < pixels_num; i++) {
+    if (pixels[i].primitive_id < 0) {
+      for (int c = 0; c < 4; c++) {
+        EXPECT_FLOAT_EQ(packed[i * 4 + c], 9.0f) << i * 4 + c;
+      }
+      continue;
+    }
+    /* The composition holds the primary AO's per-texel R, not its G/B nor the AO copy's 0.75;
+     * the NONE channels stay black. */
+    EXPECT_FLOAT_EQ(packed[i * 4 + 0], float(i) / float(pixels_num)) << i;
+    EXPECT_FLOAT_EQ(packed[i * 4 + 1], 0.0f) << i;
+    EXPECT_FLOAT_EQ(packed[i * 4 + 2], 0.0f) << i;
+    EXPECT_FLOAT_EQ(packed[i * 4 + 3], 1.0f) << i;
+  }
 
   /* The per-copy state keys on the copy's uid, apart from the primary's. The primary's state is
    * created first, so the uid-less ensure keeps resolving it. */

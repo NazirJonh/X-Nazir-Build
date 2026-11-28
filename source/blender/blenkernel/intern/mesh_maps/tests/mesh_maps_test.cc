@@ -151,6 +151,12 @@ class MeshMapsTest : public bke::BlenderGTestBase {
     BKE_mesh_maps_object_hash(ob, ma, type, r_hash);
   }
 
+  static void hash_of_uid(
+      const Object &ob, const Material &ma, int8_t type, int32_t slot_uid, uint32_t r_hash[2])
+  {
+    BKE_mesh_maps_object_hash(ob, ma, type, r_hash, slot_uid);
+  }
+
   static void set_uv_pixel(Mesh &mesh, const char *name, const int index, const float2 value)
   {
     bke::AttributeWriter<float2> uv = mesh.attributes_for_write().lookup_for_write<float2>(name);
@@ -928,6 +934,60 @@ TEST_F(MeshMapsTest, hash_curvature_filter_inherits_the_tangent_slot_state)
   ma->mesh_map_settings.use_directx_normal = true;
   hash_of(*ob, *ma, MA_MESH_MAP_CURVATURE, after);
   EXPECT_FALSE(hashes_equal(before, after));
+}
+
+TEST_F(MeshMapsTest, packing_hash_follows_the_slot_and_its_sources)
+{
+  Material *ma = BKE_material_add(bmain, "MapsMat");
+  Mesh *mesh = add_quad_mesh("Quad");
+  Object *ob = add_mesh_object("Ob", mesh);
+
+  MaterialMeshMapSlot *primary = BKE_mesh_maps_slot_ensure(*ma, MA_MESH_MAP_PACKING);
+  ASSERT_NE(primary, nullptr);
+  uint32_t primary_before[2], primary_after[2], copy_before[2], copy_after[2];
+  hash_of_uid(*ob, *ma, MA_MESH_MAP_PACKING, 0, primary_before);
+
+  /* The primary's own choices move its hash. */
+  primary->packing_sources[0] = MA_MESH_MAP_EDGE;
+  hash_of_uid(*ob, *ma, MA_MESH_MAP_PACKING, 0, primary_after);
+  EXPECT_FALSE(hashes_equal(primary_before, primary_after));
+
+  /* A copy keys on its own choices: changing the copy's channel moves the copy's claim and leaves
+   * the primary's alone. */
+  MaterialMeshMapSlot *copy = BKE_mesh_maps_slot_new(*ma, MA_MESH_MAP_PACKING, "Pack Copy");
+  ASSERT_NE(copy, nullptr);
+  copy->packing_sources[1] = MA_MESH_MAP_THICKNESS;
+  hash_of_uid(*ob, *ma, MA_MESH_MAP_PACKING, copy->uid, copy_before);
+  copy->packing_sources[1] = MA_MESH_MAP_PACKING_NONE;
+  hash_of_uid(*ob, *ma, MA_MESH_MAP_PACKING, copy->uid, copy_after);
+  EXPECT_FALSE(hashes_equal(copy_before, copy_after));
+  uint32_t primary_again[2];
+  hash_of_uid(*ob, *ma, MA_MESH_MAP_PACKING, 0, primary_again);
+  EXPECT_TRUE(hashes_equal(primary_after, primary_again));
+
+  /* A source that turns from not baked to valid is a different composition, so the packing claim
+   * moves with it. The primary composes AO first. */
+  primary->packing_sources[0] = MA_MESH_MAP_AO;
+  uint32_t packing_none[2], packing_valid[2];
+  hash_of_uid(*ob, *ma, MA_MESH_MAP_PACKING, 0, packing_none);
+  ObjectMeshMapState *ao_state = BKE_mesh_maps_object_state_ensure(*ob, *ma, MA_MESH_MAP_AO);
+  ASSERT_NE(ao_state, nullptr);
+  uint32_t ao_hash[2];
+  hash_of_uid(*ob, *ma, MA_MESH_MAP_AO, 0, ao_hash);
+  BKE_mesh_maps_object_state_mark_baked(*ao_state, ao_hash, 7);
+  ASSERT_EQ(ao_state->status, OB_MESH_MAP_STATUS_VALID);
+  hash_of_uid(*ob, *ma, MA_MESH_MAP_PACKING, 0, packing_valid);
+  EXPECT_FALSE(hashes_equal(packing_none, packing_valid));
+
+  /* A None channel contributes nothing: only the AO channel above is left. */
+  primary->packing_sources[0] = MA_MESH_MAP_PACKING_NONE;
+  primary->packing_sources[1] = MA_MESH_MAP_PACKING_NONE;
+  primary->packing_sources[2] = MA_MESH_MAP_PACKING_NONE;
+  uint32_t empty_a[2], empty_b[2];
+  hash_of_uid(*ob, *ma, MA_MESH_MAP_PACKING, 0, empty_a);
+  hash_of_uid(*ob, *ma, MA_MESH_MAP_PACKING, 0, empty_b);
+  EXPECT_TRUE(hashes_equal(empty_a, empty_b));
+  EXPECT_FALSE(hashes_equal(empty_a, packing_valid));
 }
 
 TEST_F(MeshMapsTest, hash_is_zero_for_non_mesh_and_invalid_type)

@@ -123,8 +123,9 @@ constexpr float MESH_MAP_BAKE_MARGIN_MAX = 256.0f;
  * (the engine through the row's pass, the CPU through its fill entry points), what pass and space
  * the engine bakes, and the identifier and texts the RNA enum and the operators show. The
  * per-type CPU fill entry points themselves stay at their call sites until they can share one
- * signature (see #BKE_mesh_maps_bake_fill_id_pixels, #BKE_mesh_maps_bake_fill_thickness and
- * #BKE_mesh_maps_bake_fill_bent_normals); the flags describe them until then.
+ * signature (see #BKE_mesh_maps_bake_fill_id_pixels, #BKE_mesh_maps_bake_fill_thickness,
+ * #BKE_mesh_maps_bake_fill_bent_normals and #BKE_mesh_maps_bake_fill_packing); the flags describe
+ * them until then.
  * \{ */
 
 /** What one map type needs from the bake; bitwise-or of these is #MeshMapTypeInfo::flags. */
@@ -134,15 +135,15 @@ enum MeshMapTypeInfoFlag : uint32_t {
   MESH_MAP_TYPE_RENDERED = (1u << 0),
   /** A scalar atlas: its R carries the whole value, and the commit spreads it over G and B. */
   MESH_MAP_TYPE_SCALAR = (1u << 1),
-  /** Filled on the CPU, without an engine (the ID maps). */
+  /** Filled on the CPU, without an engine (the ID maps, Thickness, Bent Normal and Packing). */
   MESH_MAP_TYPE_CPU_FILL = (1u << 2),
   /** The CPU fill casts rays through other surfaces (Thickness, Bent Normal). The ID maps are not
    * flagged: their base fill reads the low-poly alone, and casting onto a high-poly source is a
    * caller choice. */
   MESH_MAP_TYPE_NEEDS_SOURCES = (1u << 3),
-  /** The CPU fill composes other atlases of the same material. Curvature's Normal Filter also
-   * reads one, but only under a settings choice, so it stays a property of the settings, not of
-   * the type. Packing, the future composing fill, would take this flag. */
+  /** The CPU fill composes other atlases of the same material (Packing). Curvature's Normal Filter
+   * also reads one, but only under a settings choice, so it stays a property of the settings, not
+   * of the type. */
   MESH_MAP_TYPE_NEEDS_OTHER_ATLAS = (1u << 4),
 };
 
@@ -313,6 +314,15 @@ inline constexpr MeshMapTypeInfo MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_TYPE_NUM] 
      "Bent Normal",
      "Average unoccluded direction map, world space",
      MESH_MAP_TYPE_CPU_FILL | MESH_MAP_TYPE_NEEDS_SOURCES,
+     eScenePassType(0),
+     eBakeSpace(0),
+     nullptr},
+    /* MA_MESH_MAP_PACKING. */
+    {MA_MESH_MAP_PACKING,
+     "PACKING",
+     "Packing",
+     "Three scalar maps composed to one RGB atlas",
+     MESH_MAP_TYPE_CPU_FILL | MESH_MAP_TYPE_NEEDS_OTHER_ATLAS,
      eScenePassType(0),
      eBakeSpace(0),
      nullptr},

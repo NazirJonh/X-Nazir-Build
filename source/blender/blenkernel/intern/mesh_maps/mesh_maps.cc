@@ -20,6 +20,7 @@
 #include "BLI_generic_span.hh"
 #include "BLI_generic_virtual_array.hh"
 #include "BLI_hash_mm2a.hh"
+#include "BLI_index_range.hh"
 #include "BLI_listbase.h"
 #include "BLI_math_matrix.hh"
 #include "BLI_string.h"
@@ -722,6 +723,45 @@ void BKE_mesh_maps_object_hash(const Object &ob_eval,
      * turns every bent direction. With no high-poly source this is the only transform in the
      * hash (the source block folds relative transforms only when a source exists). */
     h = mesh_map_hash_bytes(h, ob_eval.object_to_world().ptr(), sizeof(float4x4));
+  }
+  if (type == MA_MESH_MAP_PACKING) {
+    /* The composition the slot's channel choices name, resolved by uid like every other per-slot
+     * setting: one copy may compose AO/Curvature/Thickness while another composes Edge/Thickness.
+     * Each named channel reads the source type's primary (uid 0) atlas, so the nested hash asks for
+     * uid 0 and a re-bake of a source -- or a change to its inputs, or the source state turning
+     * from not baked to valid -- moves the packing claim too. A choice that is not a scalar map
+     * type leaves the channel black and contributes nothing.
+     *
+     * The high-poly source block below folds in too although a Packing bake ray-casts nothing: it
+     * over-invalidates (the safe direction) rather than risk a stale composition. */
+    const MaterialMeshMapSlot *packing_slot = BKE_mesh_maps_slot_find_uid(ma, type, slot_uid);
+    if (packing_slot == nullptr) {
+      packing_slot = BKE_mesh_maps_slot_find(ma, type);
+    }
+    if (packing_slot != nullptr) {
+      h = mesh_map_hash_bytes(
+          h, packing_slot->packing_sources, sizeof(packing_slot->packing_sources));
+      const Object *ob_orig_sources = DEG_get_original(&ob_eval);
+      for (const int channel : IndexRange(3)) {
+        const int8_t source_type = packing_slot->packing_sources[channel];
+        if (!BKE_mesh_maps_bake_type_scalar(source_type)) {
+          continue;
+        }
+        uint32_t source_hash[2] = {0, 0};
+        BKE_mesh_maps_object_hash(ob_eval, ma, source_type, source_hash, 0);
+        h = mesh_map_hash_bytes(h, source_hash, sizeof(source_hash));
+        const ObjectMeshMapState *source_state =
+            ob_orig_sources != nullptr ? BKE_mesh_maps_object_state_find_uid(
+                                             const_cast<Object &>(*ob_orig_sources),
+                                             ma,
+                                             source_type,
+                                             0) :
+                                         nullptr;
+        const bool source_valid = source_state != nullptr &&
+                                  source_state->status == OB_MESH_MAP_STATUS_VALID;
+        h = mesh_map_hash_mix(h, uint64_t(source_valid ? 1 : 0));
+      }
+    }
   }
   if (type == MA_MESH_MAP_POSITION) {
     /* The raw mode stores the world position as it lies, and the box/sphere modes fit the

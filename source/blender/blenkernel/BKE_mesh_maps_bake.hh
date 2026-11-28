@@ -503,6 +503,24 @@ void BKE_mesh_maps_bake_fill_bent_normals(const BakePixel *pixels,
                                           float *result);
 
 /**
+ * Fill the RGBA result of a CPU Packing map: every covered texel reads the R (value) channel of
+ * its chosen sources into R, G and B. The source rasters cover the same tile at the same
+ * resolution as the packing raster; a source span shorter than `pixels_num * 4` is treated as
+ * empty, so its channel stays black. Covered texels get alpha 1, uncovered texels are left alone.
+ *
+ * The caller resolves the source spans: each channel reads the primary (uid 0) atlas of the
+ * chosen scalar map type through #BKE_mesh_maps_slot_find, so the copies of a source type are
+ * never sources, however their own atlases are filled. The slot whose channel choices name the
+ * sources may itself be a copy.
+ */
+void BKE_mesh_maps_bake_fill_packing(const BakePixel *pixels,
+                                     size_t pixels_num,
+                                     Span<float> source_r_rgba,
+                                     Span<float> source_g_rgba,
+                                     Span<float> source_b_rgba,
+                                     float *result);
+
+/**
  * Fill the RGBA result of a Curvature map through the Normal Filter: the divergence of the
  * baked Tangent Normal atlas, sampled \a radius texels along U and V of the same tile the
  * curvature raster covers. The center and the available neighbors decode from the atlas's raw

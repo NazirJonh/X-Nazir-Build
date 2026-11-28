@@ -85,6 +85,12 @@ BLI_STATIC_ASSERT((MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_THICKNESS].flags &
                       (MESH_MAP_TYPE_SCALAR | MESH_MAP_TYPE_CPU_FILL |
                        MESH_MAP_TYPE_NEEDS_SOURCES),
                   "Thickness is the scalar ray-marched fill");
+BLI_STATIC_ASSERT((MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_PACKING].flags &
+                   (MESH_MAP_TYPE_CPU_FILL | MESH_MAP_TYPE_NEEDS_OTHER_ATLAS)) ==
+                      (MESH_MAP_TYPE_CPU_FILL | MESH_MAP_TYPE_NEEDS_OTHER_ATLAS),
+                  "Packing composes other atlases");
+BLI_STATIC_ASSERT((MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_PACKING].flags & MESH_MAP_TYPE_SCALAR) == 0,
+                  "Packing carries three values, it is not a scalar atlas");
 BLI_STATIC_ASSERT(MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_NORMAL_WORLD].pass == SCE_PASS_NORMAL,
                   "The normals bake through the native normal pass");
 BLI_STATIC_ASSERT(MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_POSITION].emit_tree_builder != nullptr,
@@ -1536,6 +1542,38 @@ void BKE_mesh_maps_bake_resolve_raster(Span<float> raster_rgba,
   eBakeSpace space = R_BAKE_SPACE_WORLD;
   if (BKE_mesh_maps_bake_normal_space_for_type(type, space)) {
     BKE_mesh_maps_bake_normalize_normals(r_atlas_rgba, union_atlas.as_span());
+  }
+}
+
+void BKE_mesh_maps_bake_fill_packing(const BakePixel *pixels,
+                                     const size_t pixels_num,
+                                     const Span<float> source_r_rgba,
+                                     const Span<float> source_g_rgba,
+                                     const Span<float> source_b_rgba,
+                                     float *result)
+{
+  if (pixels == nullptr || result == nullptr) {
+    return;
+  }
+  /* A source span shorter than the tile cannot be read texel for texel; treat it as the empty
+   * span the caller uses for a channel left black, rather than reading past its end. */
+  const size_t needed = pixels_num * 4;
+  const auto channel = [needed](const Span<float> &source) -> const float * {
+    return source.size() >= needed ? source.data() : nullptr;
+  };
+  const float *source_r = channel(source_r_rgba);
+  const float *source_g = channel(source_g_rgba);
+  const float *source_b = channel(source_b_rgba);
+  for (size_t i = 0; i < pixels_num; i++) {
+    if (pixels[i].primitive_id < 0) {
+      continue;
+    }
+    float *destination = result + i * 4;
+    /* A scalar map stores its value in R; the packing reads that channel per source. */
+    destination[0] = source_r != nullptr ? source_r[i * 4] : 0.0f;
+    destination[1] = source_g != nullptr ? source_g[i * 4] : 0.0f;
+    destination[2] = source_b != nullptr ? source_b[i * 4] : 0.0f;
+    destination[3] = 1.0f;
   }
 }
 

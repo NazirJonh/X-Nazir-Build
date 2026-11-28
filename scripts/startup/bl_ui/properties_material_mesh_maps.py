@@ -237,6 +237,13 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
                 if type_slot.use_denoise_override:
                     override_col.prop(type_slot, "denoise_override")
 
+                # The Packing map composes the scalar atlases the copy names, channel by channel.
+                if map_type == 'PACKING':
+                    pack_col = slot_body.column(align=True)
+                    pack_col.prop(type_slot, "packing_r", text="R")
+                    pack_col.prop(type_slot, "packing_g", text="G")
+                    pack_col.prop(type_slot, "packing_b", text="B")
+
                 action_row = slot_body.row(align=True)
                 add_layer = action_row.operator(
                     "material.mesh_map_add_layer", text="Add Layer", icon='ADD')

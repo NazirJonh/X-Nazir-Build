@@ -1474,8 +1474,13 @@ enum eMaterialMeshMapType : int8_t {
   MA_MESH_MAP_NORMAL_TANGENT = 9,
   /** The average unoccluded direction per texel, in world space; CPU hemisphere rays. */
   MA_MESH_MAP_BENT_NORMAL = 10,
-  MA_MESH_MAP_TYPE_NUM = 11,
+  /** An RGB composed of up to three scalar atlases, chosen on the slot; CPU composition. */
+  MA_MESH_MAP_PACKING = 11,
+  MA_MESH_MAP_TYPE_NUM = 12,
 };
+
+/** A Packing slot channel reads no source (#MaterialMeshMapSlot::packing_sources). */
+static constexpr int8_t MA_MESH_MAP_PACKING_NONE = -1;
 
 /** #MaterialMeshMapSettings::margin_type: how the bake expands into the uncovered texels. */
 enum eMaterialMeshMapMarginType : int8_t {
@@ -2393,8 +2398,18 @@ struct MaterialMeshMapSlot {
   float margin_override = 16.0f;
   /** Denoise state used when #MA_MESH_MAP_SLOT_USE_DENOISE is set. */
   int8_t denoise_override = 0;
-  /** Reserve; filled by a later update without changing the slot's size. */
-  char _pad3[3] = {};
+  /**
+   * The Packing map's R, G and B: #eMaterialMeshMapType values of the scalar maps the channel
+   * reads (their R is the value), or #MA_MESH_MAP_PACKING_NONE to leave the channel black.
+   *
+   * A channel's source is the primary (uid 0) atlas of the named scalar type: the bake resolves
+   * it through BKE_mesh_maps_slot_find, so the copies of that type are never read as sources,
+   * however their own atlases are filled. This holds on a Packing copy too: its own channel
+   * choices compose, but each channel still reads the source type's primary atlas.
+   *
+   * Sits in the slot's old `_pad3[3]`, so the record keeps its 120-byte size.
+   */
+  int8_t packing_sources[3] = {MA_MESH_MAP_AO, MA_MESH_MAP_CURVATURE, MA_MESH_MAP_THICKNESS};
 };
 
 /**

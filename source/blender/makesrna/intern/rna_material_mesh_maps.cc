@@ -60,6 +60,7 @@ const EnumPropertyItem rna_enum_material_mesh_map_type_items[] = {
     rna_material_mesh_map_type_item(MA_MESH_MAP_THICKNESS),
     rna_material_mesh_map_type_item(MA_MESH_MAP_POSITION),
     rna_material_mesh_map_type_item(MA_MESH_MAP_BENT_NORMAL),
+    rna_material_mesh_map_type_item(MA_MESH_MAP_PACKING),
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -204,6 +205,16 @@ PointerRNA rna_Material_mesh_map_settings_get(PointerRNA *ptr)
 #else
 
 namespace blender {
+
+/* The Packing slot's channel choices: the scalar map types plus none. */
+static const EnumPropertyItem rna_material_mesh_map_packing_source_items[] = {
+    {MA_MESH_MAP_PACKING_NONE, "NONE", 0, "None", "Leave the channel black"},
+    {MA_MESH_MAP_AO, "AO", 0, "AO", "The ambient occlusion map's value"},
+    {MA_MESH_MAP_CURVATURE, "CURVATURE", 0, "Curvature", "The curvature map's value"},
+    {MA_MESH_MAP_EDGE, "EDGE", 0, "Edge", "The edge map's value"},
+    {MA_MESH_MAP_THICKNESS, "THICKNESS", 0, "Thickness", "The thickness map's value"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
 
 /* Values match #eMaterialMeshMapMarginType. */
 static const EnumPropertyItem rna_material_mesh_map_margin_type_items[] = {
@@ -458,6 +469,45 @@ void rna_def_material_mesh_maps(BlenderRNA *brna, StructRNA *srna)
   prop = RNA_def_property(slot_srna, "denoise_override", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "denoise_override", 1);
   rna_def_mesh_map_ui_update(prop, "Denoise", "Ask Cycles to denoise this map's renders");
+
+  /* The Packing map's channel choices: one enum per channel of `packing_sources`, all sharing the
+   * same items and the common update. The SDNA names index the array member, the way RNA picks one
+   * element of a DNA array out (`hsv_jitter[0]` in `rna_brush.cc`). */
+  static const struct {
+    const char *name;
+    const char *sdna;
+    const char *ui_name;
+    const char *ui_description;
+    int default_value;
+  } packing_channels[3] = {
+      {"packing_r",
+       "packing_sources[0]",
+       "R Source",
+       "The scalar map the red channel composes; reads the primary (non-copy) atlas of the chosen "
+       "map, copies of that map are ignored",
+       MA_MESH_MAP_AO},
+      {"packing_g",
+       "packing_sources[1]",
+       "G Source",
+       "The scalar map the green channel composes; reads the primary (non-copy) atlas of the "
+       "chosen map, copies of that map are ignored",
+       MA_MESH_MAP_CURVATURE},
+      {"packing_b",
+       "packing_sources[2]",
+       "B Source",
+       "The scalar map the blue channel composes; reads the primary (non-copy) atlas of the "
+       "chosen map, copies of that map are ignored",
+       MA_MESH_MAP_THICKNESS},
+  };
+  for (int channel = 0; channel < 3; channel++) {
+    prop = RNA_def_property(slot_srna, packing_channels[channel].name, PROP_ENUM, PROP_NONE);
+    RNA_def_property_enum_sdna(prop, nullptr, packing_channels[channel].sdna);
+    RNA_def_property_enum_items(prop, rna_material_mesh_map_packing_source_items);
+    RNA_def_property_enum_default(prop, packing_channels[channel].default_value);
+    rna_def_mesh_map_ui_update(prop,
+                               packing_channels[channel].ui_name,
+                               packing_channels[channel].ui_description);
+  }
 
   /* settings */
   prop = RNA_def_property(srna, "mesh_map_settings", PROP_POINTER, PROP_NONE);

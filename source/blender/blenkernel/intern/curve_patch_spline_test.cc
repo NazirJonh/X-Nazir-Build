@@ -447,6 +447,52 @@ TEST_F(paint_curve_patch_stamps, spacing_random_shifts_positions_without_changin
   EXPECT_TRUE(moved);
 }
 
+/* Jitter Axis scatters the stamps on one local axis only: X is the lateral center_u, Y the
+ * along-curve center_v. */
+TEST_F(paint_curve_patch_stamps, jitter_axis_scatters_one_local_axis_only)
+{
+  CurvePatchSpline spline;
+  const float3 points[2] = {float3(0.0f, 0.0f, 0.0f), float3(10.0f, 0.0f, 0.0f)};
+  spline.build_from_positions(Span(points, 2));
+
+  Vector<CurvePatchStamp> x_only, y_only;
+  curve_patch_stamps_build(
+      spline,
+      1.0f,
+      0.5f,
+      0.5f,
+      CurvePatchStampRandom{.jitter_axis = BRUSH_JITTER_AXIS_X},
+      0.0f,
+      0.0f,
+      9u,
+      {},
+      x_only);
+  curve_patch_stamps_build(
+      spline,
+      1.0f,
+      0.5f,
+      0.5f,
+      CurvePatchStampRandom{.jitter_axis = BRUSH_JITTER_AXIS_Y},
+      0.0f,
+      0.0f,
+      9u,
+      {},
+      y_only);
+
+  ASSERT_EQ(x_only.size(), y_only.size());
+  bool x_moved = false;
+  bool y_moved = false;
+  for (const int i : x_only.index_range()) {
+    /* X keeps the exact unjittered center along the curve. */
+    EXPECT_NEAR(x_only[i].center_v, float(i), 1e-6f);
+    EXPECT_NEAR(y_only[i].center_u, 0.0f, 1e-6f);
+    x_moved |= std::abs(x_only[i].center_u) > 1e-4f;
+    y_moved |= std::abs(y_only[i].center_v - float(i)) > 1e-4f;
+  }
+  EXPECT_TRUE(x_moved);
+  EXPECT_TRUE(y_moved);
+}
+
 /* A 100% Random Flip chance mirrors every stamp; the draw is per stamp and reproducible by seed. */
 TEST_F(paint_curve_patch_stamps, flip_random_chance_mirrors_stamps)
 {

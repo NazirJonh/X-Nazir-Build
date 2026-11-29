@@ -166,7 +166,7 @@ float paint_mask_texture_coverage(const Brush &brush,
                                   const BrushMaskCorrectionSampler *correction_sampler)
 {
   const MTex &mask_mtex = brush.mask_mtex;
-  if (mask_mtex.tex == nullptr) {
+  if (!BKE_brush_material_mask_texture_active(brush)) {
     return 1.0f;
   }
   const bke::PaintRuntime *paint_runtime = paint != nullptr ? paint->runtime : nullptr;
@@ -937,6 +937,17 @@ ChannelSourceSet::ChannelSourceSet(const BrushMaterialPaint &brush_paint,
     }
     active_ |= source.usable;
   }
+
+  /* Resolve Preserve Aspect once per stroke. The per-texel 2D and UV samplers read this instead
+   * of acquiring the image buffer again; a source without a placement keeps (1, 1). */
+  for (ChannelSource &source : sources_) {
+    if (source.mtex == nullptr) {
+      continue;
+    }
+    source.aspect = source.ibuf != nullptr ?
+                        BKE_brush_get_aspect_correction_from_ibuf(source.mtex, source.ibuf) :
+                        BKE_brush_get_aspect_correction(source.mtex, nullptr);
+  }
 }
 
 ChannelSourceSet::~ChannelSourceSet()
@@ -1086,6 +1097,17 @@ DirectSampleLayout make_direct_sample_layout(const ChannelSourceSet::ChannelSour
   layout.size_y = mtex.size[1];
   layout.ofs_x = mtex.ofs[0];
   layout.ofs_y = mtex.ofs[1];
+  /* Preserve Aspect reads the source's own pixels: for Image and Baked the #MTex carries no #Tex,
+   * so the pinned buffer is the only place the image's ratio is visible; an #Mtex source without a
+   * pinned buffer goes through its own image. Taken from the #MTex passed in, not from
+   * #ChannelSource::aspect: the Image Editor builds the layout against a remapped copy (3D becomes
+   * View Plane) and the sampler must follow that copy's mapping mode. Once per layout, never per
+   * texel. */
+  const float2 aspect = source.ibuf != nullptr ?
+                            BKE_brush_get_aspect_correction_from_ibuf(&mtex, source.ibuf) :
+                            BKE_brush_get_aspect_correction(&mtex, nullptr);
+  layout.aspect_x = aspect.x;
+  layout.aspect_y = aspect.y;
   layout.sample_bias = brush.texture_sample_bias;
 
   if (mtex.brush_map_mode == MTEX_MAP_MODE_AREA) {
@@ -1301,8 +1323,8 @@ bool sample_direct_layout(const DirectSampleLayout &layout,
     case DirectSampleKind::Area: {
       float3 point = symm_point;
       mul_m4_v3(layout.local_mat->ptr(), point);
-      tex_x = point.x * layout.size_x + layout.ofs_x;
-      tex_y = point.y * layout.size_y + layout.ofs_y;
+      tex_x = point.x * layout.aspect_x * layout.size_x + layout.ofs_x;
+      tex_y = point.y * layout.aspect_y * layout.size_y + layout.ofs_y;
       break;
     }
     case DirectSampleKind::Stencil: {
@@ -1325,6 +1347,10 @@ bool sample_direct_layout(const DirectSampleLayout &layout,
       float x = (view_point_2d[0] - layout.tex_mouse_x) * layout.invradius;
       float y = (view_point_2d[1] - layout.tex_mouse_y) * layout.invradius;
       apply_direct_sample_rotation(layout, x, y);
+      /* Aspect widens the rotated coordinates, exactly where #BKE_brush_sample_tex_3d applies it
+       * for the same mapping modes (before Size, after rotation). */
+      x *= layout.aspect_x;
+      y *= layout.aspect_y;
       tex_x = x;
       tex_y = y;
       break;
@@ -1333,6 +1359,8 @@ bool sample_direct_layout(const DirectSampleLayout &layout,
       float x = view_point_2d[0] * layout.invradius;
       float y = view_point_2d[1] * layout.invradius;
       apply_direct_sample_rotation(layout, x, y);
+      x *= layout.aspect_x;
+      y *= layout.aspect_y;
       tex_x = x;
       tex_y = y;
       break;
@@ -1439,8 +1467,8 @@ static void prefetch_direct_layout(const DirectSampleLayout &layout,
     case DirectSampleKind::Area: {
       float3 point = symm_point;
       mul_m4_v3(layout.local_mat->ptr(), point);
-      tex_x = point.x * layout.size_x + layout.ofs_x;
-      tex_y = point.y * layout.size_y + layout.ofs_y;
+      tex_x = point.x * layout.aspect_x * layout.size_x + layout.ofs_x;
+      tex_y = point.y * layout.aspect_y * layout.size_y + layout.ofs_y;
       break;
     }
     case DirectSampleKind::Stencil: {
@@ -1460,6 +1488,8 @@ static void prefetch_direct_layout(const DirectSampleLayout &layout,
       float x = (view_point_2d[0] - layout.tex_mouse_x) * layout.invradius;
       float y = (view_point_2d[1] - layout.tex_mouse_y) * layout.invradius;
       apply_direct_sample_rotation(layout, x, y);
+      x *= layout.aspect_x;
+      y *= layout.aspect_y;
       tex_x = x;
       tex_y = y;
       break;
@@ -1468,6 +1498,8 @@ static void prefetch_direct_layout(const DirectSampleLayout &layout,
       float x = view_point_2d[0] * layout.invradius;
       float y = view_point_2d[1] * layout.invradius;
       apply_direct_sample_rotation(layout, x, y);
+      x *= layout.aspect_x;
+      y *= layout.aspect_y;
       tex_x = x;
       tex_y = y;
       break;
@@ -2222,8 +2254,10 @@ static bool sample_channel_source_at_uv(const ChannelSourceSet &sources,
   }
   /* Brush-local frame: apply the placement first, then mirror the final coordinates around the
    * stamp center, matching #sample_direct_layout's order. */
-  const float tex_x = uv.x * mtex->size[0] + mtex->ofs[0];
-  const float tex_y = uv.y * mtex->size[1] + mtex->ofs[1];
+  /* Preserve Aspect widens the raw coordinates before Size, in the same slot the position-based
+   * path applies it (#sample_direct_layout). Resolved once with the source, never per sample. */
+  const float tex_x = uv.x * source.aspect.x * mtex->size[0] + mtex->ofs[0];
+  const float tex_y = uv.y * source.aspect.y * mtex->size[1] + mtex->ofs[1];
   float tex_x_flipped = tex_x;
   float tex_y_flipped = tex_y;
   material_source_flip_coords(flip, tex_x_flipped, tex_y_flipped);
@@ -3042,13 +3076,17 @@ struct ShapeMaskHasher : public material::IdentityHasher {
     this->mix(mapping.angle);
     this->mix(mapping.rotation_random);
     this->mix(mapping.scale_random);
+    this->mix(mapping.aspect.x);
+    this->mix(mapping.aspect.y);
     this->mix(mapping.seed);
   }
 };
 
 /**
  * Image Transform Settings. A Mask Source is placed in the shape's own frame, so only the size,
- * angle and their random terms are meaningful; Mapping mode is hidden for Shape tools.
+ * angle and their random terms are meaningful; Mapping mode is hidden for Shape tools. The
+ * Preserve Aspect term (#ShapeMaskMapping.aspect) is filled in by the caller, which knows the
+ * resolved source's image.
  */
 ShapeMaskMapping mask_mapping_get(const BrushMaterialPaint &brush_paint, const Brush &brush)
 {
@@ -3138,7 +3176,10 @@ uint64_t mask_source_key(const BrushMaterialPaint &brush_paint,
   /* Size / Angle / Random are baked into the resolved source's mapping, so a cached source must be
    * reopened when they change or the live preview would keep the old placement. The mapping's seed
    * carries the brush identity: another brush with identical settings must not reuse a source
-   * that points at the first one. */
+   * that points at the first one. Preserve Aspect changes the sampled UV without moving Size or
+   * Angle, and its resolved term is only known once the source exists, so the shared flag that
+   * decides it is mixed here. */
+  hasher.mix(brush_paint.shared_source_mapping.mapping_flags);
   hasher.mix(mask_mapping_get(brush_paint, brush));
   return hasher.get();
 }
@@ -3157,6 +3198,16 @@ ShapeMaskSource::ShapeMaskSource(const BrushMaterialPaint &brush_paint,
    * quarter of it and apply Size a second time. */
   sampler.set_unit_uv_space(true);
   mapping = mask_mapping_get(brush_paint, brush);
+  /* Preserve Aspect follows the resolved source: only the selected channel's buffer knows the
+   * image ratio the placement has to keep. The source resolved that ratio once when the set was
+   * built; part of the mapping, so the identity hash below re-resolves a cached source when the
+   * toggle or the image changes. */
+  if (const std::optional<eMaterialPaintChannel> channel = material::mask_source_channel_get(
+          brush_paint);
+      channel && sampler.has_texture_source(*channel))
+  {
+    mapping.aspect = sources.source(*channel).aspect;
+  }
   signature = mask_source_signature(sources, brush_paint, mapping);
 }
 

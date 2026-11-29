@@ -201,6 +201,9 @@ void curve_patch_stamps_build(const CurvePatchSpline &spline,
   }
 
   r_stamps.reserve(stamp_num);
+  /* X moves the lateral center_u, Y the along-curve center_v; BOTH keeps the circular scatter. */
+  const float jitter_u_amount = random.jitter_axis != BRUSH_JITTER_AXIS_Y ? jitter_amount : 0.0f;
+  const float jitter_v_amount = random.jitter_axis != BRUSH_JITTER_AXIS_X ? jitter_amount : 0.0f;
   for (const int i : IndexRange(stamp_num)) {
     CurvePatchStamp stamp;
     const float s = float(i) * used_step;
@@ -212,8 +215,8 @@ void curve_patch_stamps_build(const CurvePatchSpline &spline,
             used_step * random.spacing * (2.0f * stamp_random(i, seed, STAMP_HASH_SPACING) - 1.0f) :
             0.0f;
     stamp.center_v = s + spacing_offset +
-                     jitter_amount * (2.0f * stamp_random(i, seed, STAMP_HASH_JITTER_V) - 1.0f);
-    stamp.center_u = jitter_amount * (2.0f * stamp_random(i, seed, STAMP_HASH_JITTER_U) - 1.0f);
+                     jitter_v_amount * (2.0f * stamp_random(i, seed, STAMP_HASH_JITTER_V) - 1.0f);
+    stamp.center_u = jitter_u_amount * (2.0f * stamp_random(i, seed, STAMP_HASH_JITTER_U) - 1.0f);
     stamp_randomize(stamp,
                     i,
                     seed,
@@ -267,6 +270,9 @@ void curve_patch_stamps_build_points(const CurvePatchSpline &spline,
   BLI_assert(point_overrides.seed.is_empty() || point_overrides.seed.size() == point_num);
 
   r_stamps.reserve(point_num);
+  /* X moves the lateral center_u, Y the along-curve center_v; BOTH keeps the circular scatter. */
+  const float jitter_u_amount = random.jitter_axis != BRUSH_JITTER_AXIS_Y ? jitter_amount : 0.0f;
+  const float jitter_v_amount = random.jitter_axis != BRUSH_JITTER_AXIS_X ? jitter_amount : 0.0f;
   for (const int i : IndexRange(point_num)) {
     /* The world half extent before randomization: the point's own radius (a multiplier of the
      * brush radius, resolved by the caller). No override span cannot size a stamp -- skip rather
@@ -281,10 +287,10 @@ void curve_patch_stamps_build_points(const CurvePatchSpline &spline,
     const int hash_index = point_overrides.seed.is_empty() ? i : point_overrides.seed[i];
 
     CurvePatchStamp stamp;
-    stamp.center_v = point_s[i] + jitter_amount *
+    stamp.center_v = point_s[i] + jitter_v_amount *
                                       (2.0f * stamp_random(hash_index, seed, STAMP_HASH_JITTER_V) -
                                        1.0f);
-    stamp.center_u = jitter_amount *
+    stamp.center_u = jitter_u_amount *
                      (2.0f * stamp_random(hash_index, seed, STAMP_HASH_JITTER_U) - 1.0f);
 
     const float point_strength = point_overrides.strength.is_empty() ?

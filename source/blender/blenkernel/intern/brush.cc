@@ -831,6 +831,8 @@ static void brush_defaults(Brush *brush)
   FROM_DEFAULT(smooth_stroke_factor);
   FROM_DEFAULT(rate);
   FROM_DEFAULT(jitter);
+  FROM_DEFAULT(size_min);
+  FROM_DEFAULT(strength_min);
   FROM_DEFAULT(size_random);
   FROM_DEFAULT(strength_random);
   FROM_DEFAULT(spacing_random);
@@ -2023,7 +2025,7 @@ void BKE_brush_face_sets_texture_mode_set(Brush &brush, const eBrushTextureDataM
   BKE_brush_face_set_color_mtex_sync_mapping_from_mask(brush);
 }
 
-float2 BKE_brush_get_aspect_correction(const MTex *mtex, ImagePool *pool)
+float2 BKE_brush_get_aspect_correction_from_ibuf(const MTex *mtex, const ImBuf *ibuf)
 {
   if ((mtex->mapping_flags & MTEX_MAPPING_PRESERVE_ASPECT) == 0) {
     return float2(1.0f);
@@ -2033,21 +2035,30 @@ float2 BKE_brush_get_aspect_correction(const MTex *mtex, ImagePool *pool)
   if (ELEM(mtex->brush_map_mode, MTEX_MAP_MODE_STENCIL, MTEX_MAP_MODE_3D)) {
     return float2(1.0f);
   }
-  if (!mtex->tex || mtex->tex->type != TEX_IMAGE || !mtex->tex->ima) {
-    return float2(1.0f);
-  }
-
-  ImBuf *ibuf = BKE_image_pool_acquire_ibuf(mtex->tex->ima, &mtex->tex->iuser, pool);
   if (!ibuf || ibuf->x <= 0 || ibuf->y <= 0) {
-    BKE_image_pool_release_ibuf(mtex->tex->ima, ibuf, pool);
     return float2(1.0f);
   }
 
   /* Widen the sampled coordinate range along the image's longer axis, so that the image shrinks
    * within the square brush footprint instead of being stretched to fill it. */
   const float aspect = float(ibuf->y) / float(ibuf->x);
-  const float2 correction = (aspect > 1.0f) ? float2(aspect, 1.0f) : float2(1.0f, 1.0f / aspect);
+  return (aspect > 1.0f) ? float2(aspect, 1.0f) : float2(1.0f, 1.0f / aspect);
+}
 
+float2 BKE_brush_get_aspect_correction(const MTex *mtex, ImagePool *pool)
+{
+  if ((mtex->mapping_flags & MTEX_MAPPING_PRESERVE_ASPECT) == 0) {
+    return float2(1.0f);
+  }
+  if (ELEM(mtex->brush_map_mode, MTEX_MAP_MODE_STENCIL, MTEX_MAP_MODE_3D)) {
+    return float2(1.0f);
+  }
+  if (!mtex->tex || mtex->tex->type != TEX_IMAGE || !mtex->tex->ima) {
+    return float2(1.0f);
+  }
+
+  ImBuf *ibuf = BKE_image_pool_acquire_ibuf(mtex->tex->ima, &mtex->tex->iuser, pool);
+  const float2 correction = BKE_brush_get_aspect_correction_from_ibuf(mtex, ibuf);
   BKE_image_pool_release_ibuf(mtex->tex->ima, ibuf, pool);
   return correction;
 }
@@ -2133,6 +2144,26 @@ bool BKE_brush_mtex_flip_y(const Paint *paint, const MTex &mtex, const eBrushTex
   return brush_mtex_flip_axis(paint, mtex, slot, false);
 }
 
+/** Wrap a stencil coordinate into `[-dim, dim)` so the stencil repeats instead of cutting off
+ * (#MTEX_MAPPING_STENCIL_TILE_X / _Y, Substance Painter-like Stencil Tiling). A non-positive
+ * dimension has no finite tile to repeat, so it keeps the coordinate; the samplers then treat the
+ * axis as untiled and let the outside-is-empty rule reject it. */
+float BKE_brush_stencil_wrap_coord(const float x, const float dim)
+{
+  if (!(dim > 0.0f)) {
+    return x;
+  }
+  const float span = 2.0f * dim;
+  float tiled = std::fmod(x, span);
+  if (tiled < -dim) {
+    tiled += span;
+  }
+  if (tiled >= dim) {
+    tiled -= span;
+  }
+  return tiled;
+}
+
 /** Mirrors the sampled coordinates of an already resolved flip pair. Shared by every sampler. */
 static void mtex_flip_coords(const bool flip_x, const bool flip_y, float &x, float &y)
 {
@@ -2206,7 +2237,23 @@ float BKE_brush_sample_tex_3d(const Paint *paint,
       y = flen * sinf(angle);
     }
 
-    if (fabsf(x) > br->stencil_dimension[0] || fabsf(y) > br->stencil_dimension[1]) {
+    /* A tiled axis needs a positive dimension: without one there is no finite tile, so the axis
+     * stays untiled and the outside-is-empty rule below rejects the sample. */
+    const bool tile_x = (mtex->mapping_flags & MTEX_MAPPING_STENCIL_TILE_X) != 0 &&
+                        br->stencil_dimension[0] > 0.0f;
+    const bool tile_y = (mtex->mapping_flags & MTEX_MAPPING_STENCIL_TILE_Y) != 0 &&
+                        br->stencil_dimension[1] > 0.0f;
+    if (tile_x) {
+      x = BKE_brush_stencil_wrap_coord(x, br->stencil_dimension[0]);
+    }
+    if (tile_y) {
+      y = BKE_brush_stencil_wrap_coord(y, br->stencil_dimension[1]);
+    }
+    /* A tiled axis repeats past the stencil bounds instead of cutting off, so only the untiled
+     * axes keep the outside-is-empty rule. */
+    if ((!tile_x && fabsf(x) > br->stencil_dimension[0]) ||
+        (!tile_y && fabsf(y) > br->stencil_dimension[1]))
+    {
       zero_v4(rgba);
       return 0.0f;
     }
@@ -2336,6 +2383,15 @@ bool BKE_brush_mask_texture_invert_get(const Brush &brush)
   return (brush.flag2 & BRUSH_MASK_TEXTURE_INVERT) != 0;
 }
 
+bool BKE_brush_material_mask_texture_active(const Brush &brush)
+{
+  if (brush.mask_mtex.tex == nullptr) {
+    return false;
+  }
+  /* Stored inverted, so a brush (or file) that predates the setting reads as enabled. */
+  return brush.material_paint == nullptr || brush.material_paint->mask_texture_disabled == 0;
+}
+
 float BKE_brush_mask_tex_coverage_finish(const Brush &brush, const float raw)
 {
   return BKE_brush_mask_coverage_finish(BKE_brush_mask_texture_invert_get(brush), raw);
@@ -2355,6 +2411,10 @@ float BKE_brush_sample_masktex(const Paint *paint,
 {
   const bke::PaintRuntime *paint_runtime = paint->runtime;
   MTex *mtex = &br->mask_mtex;
+  if (!BKE_brush_material_mask_texture_active(*br)) {
+    /* The checkbox switched the slot's texture out; the assignment itself is kept. */
+    return 1.0f;
+  }
   /* The Mask slot's flip contract resolves once per sample (see #BKE_brush_mtex_flip_x). */
   const bool flip_x = BKE_brush_mtex_flip_x(paint, *mtex, eBrushTextureSlot::Mask);
   const bool flip_y = BKE_brush_mtex_flip_y(paint, *mtex, eBrushTextureSlot::Mask);
@@ -2415,7 +2475,21 @@ float BKE_brush_sample_masktex(const Paint *paint,
       y = flen * sinf(angle);
     }
 
-    if (fabsf(x) > br->mask_stencil_dimension[0] || fabsf(y) > br->mask_stencil_dimension[1]) {
+    /* A tiled axis needs a positive dimension: without one there is no finite tile, so the axis
+     * stays untiled and the outside-is-empty rule below rejects the sample. */
+    const bool tile_x = (mtex->mapping_flags & MTEX_MAPPING_STENCIL_TILE_X) != 0 &&
+                        br->mask_stencil_dimension[0] > 0.0f;
+    const bool tile_y = (mtex->mapping_flags & MTEX_MAPPING_STENCIL_TILE_Y) != 0 &&
+                        br->mask_stencil_dimension[1] > 0.0f;
+    if (tile_x) {
+      x = BKE_brush_stencil_wrap_coord(x, br->mask_stencil_dimension[0]);
+    }
+    if (tile_y) {
+      y = BKE_brush_stencil_wrap_coord(y, br->mask_stencil_dimension[1]);
+    }
+    if ((!tile_x && fabsf(x) > br->mask_stencil_dimension[0]) ||
+        (!tile_y && fabsf(y) > br->mask_stencil_dimension[1]))
+    {
       zero_v4(dummy_rgba);
       return 0.0f;
     }
@@ -2718,6 +2792,11 @@ float BKE_brush_mask_tex_area_coverage_slot(const Brush &brush,
   if (mtex.tex == nullptr) {
     return 1.0f;
   }
+  if (&mtex == &brush.mask_mtex && !BKE_brush_material_mask_texture_active(brush)) {
+    /* The Mask slot's checkbox switches its texture out of the stroke; a legacy slot (mtex in
+     * Sculpt) keeps the stock behavior. */
+    return 1.0f;
+  }
 
   float local_x = local.x;
   float local_y = local.y;
@@ -2977,6 +3056,39 @@ bool BKE_brush_use_alpha_pressure(const Brush *brush)
   return brush->flag & BRUSH_ALPHA_PRESSURE;
 }
 
+float BKE_brush_pressure_floor_apply(float value, float floor)
+{
+  const float clamped_floor = clamp_f(floor, 0.0f, 1.0f);
+  return clamped_floor + (1.0f - clamped_floor) * value;
+}
+
+float BKE_brush_size_pressure_evaluate(const Brush &brush, float pressure)
+{
+  if (!BKE_brush_use_size_pressure(&brush)) {
+    return 1.0f;
+  }
+  return BKE_brush_pressure_floor_apply(
+      BKE_curvemapping_evaluateF(brush.curve_size, 0, pressure), brush.size_min);
+}
+
+float BKE_brush_strength_pressure_evaluate(const Brush &brush, float pressure)
+{
+  if (!BKE_brush_use_alpha_pressure(&brush)) {
+    return 1.0f;
+  }
+  return BKE_brush_pressure_floor_apply(
+      BKE_curvemapping_evaluateF(brush.curve_strength, 0, pressure), brush.strength_min);
+}
+
+float BKE_brush_flow_pressure_evaluate(const Brush &brush, float pressure)
+{
+  float flow = brush.flow;
+  if (brush.paint_flags & BRUSH_PAINT_FLOW_PRESSURE) {
+    flow *= (brush.paint_flags & BRUSH_PAINT_FLOW_PRESSURE_INVERT) ? 1.0f - pressure : pressure;
+  }
+  return flow;
+}
+
 void BKE_brush_unprojected_size_set(Paint *paint, Brush *brush, float unprojected_size)
 {
   UnifiedPaintSettings *ups = &paint->unified_paint_settings;
@@ -3099,10 +3211,22 @@ float2 BKE_brush_jitter_pos(const Paint &paint, const Brush &brush, const float2
   float spread;
   int diameter;
 
-  do {
+  const eBrushJitterAxis jitter_axis = eBrushJitterAxis(brush.jitter_axis);
+  if (jitter_axis == BRUSH_JITTER_AXIS_X) {
+    /* Single-axis jitter samples the axis uniformly (#Brush.jitter_axis). */
     rand_pos[0] = BLI_rng_get_float(brush_rng) - 0.5f;
+    rand_pos[1] = 0.0f;
+  }
+  else if (jitter_axis == BRUSH_JITTER_AXIS_Y) {
+    rand_pos[0] = 0.0f;
     rand_pos[1] = BLI_rng_get_float(brush_rng) - 0.5f;
-  } while (len_squared_v2(rand_pos) > square_f(0.5f));
+  }
+  else {
+    do {
+      rand_pos[0] = BLI_rng_get_float(brush_rng) - 0.5f;
+      rand_pos[1] = BLI_rng_get_float(brush_rng) - 0.5f;
+    } while (len_squared_v2(rand_pos) > square_f(0.5f));
+  }
 
   if (brush.flag & BRUSH_ABSOLUTE_JITTER) {
     diameter = 2 * brush.jitter_absolute;
@@ -3387,8 +3511,8 @@ static const MTex *brush_radial_stroke_mask_mtex(const Brush *br,
                                                  const bool use_secondary,
                                                  const MTex *previewed)
 {
-  if (use_secondary || br->material_paint == nullptr || br->mask_mtex.tex == nullptr ||
-      br->mask_mtex.tex == previewed->tex)
+  if (use_secondary || br->material_paint == nullptr ||
+      !BKE_brush_material_mask_texture_active(*br) || br->mask_mtex.tex == previewed->tex)
   {
     return nullptr;
   }

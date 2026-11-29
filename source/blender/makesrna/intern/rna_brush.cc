@@ -101,6 +101,49 @@ static const EnumPropertyItem rna_enum_brush_texture_slot_map_all_mode_items[] =
     {0, nullptr, 0, nullptr, nullptr},
 };
 
+static const EnumPropertyItem brush_jitter_axis_items[] = {
+    {BRUSH_JITTER_AXIS_BOTH, "BOTH", 0, "Both", "Jitter the stamp along both X and Y"},
+    {BRUSH_JITTER_AXIS_X, "X", 0, "X", "Jitter the stamp along the X axis only"},
+    {BRUSH_JITTER_AXIS_Y, "Y", 0, "Y", "Jitter the stamp along the Y axis only"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem brush_smooth_stroke_mode_items[] = {
+    {BRUSH_SMOOTH_STROKE_LAG,
+     "LAG",
+     0,
+     "Lag",
+     "Steer toward the cursor with a dead-zone radius: sharp turns inside the radius are "
+     "followed directly"},
+    {BRUSH_SMOOTH_STROKE_CATCH_UP,
+     "CATCH_UP",
+     0,
+     "Catch Up",
+     "Always chase the cursor with a constant pull and never lag more than the radius behind "
+     "(Photoshop / Substance Painter-like regular smoothing)"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem brush_random_seed_mode_items[] = {
+    {BRUSH_RANDOM_SEED_PER_STROKE,
+     "PER_STROKE",
+     0,
+     "Per Stroke",
+     "One fresh random sequence per stroke (the historical behavior)"},
+    {BRUSH_RANDOM_SEED_PER_STAMP,
+     "PER_STAMP",
+     0,
+     "Per Stamp",
+     "Reseed per stamp from the seed plus the stamp index, so the random pattern is "
+     "reproducible across strokes"},
+    {BRUSH_RANDOM_SEED_MANUAL,
+     "MANUAL",
+     0,
+     "Manual",
+     "The whole stroke uses the seed as-is, so every stroke paints the same random pattern"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
 static const EnumPropertyItem rna_enum_brush_curve_patch_length_mode_items[] = {
     {BRUSH_CURVE_PATCH_LENGTH_DEFAULT,
      "DEFAULT",
@@ -1018,6 +1061,17 @@ static void rna_Brush_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *pt
   // WM_main_add_notifier(NC_SPACE | ND_SPACE_VIEW3D, nullptr);
 }
 
+/** Enable the 2D Flow at full Flow when the brush carries the DNA default 0: enabling the option
+ * on such a brush would otherwise paint nothing until the user finds the Flow slider. */
+static void rna_Brush_use_flow_2d_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  Brush *br = static_cast<Brush *>(ptr->data);
+  if ((br->paint_flags & BRUSH_PAINT_USE_FLOW_2D) && br->flow <= 0.0f) {
+    br->flow = 1.0f;
+  }
+  rna_Brush_update(bmain, scene, ptr);
+}
+
 /** The wireframe is drawn by the viewport overlays, so the spaces need a redraw too. */
 static void rna_Brush_fill_show_wire_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
@@ -1866,6 +1920,16 @@ static void rna_BrushMaterialPaint_mask_source_invert_update(Main *bmain,
   rna_BrushMaterialPaint_update(bmain, scene, ptr);
 }
 
+/* Switching the Mask slot texture out changes what the material preview clips, so the overlay
+ * cache has to be rebuilt like a change of the texture itself. */
+static void rna_BrushMaterialPaint_use_mask_texture_update(Main *bmain,
+                                                           Scene *scene,
+                                                           PointerRNA *ptr)
+{
+  BKE_paint_invalidate_overlay_all();
+  rna_BrushMaterialPaint_update(bmain, scene, ptr);
+}
+
 /* Picking an erase mode applies its stock stroke parameters (falloff, antialiasing)
  * as a one-shot preset; tweaks made afterwards are kept until the mode is picked again. */
 static void rna_Brush_material_paint_erase_mode_update(Main * /*bmain*/,
@@ -2083,6 +2147,26 @@ static void rna_BrushMaterialPaint_shared_mapping_scale_lock_set(PointerRNA *ptr
     /* Locking joins the axes at X, like the layer mapping's lock does, so the value the user
      * already sees on the first axis is the one that stays. */
     brush_paint->shared_source_mapping.size[1] = brush_paint->shared_source_mapping.size[0];
+  }
+}
+
+/* Preserve Aspect is stored in #shared_source_mapping's mapping_flags (the same bit the ordinary
+ * BrushTextureSlot option uses), so it travels with the shared mapping through files, presets and
+ * brush assets without a DNA field of its own. */
+static bool rna_BrushMaterialPaint_shared_mapping_preserve_aspect_get(PointerRNA *ptr)
+{
+  const BrushMaterialPaint *brush_paint = static_cast<BrushMaterialPaint *>(ptr->data);
+  return (brush_paint->shared_source_mapping.mapping_flags & MTEX_MAPPING_PRESERVE_ASPECT) != 0;
+}
+
+static void rna_BrushMaterialPaint_shared_mapping_preserve_aspect_set(PointerRNA *ptr, bool value)
+{
+  BrushMaterialPaint *brush_paint = static_cast<BrushMaterialPaint *>(ptr->data);
+  if (value) {
+    brush_paint->shared_source_mapping.mapping_flags |= MTEX_MAPPING_PRESERVE_ASPECT;
+  }
+  else {
+    brush_paint->shared_source_mapping.mapping_flags &= ~MTEX_MAPPING_PRESERVE_ASPECT;
   }
 }
 
@@ -2463,6 +2547,20 @@ static void rna_BrushMaterialPaint_show_mask_source_grid_set(PointerRNA *ptr, bo
 {
   BrushMaterialPaint *brush_paint = static_cast<BrushMaterialPaint *>(ptr->data);
   brush_paint->hide_mask_source_grid = value ? 0 : 1;
+}
+
+/* The Mask texture application toggle is stored inverted (#mask_texture_disabled), so files that
+ * predate the field read 0 = applied without a doversion; the UI speaks in `use_`. */
+static bool rna_BrushMaterialPaint_use_mask_texture_get(PointerRNA *ptr)
+{
+  const BrushMaterialPaint *brush_paint = static_cast<const BrushMaterialPaint *>(ptr->data);
+  return brush_paint->mask_texture_disabled == 0;
+}
+
+static void rna_BrushMaterialPaint_use_mask_texture_set(PointerRNA *ptr, bool value)
+{
+  BrushMaterialPaint *brush_paint = static_cast<BrushMaterialPaint *>(ptr->data);
+  brush_paint->mask_texture_disabled = value ? 0 : 1;
 }
 
 static int rna_BrushMaterialPaintChannel_material_source_resolution_get(PointerRNA *ptr)
@@ -3858,6 +3956,23 @@ static void rna_def_brush_texture_slot(BlenderRNA *brna)
   RNA_def_property_ui_text(prop,
                            "Random Flip Y",
                            "Randomly mirror the texture vertically per stamp, 50% chance");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_TextureSlot_update");
+
+  prop = RNA_def_property(srna, "use_stencil_tile_x", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "mapping_flags", MTEX_MAPPING_STENCIL_TILE_X);
+  RNA_def_property_ui_text(prop,
+                           "Stencil Tile X",
+                           "Repeat the stencil horizontally past its bounds instead of cutting "
+                           "off (Substance Painter-like Stencil Tiling)");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_TextureSlot_update");
+
+  prop = RNA_def_property(srna, "use_stencil_tile_y", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "mapping_flags", MTEX_MAPPING_STENCIL_TILE_Y);
+  RNA_def_property_ui_text(prop,
+                           "Stencil Tile Y",
+                           "Repeat the stencil vertically past its bounds instead of cutting off");
   RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
   RNA_def_property_update(prop, 0, "rna_TextureSlot_update");
 
@@ -5957,6 +6072,18 @@ static void rna_def_brush_material_paint(BlenderRNA *brna)
   RNA_def_property_ui_icon(prop, ICON_UNLOCKED, 1);
   RNA_def_property_update(prop, 0, "rna_BrushMaterialPaint_shared_mapping_update");
 
+  prop = RNA_def_property(srna, "shared_mapping_preserve_aspect", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(
+      prop,
+      "rna_BrushMaterialPaint_shared_mapping_preserve_aspect_get",
+      "rna_BrushMaterialPaint_shared_mapping_preserve_aspect_set");
+  RNA_def_property_ui_text(
+      prop,
+      "Preserve Aspect",
+      "Render every channel's image source at its own aspect ratio instead of stretching it to "
+      "fill the square brush footprint");
+  RNA_def_property_update(prop, 0, "rna_BrushMaterialPaint_shared_mapping_update");
+
   prop = RNA_def_property(srna, "base_color", PROP_FLOAT, PROP_COLOR);
   RNA_def_property_float_sdna(prop, nullptr, "base_color");
   RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
@@ -6087,6 +6214,19 @@ static void rna_def_brush_material_paint(BlenderRNA *brna)
                                  "rna_BrushMaterialPaint_show_mask_source_grid_set");
   RNA_def_property_ui_text(
       prop, "Show Mask Source Grid", "Expand the inline preview grid used to pick the Mask texture");
+
+  /* Applies the Mask slot's texture to this brush's strokes. The texture stays assigned while this
+   * is off; only its influence on the stroke, its coords and the material-preview clipping is
+   * dropped. Stored inverted (#mask_texture_disabled) so old files read the applied state. */
+  prop = RNA_def_property(srna, "use_mask_texture", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop,
+                                 "rna_BrushMaterialPaint_use_mask_texture_get",
+                                 "rna_BrushMaterialPaint_use_mask_texture_set");
+  RNA_def_property_ui_text(prop,
+                           "Use Mask Texture",
+                           "Clip strokes with the Mask slot's texture; the texture stays assigned "
+                           "when off");
+  RNA_def_property_update(prop, 0, "rna_BrushMaterialPaint_use_mask_texture_update");
 
   prop = RNA_def_property(srna, "is_mask_default", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_funcs(prop, "rna_BrushMaterialPaint_is_mask_default_get", nullptr);
@@ -6897,6 +7037,14 @@ static void rna_def_brush(BlenderRNA *brna)
   RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_ID_BRUSH);
   RNA_def_property_update(prop, 0, "rna_Brush_update");
 
+  prop = RNA_def_property(srna, "jitter_axis", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "jitter_axis");
+  RNA_def_property_enum_items(prop, brush_jitter_axis_items);
+  RNA_def_property_ui_text(
+      prop, "Jitter Axis", "Which axes the position jitter moves the stamp along");
+  RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_ID_BRUSH);
+  RNA_def_property_update(prop, 0, "rna_Brush_update");
+
   prop = RNA_def_property(srna, "spacing", PROP_INT, PROP_PERCENTAGE);
   RNA_def_property_int_sdna(prop, nullptr, "spacing");
   RNA_def_property_range(prop, 1, 1000);
@@ -6933,6 +7081,24 @@ static void rna_def_brush(BlenderRNA *brna)
                            "Spacing Random",
                            "Randomly shrink the spacing between stamps with every stroke step by "
                            "up to this fraction; strokes never grow sparser than the base spacing");
+  RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_ID_BRUSH);
+  RNA_def_property_update(prop, 0, "rna_Brush_update");
+
+  prop = RNA_def_property(srna, "random_seed_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "random_seed_mode");
+  RNA_def_property_enum_items(prop, brush_random_seed_mode_items);
+  RNA_def_property_ui_text(prop,
+                           "Random Seed Mode",
+                           "Where the stroke's random sequence comes from (angles, sizes, "
+                           "strengths, flips)");
+  RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_ID_BRUSH);
+  RNA_def_property_update(prop, 0, "rna_Brush_update");
+
+  prop = RNA_def_property(srna, "random_seed", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "random_seed");
+  RNA_def_property_range(prop, 0, INT32_MAX);
+  RNA_def_property_ui_text(
+      prop, "Random Seed", "Base seed used by the Per Stamp and Manual random seed modes");
   RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_ID_BRUSH);
   RNA_def_property_update(prop, 0, "rna_Brush_update");
 
@@ -7164,6 +7330,15 @@ static void rna_def_brush(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Use Pressure for Flow", "Use pressure to modulate flow");
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
   RNA_def_property_update(prop, 0, "rna_Brush_update");
+
+  prop = RNA_def_property(srna, "use_flow_2d", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "paint_flags", BRUSH_PAINT_USE_FLOW_2D);
+  RNA_def_property_ui_text(prop,
+                           "Use Flow (2D)",
+                           "Apply the Flow value to every dab of the 2D canvas: low Flow builds "
+                           "the paint up over overlapping stamps instead of painting at full "
+                           "Strength right away");
+  RNA_def_property_update(prop, 0, "rna_Brush_use_flow_2d_update");
 
   prop = RNA_def_property(srna, "invert_flow_pressure", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "paint_flags", BRUSH_PAINT_FLOW_PRESSURE_INVERT);
@@ -7815,6 +7990,16 @@ static void rna_def_brush(BlenderRNA *brna)
       prop, "Strength Pressure", "Enable tablet pressure sensitivity for strength");
   RNA_def_property_update(prop, 0, "rna_Brush_update");
 
+  prop = RNA_def_property(srna, "strength_min", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "strength_min");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Minimum Strength",
+                           "Lowest fraction of the pressure response kept for strength "
+                           "(Substance Painter-like Minimum Flow). The strength curve output is "
+                           "remapped into [Minimum Strength, 1]");
+  RNA_def_property_update(prop, 0, "rna_Brush_update");
+
   prop = RNA_def_property(srna, "use_offset_pressure", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", BRUSH_OFFSET_PRESSURE);
   RNA_def_property_ui_icon(prop, ICON_STYLUS_PRESSURE, 0);
@@ -7833,6 +8018,16 @@ static void rna_def_brush(BlenderRNA *brna)
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", BRUSH_SIZE_PRESSURE);
   RNA_def_property_ui_icon(prop, ICON_STYLUS_PRESSURE, 0);
   RNA_def_property_ui_text(prop, "Size Pressure", "Enable tablet pressure sensitivity for size");
+  RNA_def_property_update(prop, 0, "rna_Brush_update");
+
+  prop = RNA_def_property(srna, "size_min", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "size_min");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Minimum Size",
+                           "Lowest fraction of the pressure response kept for size "
+                           "(Substance Painter-like Minimum Size). The size curve output is "
+                           "remapped into [Minimum Size, 1]");
   RNA_def_property_update(prop, 0, "rna_Brush_update");
 
   prop = RNA_def_property(srna, "use_pressure_jitter", PROP_BOOLEAN, PROP_NONE);
@@ -7915,6 +8110,17 @@ static void rna_def_brush(BlenderRNA *brna)
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", BRUSH_SMOOTH_STROKE);
   RNA_def_property_ui_text(
       prop, "Smooth Stroke", "Brush lags behind mouse and follows a smoother path");
+  RNA_def_property_update(prop, 0, "rna_Brush_update");
+
+  prop = RNA_def_property(srna, "smooth_stroke_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "smooth_stroke_mode");
+  RNA_def_property_enum_items(prop, brush_smooth_stroke_mode_items);
+  RNA_def_property_ui_text(
+      prop,
+      "Smoothing Mode",
+      "How the painted point follows the raw cursor: Lag steers with a dead-zone radius, "
+      "Catch-up always chases the cursor and never lags more than the radius behind");
+  RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_ID_BRUSH);
   RNA_def_property_update(prop, 0, "rna_Brush_update");
 
   prop = RNA_def_property(srna, "use_persistent", PROP_BOOLEAN, PROP_NONE);

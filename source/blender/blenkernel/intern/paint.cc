@@ -4618,6 +4618,9 @@ void BKE_paint_material_channel_effective_mtex(const BrushMaterialPaint &brush_p
   r_mtex = dna::shallow_copy(channel.source_mtex);
   const MTex &shared = brush_paint.shared_source_mapping;
   r_mtex.brush_map_mode = shared.brush_map_mode;
+  /* Preserve Aspect is part of the shared mapping too: the channel's own flag never applies, just
+   * like the shared size and angle replace the channel's own. */
+  r_mtex.mapping_flags = shared.mapping_flags;
   copy_v3_v3(r_mtex.size, shared.size);
   copy_v3_v3(r_mtex.ofs, shared.ofs);
   r_mtex.rot = shared.rot;

@@ -66,6 +66,7 @@ static CurvePatchStampRandom stamp_random_from_params(const CurvePatchParams &pa
   random.spacing = params.stamp_spacing_random;
   random.flip_u = params.stamp_flip_x_random;
   random.flip_v = params.stamp_flip_y_random;
+  random.jitter_axis = params.jitter_axis;
   return random;
 }
 

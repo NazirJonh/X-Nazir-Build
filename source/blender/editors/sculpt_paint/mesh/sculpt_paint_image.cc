@@ -1443,7 +1443,7 @@ static Array<RowFactorCache> compute_paint_row_factors(
   /* The standard Texture Mask scales every dab's coverage. A PBR stroke has no sampler in some
    * cases (Erase reads no channel source), so it must be able to request the sample contexts on
    * its own. */
-  const bool mask_texture_active = brush.mask_mtex.tex != nullptr;
+  const bool mask_texture_active = BKE_brush_material_mask_texture_active(brush);
   if (mask_texture_active && cache.mask_lut == nullptr) {
     /* Serial, before the row tasks start: the table itself is filled lazily by those tasks. */
     ss.cache->mask_lut = std::make_shared<bke::BrushMaskLut>();

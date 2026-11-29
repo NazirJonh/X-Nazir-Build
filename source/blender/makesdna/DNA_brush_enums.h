@@ -363,6 +363,11 @@ enum ePaintBrush_flag : int {
   BRUSH_PAINT_WET_PERSISTENCE_PRESSURE_INVERT = (1 << 7),
   BRUSH_PAINT_DENSITY_PRESSURE = (1 << 8),
   BRUSH_PAINT_DENSITY_PRESSURE_INVERT = (1 << 9),
+  /** 2D canvas paint: multiply every dab's strength by #Brush::flow (Substance Painter-like Flow
+   * buildup). The sculpt color engine multiplies by flow unconditionally; the 2D path opts in via
+   * this flag because plain Image Paint treats the Strength as the whole dab alpha and old files
+   * carry flow = 0. Lives in a previously unused bit, so old files read it as off. */
+  BRUSH_PAINT_USE_FLOW_2D = (1 << 10),
 };
 ENUM_OPERATORS(ePaintBrush_flag)
 
@@ -376,6 +381,37 @@ enum eBrushGradientSourceStroke : char {
 enum eBrushGradientSourceFill : char {
   BRUSH_GRADIENT_LINEAR = 0, /* gradient from pressure */
   BRUSH_GRADIENT_RADIAL = 1, /* gradient from spacing */
+};
+
+/** #Brush.jitter_axis: which axes the positional jitter moves the stamp on. BOTH is 0 so files
+ * saved before the setting existed keep the previous behavior. */
+enum eBrushJitterAxis : char {
+  BRUSH_JITTER_AXIS_BOTH = 0,
+  BRUSH_JITTER_AXIS_X = 1,
+  BRUSH_JITTER_AXIS_Y = 2,
+};
+
+/** #Brush.smooth_stroke_mode: how the painted point follows the raw cursor. LAG is 0 so files
+ * saved before the setting existed keep the previous behavior. */
+enum eBrushSmoothStrokeMode : char {
+  /** Exponential steering with a dead-zone radius: sharp turns inside the radius are followed
+   * directly (the classic Smooth Stroke). */
+  BRUSH_SMOOTH_STROKE_LAG = 0,
+  /** Catch-up smoothing (Photoshop / Substance Painter-like regular smoothing): no dead zone,
+   * the painted point always chases the raw cursor and never lags more than the radius behind. */
+  BRUSH_SMOOTH_STROKE_CATCH_UP = 1,
+};
+
+/** #Brush.random_seed_mode: where the stroke's random sequence comes from. PER_STROKE is 0 so
+ * files saved before the setting existed keep the previous behavior. */
+enum eBrushRandomSeedMode : char {
+  /** One fresh random sequence per stroke (the historical behavior). */
+  BRUSH_RANDOM_SEED_PER_STROKE = 0,
+  /** The sequence reseeds per stamp from #Brush.random_seed + the stamp index, so the random
+   * pattern is reproducible across strokes (Substance Painter-like Random Per Stamp). */
+  BRUSH_RANDOM_SEED_PER_STAMP = 1,
+  /** The whole stroke uses #Brush.random_seed as-is, so every stroke paints the same pattern. */
+  BRUSH_RANDOM_SEED_MANUAL = 2,
 };
 
 /** #Brush.stroke_method */

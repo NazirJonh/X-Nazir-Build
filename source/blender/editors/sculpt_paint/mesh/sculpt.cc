@@ -1048,7 +1048,8 @@ static int sculpt_brush_needs_normal(const SculptSession &ss, const Brush &brush
           /* The PBR stroke samples #mask_mtex through the same #StrokeCache.brush_local_mat frame;
            * without this gate an Area-mapped mask collapses the matrix and paints nothing, like
            * #material_paint_uses_area_mapping below. */
-          (brush.mask_mtex.tex && brush.mask_mtex.brush_map_mode == MTEX_MAP_MODE_AREA) ||
+          (BKE_brush_material_mask_texture_active(brush) &&
+           brush.mask_mtex.brush_map_mode == MTEX_MAP_MODE_AREA) ||
           brush.texture_clip_shape == BRUSH_TEXTURE_CLIP_RECTANGLE ||
           material_paint_uses_area_mapping(brush) || brush_uses_topology_rake(ss, brush) ||
           BKE_brush_has_cube_tip(&brush, PaintMode::Sculpt));
@@ -2804,9 +2805,7 @@ static float brush_strength(const Sculpt &sd,
   /* Primary strength input; square it to make lower values more sensitive. */
   const float root_alpha = BKE_brush_alpha_get(&sd.paint, &brush);
   const float alpha = root_alpha * root_alpha;
-  const float pressure = BKE_brush_use_alpha_pressure(&brush) ?
-                             BKE_curvemapping_evaluateF(brush.curve_strength, 0, cache.pressure) :
-                             1.0f;
+  const float pressure = BKE_brush_strength_pressure_evaluate(brush, cache.pressure);
   float overlap = paint_runtime.overlap_factor;
   /* Spacing is integer percentage of radius, divide by 50 to get
    * normalized diameter. */
@@ -6694,16 +6693,18 @@ static float brush_dynamic_size_get(const Brush &brush,
                                     const StrokeCache &cache,
                                     float initial_size)
 {
-  const float pressure_eval = BKE_curvemapping_evaluateF(brush.curve_size, 0, cache.pressure);
+  /* Floor the curve output, not the final per-brush shape: #Brush::size_min is documented as a
+   * lower bound on the pressure response, while each brush type keeps its own non-linear shaping
+   * (the clamp, clay and clay strips already impose their own hard minimum on top). */
+  const float pressure_eval = BKE_brush_size_pressure_evaluate(brush, cache.pressure);
   switch (brush.sculpt_brush_type) {
     case SCULPT_BRUSH_TYPE_CLAY:
       return max_ff(initial_size * 0.20f, initial_size * pow3f(pressure_eval));
     case SCULPT_BRUSH_TYPE_CLAY_STRIPS:
       return max_ff(initial_size * 0.30f, initial_size * powf(pressure_eval, 1.5f));
     case SCULPT_BRUSH_TYPE_CLAY_THUMB: {
-      float clay_stabilized_pressure = brushes::clay_thumb_get_stabilized_pressure(cache);
-      return initial_size *
-             BKE_curvemapping_evaluateF(brush.curve_size, 0, clay_stabilized_pressure);
+      const float clay_stabilized_pressure = brushes::clay_thumb_get_stabilized_pressure(cache);
+      return initial_size * BKE_brush_size_pressure_evaluate(brush, clay_stabilized_pressure);
     }
     default:
       return initial_size * pressure_eval;
@@ -6955,12 +6956,7 @@ static void cache_paint_invariants_update(StrokeCache &cache, const Brush &brush
                           cache.pressure;
   }
 
-  cache.paint_brush.flow = brush.flow;
-  if (brush.paint_flags & BRUSH_PAINT_FLOW_PRESSURE) {
-    cache.paint_brush.flow *= brush.paint_flags & BRUSH_PAINT_FLOW_PRESSURE_INVERT ?
-                                  1.0f - cache.pressure :
-                                  cache.pressure;
-  }
+  cache.paint_brush.flow = BKE_brush_flow_pressure_evaluate(brush, cache.pressure);
 
   cache.paint_brush.wet_mix = brush.wet_mix;
   if (brush.paint_flags & BRUSH_PAINT_WET_MIX_PRESSURE) {

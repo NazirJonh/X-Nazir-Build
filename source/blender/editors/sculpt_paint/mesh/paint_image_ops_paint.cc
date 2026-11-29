@@ -1799,7 +1799,7 @@ void ImagePaintStroke::update_step(wmOperator *op, PointerRNA *itemptr)
   }
 
   if (BKE_brush_use_alpha_pressure(brush)) {
-    pressure = BKE_curvemapping_evaluateF(brush->curve_strength, 0, pressure);
+    pressure = BKE_brush_strength_pressure_evaluate(*brush, pressure);
     BKE_brush_alpha_set(paint, brush, max_ff(0.0f, startalpha * pressure * alphafac));
   }
   else {

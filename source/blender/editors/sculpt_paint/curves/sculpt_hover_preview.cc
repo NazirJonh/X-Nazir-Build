@@ -90,10 +90,7 @@ struct HoverContext {
 static float hover_brush_radius_factor(const Brush &brush)
 {
   /* Same as #brush_radius_factor with pressure 1.0 (see #sculpt_ops.cc). */
-  if (BKE_brush_use_size_pressure(&brush)) {
-    return BKE_curvemapping_evaluateF(brush.curve_size, 0, 1.0f);
-  }
-  return 1.0f;
+  return BKE_brush_size_pressure_evaluate(brush, 1.0f);
 }
 
 static void hover_preview_compact(Array<float> &zone,

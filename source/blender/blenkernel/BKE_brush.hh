@@ -718,6 +718,20 @@ float BKE_brush_mask_tex_area_coverage_slot(const Brush &brush,
 float2 BKE_brush_get_aspect_correction(const MTex *mtex, ImagePool *pool);
 
 /**
+ * Same rule as #BKE_brush_get_aspect_correction, but for sources whose pixels are pinned in \a
+ * ibuf directly instead of behind #MTex.tex (the Image and Baked channel sources of Material
+ * Paint): only their #ImBuf knows the aspect ratio to preserve.
+ */
+float2 BKE_brush_get_aspect_correction_from_ibuf(const MTex *mtex, const ImBuf *ibuf);
+
+/**
+ * Wrap a stencil coordinate into `[-dim, dim)` so a tiled stencil repeats instead of cutting off
+ * (#MTEX_MAPPING_STENCIL_TILE_X / _Y). A non-positive \a dim has no finite tile: the coordinate is
+ * returned unchanged and the caller's outside-is-empty rule rejects it.
+ */
+float BKE_brush_stencil_wrap_coord(float x, float dim);
+
+/**
  * Cache the aspect ratio correction of both brush textures in #bke::PaintRuntime, so that
  * #BKE_brush_sample_tex_3d and #BKE_brush_sample_masktex do not have to acquire the image buffer
  * for every sample. Call this whenever texture sampling is about to start, typically when a stroke
@@ -746,6 +760,17 @@ struct BrushMaskSlotView {
 };
 
 BrushMaskSlotView BKE_brush_mask_slot_view_get(const Brush &brush, eObjectMode object_mode);
+
+/**
+ * Whether the Mask slot texture (#Brush.mask_mtex) may be applied by this brush's strokes: a
+ * texture is assigned and the brush's PBR settings do not switch its application off
+ * (#BrushMaterialPaint::mask_texture_disabled). A brush without PBR settings keeps the stock
+ * behavior.
+ *
+ * The texture stays assigned while this is false; only its influence on strokes, stroke
+ * coordinates and the material-preview clipping is dropped.
+ */
+bool BKE_brush_material_mask_texture_active(const Brush &brush);
 
 /**
  * Get the color texture for this given object mode.
@@ -835,6 +860,33 @@ void BKE_brush_input_samples_set(Paint *paint, Brush *brush, int value);
 bool BKE_brush_use_locked_size(const Paint *paint, const Brush *brush);
 bool BKE_brush_use_alpha_pressure(const Brush *brush);
 bool BKE_brush_use_size_pressure(const Brush *brush);
+
+/**
+ * Remap a pressure response into `[floor, 1]`:
+ * `floor + (1 - floor) * value`. \a floor is clamped to `[0, 1]`; a floor of 0 keeps \a value
+ * unchanged. Used by #Brush::size_min and #Brush::strength_min, which put a lower bound on the
+ * size/strength curve output so a light pen touch cannot shrink a dab to nothing.
+ */
+float BKE_brush_pressure_floor_apply(float value, float floor);
+
+/**
+ * Effective Flow for \a pressure: #Brush::flow with #BRUSH_PAINT_FLOW_PRESSURE and its invert
+ * option applied. Shared by the sculpt color engine and the 2D canvas so the two cannot drift
+ * apart on how Flow responds to pressure.
+ */
+float BKE_brush_flow_pressure_evaluate(const Brush &brush, float pressure);
+
+/**
+ * Effective size factor for \a pressure: the #Brush::curve_size output remapped by
+ * #Brush::size_min. Returns 1.0 when #BRUSH_SIZE_PRESSURE is off.
+ */
+float BKE_brush_size_pressure_evaluate(const Brush &brush, float pressure);
+
+/**
+ * Effective strength factor for \a pressure: the #Brush::curve_strength output remapped by
+ * #Brush::strength_min. Returns 1.0 when #BRUSH_ALPHA_PRESSURE is off.
+ */
+float BKE_brush_strength_pressure_evaluate(const Brush &brush, float pressure);
 
 /**
  * Scale unprojected radius to reflect a change in the brush's 2D size.

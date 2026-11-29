@@ -97,10 +97,7 @@ bool curves_sculpt_poll_view3d(bContext *C)
 
 float brush_radius_factor(const Brush &brush, const StrokeExtension &stroke_extension)
 {
-  if (BKE_brush_use_size_pressure(&brush)) {
-    return BKE_curvemapping_evaluateF(brush.curve_size, 0, stroke_extension.pressure);
-  }
-  return 1.0f;
+  return BKE_brush_size_pressure_evaluate(brush, stroke_extension.pressure);
 }
 
 float brush_radius_get(const Paint &paint,
@@ -112,10 +109,7 @@ float brush_radius_get(const Paint &paint,
 
 float brush_strength_factor(const Brush &brush, const StrokeExtension &stroke_extension)
 {
-  if (BKE_brush_use_alpha_pressure(&brush)) {
-    return BKE_curvemapping_evaluateF(brush.curve_strength, 0, stroke_extension.pressure);
-  }
-  return 1.0f;
+  return BKE_brush_strength_pressure_evaluate(brush, stroke_extension.pressure);
 }
 
 float brush_strength_get(const Paint &paint,

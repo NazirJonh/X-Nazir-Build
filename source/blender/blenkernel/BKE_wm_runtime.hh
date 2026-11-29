@@ -44,9 +44,9 @@ using wmNotifierQueueSet = Set<const wmNotifier *,
                                wmNotifierEqForQueue>;
 
 /**
- * The paint slot assignment the user copied last ("Copy Image" / "Copy Material" in a slot's
- * context menu): the copied data-block's kind and session UID. A paste re-assigns it into another
- * slot, whatever editor or panel draws that slot, so the clipboard is shared like
+ * The paint slot assignment the user copied last ("Copy Image" / "Copy Material" / "Copy Texture"
+ * in a slot's context menu): the copied data-block's kind and session UID. A paste re-assigns it
+ * into another slot, whatever editor or panel draws that slot, so the clipboard is shared like
  * #id_browser_search and deliberately session-only.
  */
 struct PaintSlotClipboard {

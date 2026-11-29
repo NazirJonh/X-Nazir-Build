@@ -317,6 +317,11 @@ enum eMTex_BrushMappingFlags : char {
   MTEX_MAPPING_FLIP_X_RANDOM = (1 << 3),
   /** Flip Y randomly per stamp step (a 50/50 draw by the stroke step). */
   MTEX_MAPPING_FLIP_Y_RANDOM = (1 << 4),
+  /** Stencil mapping: repeat the stencil horizontally past its bounds instead of cutting off
+   * (Substance Painter-like Stencil Tiling). */
+  MTEX_MAPPING_STENCIL_TILE_X = (1 << 5),
+  /** Stencil mapping: repeat the stencil vertically past its bounds. */
+  MTEX_MAPPING_STENCIL_TILE_Y = (1 << 6),
 };
 ENUM_OPERATORS(eMTex_BrushMappingFlags)
 /* The flip/invert contract of these bits is slot-aware (#eBrushTextureSlot): the Brush and Mask

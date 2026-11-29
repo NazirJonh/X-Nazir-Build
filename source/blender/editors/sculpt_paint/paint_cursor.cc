@@ -745,7 +745,8 @@ static int load_tex(Paint *paint,
   /* The Mask layer cuts a material preview exactly like it cuts the stroke. The secondary overlay
    * previews the Mask itself, so it must not be masked again. */
   const bool mask_applies = primary && mtex_override != nullptr &&
-                            br->material_paint != nullptr && br->mask_mtex.tex != nullptr &&
+                            br->material_paint != nullptr &&
+                            BKE_brush_material_mask_texture_active(*br) &&
                             br->mask_mtex.tex != mtex->tex;
   const MTex *mask_mtex = mask_applies ? &br->mask_mtex : nullptr;
   const Tex *mask_tex = mask_mtex != nullptr ? mask_mtex->tex : nullptr;
@@ -842,6 +843,12 @@ static int load_tex(Paint *paint,
     data.col = col;
     /* Computed once here rather than per texel, acquiring the image buffer is expensive. */
     data.aspect_correction = BKE_brush_get_aspect_correction(mtex, pool);
+    if (mtex->tex == nullptr && material_source != nullptr) {
+      /* Image and Baked Material Paint channel sources have no #Tex: their pixels are pinned in
+       * the preview source, which #BKE_brush_get_aspect_correction cannot see. */
+      data.aspect_correction = BKE_brush_get_aspect_correction_from_ibuf(mtex,
+                                                                        material_source->ibuf);
+    }
     data.pool = pool;
     data.size = size;
     data.rotation = rotation;

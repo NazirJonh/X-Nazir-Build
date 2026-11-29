@@ -449,7 +449,7 @@ bool PaintStroke::update(bContext *C,
   /* Mask texture influence random: independent of PBR, it weakens the clip texture of any brush
    * that has one assigned. */
   const bool do_mask_influence_random = brush.mask_texture_strength_random > 0.0f &&
-                                        brush.mask_mtex.tex != nullptr &&
+                                        BKE_brush_material_mask_texture_active(brush) &&
                                         paint_supports_dynamic_tex_coords(brush, mode);
   /* One gate for all three stroke randoms, so the dab-placing paths cannot drift apart on which
    * brushes randomize. Spacing excludes cloth as well, whose spacing is deliberately
@@ -494,10 +494,17 @@ bool PaintStroke::update(bContext *C,
   const float pressure_to_evaluate = paint_supports_dynamic_size(brush, mode) ?
                                          pressure :
                                          cached_size_pressure_;
-  paint_runtime.size_pressure_value = BKE_brush_use_size_pressure(&brush) ?
-                                          BKE_curvemapping_evaluateF(
-                                              brush.curve_size, 0, pressure_to_evaluate) :
-                                          1.0f;
+  paint_runtime.size_pressure_value = BKE_brush_size_pressure_evaluate(brush,
+                                                                       pressure_to_evaluate);
+  if (brush.paint_flags & BRUSH_PAINT_USE_FLOW_2D) {
+    /* The sculpt color engine evaluates Flow through the same helper: static Flow first, then its
+     * pressure and invert options (#BRUSH_PAINT_FLOW_PRESSURE / _INVERT). The 2D canvas reads this
+     * in #paint_2d_dab_strength_get(), so its Flow pressure matches a sculpt color stroke. */
+    paint_runtime.flow_pressure_value = BKE_brush_flow_pressure_evaluate(brush, pressure);
+  }
+  else {
+    paint_runtime.flow_pressure_value = 1.0f;
+  }
 
   paint_runtime.pixel_radius = BKE_brush_radius_get(paint, &brush) *
                                paint_runtime.size_pressure_value;
@@ -528,7 +535,7 @@ bool PaintStroke::update(bContext *C,
     }
 
     /* take care of mask texture, if any */
-    if (brush.mask_mtex.tex) {
+    if (BKE_brush_material_mask_texture_active(brush)) {
 
       if (ELEM(brush.mask_mtex.brush_map_mode,
                MTEX_MAP_MODE_VIEW,
@@ -644,8 +651,18 @@ bool PaintStroke::update(bContext *C,
        do_size_random || do_strength_random || do_spacing_random || do_flip_random) &&
       !rng_)
   {
-    /* Lazy initialization. */
-    rng_ = RandomNumberGenerator::from_random_seed();
+    /* Lazy initialization. MANUAL mode fixes the whole stroke to #Brush.random_seed; the other
+     * modes start from a fresh random seed. */
+    rng_ = (brush.random_seed_mode == BRUSH_RANDOM_SEED_MANUAL) ?
+               RandomNumberGenerator(uint32_t(brush.random_seed)) :
+               RandomNumberGenerator::from_random_seed();
+  }
+
+  if (rng_ && brush.random_seed_mode == BRUSH_RANDOM_SEED_PER_STAMP) {
+    /* Reseed per stamp from #Brush.random_seed + the stamp index: the random pattern (angles,
+     * sizes, strengths, flips) is reproducible across strokes and each stamp gets its own
+     * variation. */
+    rng_->seed(uint32_t(brush.random_seed) + uint32_t(tot_samples_));
   }
 
   /* Both angles land in the shared #PaintRuntime::brush_rotation, so with PBR Random Angle active
@@ -1065,14 +1082,29 @@ static bool paint_smooth_stroke(const Brush &brush,
     const float radius = brush.smooth_stroke_radius * zoom_2d;
     const float u = brush.smooth_stroke_factor;
 
-    /* If the mouse is moving within the radius of the last move,
-     * don't update the mouse position. This allows sharp turns. */
-    if (math::distance_squared(last_mouse_position, sample->mouse) < square_f(radius)) {
-      return false;
+    if (brush.smooth_stroke_mode == BRUSH_SMOOTH_STROKE_CATCH_UP) {
+      /* Catch-up smoothing: no dead zone, the painted point always chases the raw cursor with
+       * the same per-event strength LAG mode steers with (1 - factor), and never lags more than
+       * the radius behind — past that the step grows just enough to keep the distance. */
+      const float2 delta = sample->mouse - last_mouse_position;
+      const float dist = math::length(delta);
+      float step = 1.0f - u;
+      if (dist > radius && dist > 0.0f) {
+        step = std::max(step, 1.0f - radius / dist);
+      }
+      r_mouse = last_mouse_position + delta * step;
+      r_pressure = math::interpolate(sample->pressure, last_pressure, u);
     }
+    else {
+      /* If the mouse is moving within the radius of the last move,
+       * don't update the mouse position. This allows sharp turns. */
+      if (math::distance_squared(last_mouse_position, sample->mouse) < square_f(radius)) {
+        return false;
+      }
 
-    r_mouse = math::interpolate(sample->mouse, last_mouse_position, u);
-    r_pressure = math::interpolate(sample->pressure, last_pressure, u);
+      r_mouse = math::interpolate(sample->mouse, last_mouse_position, u);
+      r_pressure = math::interpolate(sample->pressure, last_pressure, u);
+    }
   }
   else {
     r_mouse = sample->mouse;
@@ -1219,7 +1251,10 @@ static float paint_space_stroke_spacing_variable(ViewContext &vc,
                                                  const float length)
 {
   if (BKE_brush_use_size_pressure(brush)) {
-    const float max_size_factor = BKE_curvemapping_evaluateF(brush->curve_size, 0, 1.0f);
+    /* Use the same floored pressure response as the dab radius: spacing computed from the raw
+     * curve would pack dabs for a much smaller stamp than the one actually painted once
+     * #Brush::size_min raises the low end of the curve. */
+    const float max_size_factor = BKE_brush_size_pressure_evaluate(*brush, 1.0f);
     /* use pressure to modify size. set spacing so that at 100%, the circles
      * are aligned nicely with no overlap. for this the spacing needs to be
      * the average of the previous and next size. */
@@ -1228,9 +1263,9 @@ static float paint_space_stroke_spacing_variable(ViewContext &vc,
     const float q = s * pressure_delta / (2.0f * length);
     const float pressure_fac = (1.0f + q) / (1.0f - q);
 
-    const float last_size_factor = BKE_curvemapping_evaluateF(brush->curve_size, 0, last_pressure);
-    const float new_size_factor = BKE_curvemapping_evaluateF(
-        brush->curve_size, 0, last_pressure * pressure_fac);
+    const float last_size_factor = BKE_brush_size_pressure_evaluate(*brush, last_pressure);
+    const float new_size_factor = BKE_brush_size_pressure_evaluate(
+        *brush, last_pressure * pressure_fac);
 
     /* average spacing */
     const float last_spacing = paint_space_stroke_spacing(
@@ -1375,7 +1410,9 @@ static bool paint_stroke_uses_roll_texture_mapping(const Brush &brush)
   if (brush.mtex.tex != nullptr && brush.mtex.brush_map_mode == MTEX_MAP_MODE_ROLL) {
     return true;
   }
-  if (brush.mask_mtex.tex != nullptr && brush.mask_mtex.brush_map_mode == MTEX_MAP_MODE_ROLL) {
+  if (BKE_brush_material_mask_texture_active(brush) &&
+      brush.mask_mtex.brush_map_mode == MTEX_MAP_MODE_ROLL)
+  {
     return true;
   }
   return false;
@@ -2882,6 +2919,9 @@ wmOperatorStatus PaintStroke::exec(bContext *C, wmOperator *op)
     else {
       this->update_step(op, &itemptr);
     }
+    /* Count the replayed dab like #add_step does for a live one, so #BRUSH_RANDOM_SEED_PER_STAMP
+     * reseeds from seed + stamp index instead of replaying the first pattern on every dab. */
+    tot_samples_++;
   }
   RNA_END;
 

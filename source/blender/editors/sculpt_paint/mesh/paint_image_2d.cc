@@ -495,7 +495,7 @@ static void brush_painter_2d_require_imbuf(Brush *brush,
                         brush->image_brush_type == IMAGE_PAINT_BRUSH_TYPE_DRAW) ?
                            true :
                            false;
-  cache->is_maskbrush = (brush->mask_mtex.tex) ? true : false;
+  cache->is_maskbrush = BKE_brush_material_mask_texture_active(*brush);
 }
 
 static void brush_painter_cache_2d_free(BrushPainterCache *cache)
@@ -1982,7 +1982,8 @@ static void brush_painter_2d_refresh_cache(ImagePaintState *s,
    * buffer must be regenerated instead of reusing cached pixels (the partial-update shift only
    * understands translation-only mappings). */
   const bool roll_mode = (brush->mtex.brush_map_mode == MTEX_MAP_MODE_ROLL);
-  const bool mask_roll_mode = (brush->mask_mtex.brush_map_mode == MTEX_MAP_MODE_ROLL);
+  const bool mask_roll_mode = BKE_brush_material_mask_texture_active(*brush) &&
+                              (brush->mask_mtex.brush_map_mode == MTEX_MAP_MODE_ROLL);
 
   painter->pool = painter->pool ? painter->pool : BKE_image_pool_new();
 
@@ -2352,7 +2353,17 @@ static float paint_2d_ibuf_add_if(
 static float paint_2d_dab_strength_get(const Paint &paint, const Brush &brush)
 {
   const float random = paint.runtime != nullptr ? paint.runtime->strength_random_value : 1.0f;
-  return BKE_brush_alpha_get(&paint, &brush) * random;
+  float strength = BKE_brush_alpha_get(&paint, &brush) * random;
+  /* Flow for the 2D canvas (#BRUSH_PAINT_USE_FLOW_2D): the sculpt color engine multiplies every
+   * dab by #Brush::flow unconditionally; this flag opts the 2D path into the same per-stamp
+   * buildup, so a low Flow lays the paint down gradually over overlapping stamps instead of at
+   * full Strength right away. The runtime value also carries Flow Pressure and its invert, matching
+   * the sculpt color path; off by default, because plain Image Paint treats the Strength as the
+   * whole dab alpha and existing brushes carry flow = 0. */
+  if (brush.paint_flags & BRUSH_PAINT_USE_FLOW_2D) {
+    strength *= paint.runtime != nullptr ? paint.runtime->flow_pressure_value : brush.flow;
+  }
+  return strength;
 }
 
 static void paint_2d_lift_soften(ImagePaintState *s,
@@ -2960,8 +2971,10 @@ static void paint_2d_sample_area_mtex(
   if (source.kind == ed::sculpt_paint::material::ChannelSourceKind::Baked) {
     float3 point = position;
     mul_m4_v3(local_mat.ptr(), point);
-    float tex_x = point.x * source.mtex->size[0] + source.mtex->ofs[0];
-    float tex_y = point.y * source.mtex->size[1] + source.mtex->ofs[1];
+    /* Preserve Aspect widens the raw coordinates before Size, the same placement the stroke
+     * samplers apply (#sample_direct_layout). The correction was resolved once with the source. */
+    float tex_x = point.x * source.aspect.x * source.mtex->size[0] + source.mtex->ofs[0];
+    float tex_y = point.y * source.aspect.y * source.mtex->size[1] + source.mtex->ofs[1];
     ed::sculpt_paint::material::material_source_flip_coords(source_flip, tex_x, tex_y);
     const bool ok = painter->channel_sources->sample_image_direct(
         source, tex_x, tex_y, r_value, r_rgba);
@@ -2976,8 +2989,8 @@ static void paint_2d_sample_area_mtex(
   float3 point = position;
   mul_m4_v3(local_mat.ptr(), point);
   const MTex *mtex = source.mtex;
-  float tex_x = point.x * mtex->size[0] + mtex->ofs[0];
-  float tex_y = point.y * mtex->size[1] + mtex->ofs[1];
+  float tex_x = point.x * source.aspect.x * mtex->size[0] + mtex->ofs[0];
+  float tex_y = point.y * source.aspect.y * mtex->size[1] + mtex->ofs[1];
   ed::sculpt_paint::material::material_source_flip_coords(source_flip, tex_x, tex_y);
   if (!painter->channel_sources->sample_image_direct(source, tex_x, tex_y, r_value, r_rgba)) {
     if (source.kind == ed::sculpt_paint::material::ChannelSourceKind::Image) {
@@ -3675,7 +3688,7 @@ static bool paint_2d_area_plane_build_tri_coverage(
   const float uv_origin_x = tile->uv_origin[0];
   const float uv_origin_y = tile->uv_origin[1];
   const Brush *brush = painter->brush;
-  const bool mask_texture_active = brush->mask_mtex.tex != nullptr;
+  const bool mask_texture_active = BKE_brush_material_mask_texture_active(*brush);
 
   /* Resolve once before the parallel pixel loop: the sampler is shared by every worker, and a
    * lazy write from inside the loop would race on the optional. */
@@ -5416,7 +5429,7 @@ void *paint_2d_new_stroke(bContext *C, wmOperator *op, const BrushStrokeMode mod
         }
       }
       state->painter->channel_sources = channel_sources;
-      if (brush->mask_mtex.tex != nullptr) {
+      if (BKE_brush_material_mask_texture_active(*brush)) {
         state->painter->mask_lut = std::make_shared<bke::BrushMaskLut>();
       }
       state->painter->area_plane_mesh = area_plane_mesh;

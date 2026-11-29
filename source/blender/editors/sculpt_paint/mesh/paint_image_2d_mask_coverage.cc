@@ -143,8 +143,11 @@ float mask_coverage_sample_area_2d(const MaskCoverageSampleArea2D &params,
   }
   float3 point = position;
   mul_m4_v3(local_mat.ptr(), point);
-  float tex_x = point.x * mtex->size[0] + mtex->ofs[0];
-  float tex_y = point.y * mtex->size[1] + mtex->ofs[1];
+  /* Preserve Aspect widens the raw coordinates before Size, like the direct layout and the
+   * texture-engine paths; without it the Image Editor's Area placement would stretch a non-square
+   * source while the same source keeps its ratio everywhere else. Resolved once per source. */
+  float tex_x = point.x * source.aspect.x * mtex->size[0] + mtex->ofs[0];
+  float tex_y = point.y * source.aspect.y * mtex->size[1] + mtex->ofs[1];
   /* The shared source mapping mirrors every channel's source, so the Mask Source read follows the
    * same flip as the color channels. Applied before both the cached and the live sample. */
   const SourceFlip flip = params.brush != nullptr ?

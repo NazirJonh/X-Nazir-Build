@@ -211,6 +211,7 @@ bke::CurvePatchParams curve_patch_params_from_brush(const Brush &brush,
   params.jitter_amount = (brush.flag & BRUSH_ABSOLUTE_JITTER) ?
                              brush.jitter_absolute * radius_per_size :
                              brush.jitter * radius;
+  params.jitter_axis = eBrushJitterAxis(brush.jitter_axis);
   /* Texture rotation stays on the texture slot -- it is mapping, not Curve Patch business. */
   params.base_angle = brush.mtex.rot;
   /* Same gate a dab stroke applies in #PaintStroke::update_brush_rotation: `random_angle` is the

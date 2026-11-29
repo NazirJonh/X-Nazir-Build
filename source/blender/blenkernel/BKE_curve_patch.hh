@@ -22,6 +22,8 @@
 #include "BKE_bvhutils.hh"
 #include "BKE_curves.hh"
 
+#include "DNA_brush_enums.h"
+
 namespace blender {
 /* The two geometry data-blocks a built patch can be read back out as; see
  * #blender::bke::curve_patch_geometry_to_mesh and
@@ -223,6 +225,9 @@ struct CurvePatchParams {
    * absolute (pixel) jitter into world units before it gets here, since only that layer knows the
    * pixel-to-world ratio. */
   float jitter_amount = 0.0f;
+  /** Which local stamp axes #jitter_amount moves the stamp on, mirroring #Brush::jitter_axis. X is
+   * the lateral #CurvePatchStamp::center_u, Y the along-curve #CurvePatchStamp::center_v. */
+  eBrushJitterAxis jitter_axis = BRUSH_JITTER_AXIS_BOTH;
   /** Base texture rotation inside a stamp, in radians. */
   float base_angle = 0.0f;
   /** Per-stamp random rotation amount added on top of #base_angle, in radians. */
@@ -653,12 +658,14 @@ struct CurvePatchStamp {
 };
 
 /**
- * Per-stamp randomization amplitudes shared by both stamp layouts, all fractions in [0, 1].
+ * Per-stamp randomization amplitudes and axis shared by both stamp layouts; the amplitudes are
+ * fractions in [0, 1].
  *
- * Grouped in one struct because both builders would otherwise take five consecutive floats of the
- * same type: a call with two of them swapped still compiles and would silently randomize the wrong
- * quantity. `spacing` reaches the FILL layout only (POINTS centers one stamp on every control
- * point); `flip_u` / `flip_v` are the per-stamp mirror chances of both layouts.
+ * Grouped in one struct because both builders would otherwise take several consecutive floats of
+ * the same type: a call with two of them swapped still compiles and would silently randomize the
+ * wrong quantity. `spacing` reaches the FILL layout only (POINTS centers one stamp on every control
+ * point); `flip_u` / `flip_v` are the per-stamp mirror chances of both layouts; `jitter_axis`
+ * selects which local axes the positional jitter scatters on.
  */
 struct CurvePatchStampRandom {
   /** Shrink-only size amplitude (#Brush::size_random). */
@@ -671,6 +678,8 @@ struct CurvePatchStampRandom {
   float flip_u = 0.0f;
   /** Chance that a stamp's texture mirrors on V (#CurvePatchStampFlip_V). */
   float flip_v = 0.0f;
+  /** Which local stamp axes the positional jitter scatters on (#Brush::jitter_axis). */
+  eBrushJitterAxis jitter_axis = BRUSH_JITTER_AXIS_BOTH;
 };
 
 /**

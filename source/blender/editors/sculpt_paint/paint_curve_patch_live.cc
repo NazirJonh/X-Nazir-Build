@@ -168,6 +168,8 @@ static uint64_t curve_patch_mtex_mapping_digest(uint64_t digest, const MTex &mte
   }
   fold_float(mtex.rot);
   fold(uint64_t(uint32_t(mtex.brush_map_mode)));
+  /* Preserve Aspect changes where the source is sampled without moving size or offset. */
+  fold(uint64_t(uint32_t(mtex.mapping_flags)));
   return digest;
 }
 
@@ -266,7 +268,11 @@ CurvePatchLiveInputs curve_patch_live_inputs_capture(const Paint &paint,
 
   const BrushMaskSlotView mask_slot = BKE_brush_mask_slot_view_get(brush, object_mode);
   const MTex &mask_mtex = *mask_slot.mtex;
-  const Tex *mask_tex = mask_mtex.tex;
+  /* A legacy Mask slot (#Brush.mtex in Sculpt) keeps the stock behavior; only the PBR Mask slot
+   * answers to the brush's material settings. */
+  const bool mask_slot_enabled = mask_slot.mtex != &brush.mask_mtex ||
+                                 BKE_brush_material_mask_texture_active(brush);
+  const Tex *mask_tex = mask_slot_enabled ? mask_mtex.tex : nullptr;
   const Image *mask_image = (mask_tex != nullptr && mask_tex->type == TEX_IMAGE) ?
                                 mask_tex->ima :
                                 nullptr;
@@ -282,13 +288,14 @@ CurvePatchLiveInputs curve_patch_live_inputs_capture(const Paint &paint,
   in.mask_mapping_flags = int(mask_mtex.mapping_flags);
   in.mask_map_mode = int(mask_mtex.brush_map_mode);
   in.mask_mapping = int(mask_mtex.mapping);
-  in.mask_invert = mask_slot.invert;
+  in.mask_invert = mask_slot_enabled && mask_slot.invert;
 
   /* The PBR Mask slot, sampled directly by a mask Curve Patch. Captured on every session, not
    * only a mask one: the modal's live-input comparison has no row role, and a change here is
    * cheap to detect even when the current patch ignores it. */
   const MTex &pbr_mask_mtex = brush.mask_mtex;
-  const Tex *pbr_mask_tex = pbr_mask_mtex.tex;
+  const bool pbr_mask_enabled = BKE_brush_material_mask_texture_active(brush);
+  const Tex *pbr_mask_tex = pbr_mask_enabled ? pbr_mask_mtex.tex : nullptr;
   const Image *pbr_mask_image = (pbr_mask_tex != nullptr && pbr_mask_tex->type == TEX_IMAGE) ?
                                     pbr_mask_tex->ima :
                                     nullptr;
@@ -304,7 +311,7 @@ CurvePatchLiveInputs curve_patch_live_inputs_capture(const Paint &paint,
   in.pbr_mask_mapping_flags = int(pbr_mask_mtex.mapping_flags);
   in.pbr_mask_map_mode = int(pbr_mask_mtex.brush_map_mode);
   in.pbr_mask_mapping = int(pbr_mask_mtex.mapping);
-  in.pbr_mask_invert = BKE_brush_mask_texture_invert_get(brush);
+  in.pbr_mask_invert = pbr_mask_enabled && BKE_brush_mask_texture_invert_get(brush);
 
   in.texture_sample_bias = brush.texture_sample_bias;
   in.mask_correction_hash = BKE_brush_mask_correction_hash_for_brush(brush);

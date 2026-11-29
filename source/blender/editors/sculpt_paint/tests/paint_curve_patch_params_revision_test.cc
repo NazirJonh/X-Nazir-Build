@@ -44,4 +44,18 @@ TEST(paint_curve_patch_params_revision, OpacityChangesHashControl)
   EXPECT_NE(hash_a, curve_patch_params_revision(params));
 }
 
+TEST(paint_curve_patch_params_revision, JitterAxisChangesHash)
+{
+  CurvePatchParams params{};
+  params.jitter_axis = BRUSH_JITTER_AXIS_BOTH;
+  const uint64_t hash_both = curve_patch_params_revision(params);
+
+  params.jitter_axis = BRUSH_JITTER_AXIS_X;
+  const uint64_t hash_x = curve_patch_params_revision(params);
+  EXPECT_NE(hash_both, hash_x);
+
+  params.jitter_axis = BRUSH_JITTER_AXIS_Y;
+  EXPECT_NE(hash_x, curve_patch_params_revision(params));
+}
+
 }  // namespace blender::ed::sculpt_paint

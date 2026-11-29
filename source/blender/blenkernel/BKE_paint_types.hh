@@ -188,6 +188,11 @@ struct PaintRuntime : NonCopyable, NonMovable {
 
   /** Evaluated size pressure value */
   float size_pressure_value = 0.0f;
+  /**
+   * Evaluated #Brush::flow for the 2D canvas: the brush Flow with its pressure and invert options
+   * applied, or 1.0 when #BRUSH_PAINT_USE_FLOW_2D is off.
+   */
+  float flow_pressure_value = 1.0f;
 
   /**
    * Transient per-dab #Brush::size_random factor the brush radius is multiplied by.

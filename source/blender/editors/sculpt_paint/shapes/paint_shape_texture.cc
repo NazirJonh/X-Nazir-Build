@@ -298,16 +298,25 @@ float4x4 shape_mask_source_uv_matrix(const ShapeMaskMapping &mapping, const int 
   const float s = math::sin(angle);
   /* uv = (R(angle) * (shape_uv - 0.5)) / size + 0.5. A size below 1 shrinks the texture inside
    * the frame (the callers treat the outside as empty, no tiling); above 1 crops it. */
-  const float2 ax = float2(c, s) / size;
-  const float2 ay = float2(-s, c) / size;
+  float2 ax = float2(c, s) / size;
+  float2 ay = float2(-s, c) / size;
+  float2 translation = 0.5f - 0.5f * (ax + ay);
+  if (mapping.aspect != float2(1.0f)) {
+    /* Preserve Aspect: widen the sampled texture-coordinate range around the texture center along
+     * the image's longer axis, so the image shrinks in the frame instead of being stretched (the
+     * same rule #BKE_brush_get_aspect_correction applies in the square brush footprint). */
+    ax *= mapping.aspect;
+    ay *= mapping.aspect;
+    translation = mapping.aspect * translation + (0.5f - 0.5f * mapping.aspect);
+  }
 
   float4x4 matrix = float4x4::identity();
   matrix[0][0] = ax.x;
   matrix[0][1] = ax.y;
   matrix[1][0] = ay.x;
   matrix[1][1] = ay.y;
-  matrix[3][0] = 0.5f - 0.5f * (ax.x + ay.x);
-  matrix[3][1] = 0.5f - 0.5f * (ax.y + ay.y);
+  matrix[3][0] = translation.x;
+  matrix[3][1] = translation.y;
   return matrix;
 }
 

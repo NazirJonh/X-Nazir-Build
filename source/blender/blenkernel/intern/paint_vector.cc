@@ -770,6 +770,9 @@ bke::CurvePatchParams BKE_paint_vector_curve_params_decode(const PaintVectorCurv
   out.stamp_seed = uint32_t(p.stamp_seed);
   out.spacing_frac = p.spacing_frac;
   out.jitter_amount = p.jitter_amount;
+  /* Data written before the field existed is zero-filled (both axes); clamp a malformed persisted
+   * value to the enum's range so it cannot select an undefined axis. */
+  out.jitter_axis = eBrushJitterAxis(std::clamp(p.jitter_axis, 0, 2));
   out.base_angle = p.base_angle;
   out.random_angle = p.random_angle;
   copy_v3_v3(out.plane_normal, p.plane_normal);
@@ -810,6 +813,7 @@ PaintVectorCurveParams BKE_paint_vector_curve_params_encode(const bke::CurvePatc
   out.stamp_seed = int(p.stamp_seed);
   out.spacing_frac = p.spacing_frac;
   out.jitter_amount = p.jitter_amount;
+  out.jitter_axis = int(p.jitter_axis);
   out.base_angle = p.base_angle;
   out.random_angle = p.random_angle;
   copy_v3_v3(out.plane_normal, p.plane_normal);

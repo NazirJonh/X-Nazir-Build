@@ -4,6 +4,7 @@
 #include "testing/testing.h"
 
 #include "BKE_brush.hh"
+#include "BKE_colortools.hh"
 #include "BKE_gtest_base.hh"
 #include "BKE_idtype.hh"
 #include "BKE_lib_id.hh"
@@ -13,6 +14,9 @@
 
 #include "BLI_ghash.h"
 #include "BLI_listbase.h"
+
+#include "IMB_imbuf.hh"
+#include "IMB_imbuf_types.hh"
 
 #include "DNA_ID.h"
 #include "DNA_brush_types.h"
@@ -394,6 +398,180 @@ TEST_F(BrushSourceMaterialLocalTest, make_local_localizes_brush_and_its_source_m
   /* A local brush must never be left referencing the linked material. */
   EXPECT_EQ(local_brush->material_paint->source_material, local_ma);
   EXPECT_FALSE(ID_IS_LINKED(&local_brush->material_paint->source_material->id));
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Pressure floors (#Brush::size_min / #Brush::strength_min)
+ * \{ */
+
+TEST(BrushPressureFloor, zero_floor_keeps_the_curve_response)
+{
+  for (const float value : {-0.5f, 0.0f, 0.25f, 0.5f, 1.0f, 1.5f}) {
+    EXPECT_EQ(BKE_brush_pressure_floor_apply(value, 0.0f), value);
+  }
+}
+
+TEST(BrushPressureFloor, floor_is_clamped_to_the_unit_range)
+{
+  EXPECT_NEAR(BKE_brush_pressure_floor_apply(0.5f, -1.0f), 0.5f, 1e-6f);
+  EXPECT_NEAR(BKE_brush_pressure_floor_apply(0.5f, 2.0f), 1.0f, 1e-6f);
+}
+
+TEST(BrushPressureFloor, remaps_the_response_into_floor_and_one)
+{
+  EXPECT_NEAR(BKE_brush_pressure_floor_apply(0.0f, 0.25f), 0.25f, 1e-6f);
+  EXPECT_NEAR(BKE_brush_pressure_floor_apply(0.5f, 0.25f), 0.625f, 1e-6f);
+  EXPECT_NEAR(BKE_brush_pressure_floor_apply(1.0f, 0.25f), 1.0f, 1e-6f);
+  /* A floor of 1 collapses the whole response to full pressure. */
+  EXPECT_EQ(BKE_brush_pressure_floor_apply(0.0f, 1.0f), 1.0f);
+  EXPECT_EQ(BKE_brush_pressure_floor_apply(1.0f, 1.0f), 1.0f);
+}
+
+TEST_F(BrushTest, size_pressure_evaluate_applies_size_min)
+{
+  Brush *brush = BKE_brush_add(bmain, "UnitTestBrush", OB_MODE_SCULPT);
+  id_us_min(&brush->id);
+
+  /* Pressure disabled: the factor is neutral regardless of the floor. */
+  brush->flag &= ~BRUSH_SIZE_PRESSURE;
+  brush->size_min = 1.0f;
+  EXPECT_EQ(BKE_brush_size_pressure_evaluate(*brush, 0.0f), 1.0f);
+
+  brush->flag |= BRUSH_SIZE_PRESSURE;
+  brush->size_min = 0.0f;
+  EXPECT_EQ(BKE_brush_size_pressure_evaluate(*brush, 0.25f),
+            BKE_curvemapping_evaluateF(brush->curve_size, 0, 0.25f));
+
+  /* The floor lifts low pressure responses but leaves full pressure at 1. */
+  brush->size_min = 0.4f;
+  const float curve_low = BKE_curvemapping_evaluateF(brush->curve_size, 0, 0.1f);
+  EXPECT_NEAR(BKE_brush_size_pressure_evaluate(*brush, 0.1f),
+              0.4f + 0.6f * curve_low,
+              1e-6f);
+  EXPECT_NEAR(BKE_brush_size_pressure_evaluate(*brush, 1.0f), 1.0f, 1e-6f);
+}
+
+TEST_F(BrushTest, strength_pressure_evaluate_applies_strength_min)
+{
+  Brush *brush = BKE_brush_add(bmain, "UnitTestBrush", OB_MODE_SCULPT);
+  id_us_min(&brush->id);
+
+  brush->flag &= ~BRUSH_ALPHA_PRESSURE;
+  brush->strength_min = 1.0f;
+  EXPECT_EQ(BKE_brush_strength_pressure_evaluate(*brush, 0.0f), 1.0f);
+
+  brush->flag |= BRUSH_ALPHA_PRESSURE;
+  brush->strength_min = 0.5f;
+  const float curve_low = BKE_curvemapping_evaluateF(brush->curve_strength, 0, 0.2f);
+  EXPECT_NEAR(BKE_brush_strength_pressure_evaluate(*brush, 0.2f),
+              0.5f + 0.5f * curve_low,
+              1e-6f);
+  EXPECT_NEAR(BKE_brush_strength_pressure_evaluate(*brush, 1.0f), 1.0f, 1e-6f);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Flow (#BKE_brush_flow_pressure_evaluate)
+ * \{ */
+
+TEST(BrushFlow, keeps_the_brush_flow_without_pressure_options)
+{
+  Brush brush{};
+  brush.flow = 0.25f;
+  EXPECT_FLOAT_EQ(BKE_brush_flow_pressure_evaluate(brush, 0.0f), 0.25f);
+  EXPECT_FLOAT_EQ(BKE_brush_flow_pressure_evaluate(brush, 0.75f), 0.25f);
+  EXPECT_FLOAT_EQ(BKE_brush_flow_pressure_evaluate(brush, 1.0f), 0.25f);
+}
+
+TEST(BrushFlow, follows_pressure_and_its_invert)
+{
+  Brush brush{};
+  brush.flow = 0.5f;
+  brush.paint_flags |= BRUSH_PAINT_FLOW_PRESSURE;
+  EXPECT_NEAR(BKE_brush_flow_pressure_evaluate(brush, 0.25f), 0.125f, 1e-6f);
+  EXPECT_NEAR(BKE_brush_flow_pressure_evaluate(brush, 1.0f), 0.5f, 1e-6f);
+
+  brush.paint_flags |= BRUSH_PAINT_FLOW_PRESSURE_INVERT;
+  EXPECT_NEAR(BKE_brush_flow_pressure_evaluate(brush, 0.25f), 0.375f, 1e-6f);
+  EXPECT_NEAR(BKE_brush_flow_pressure_evaluate(brush, 1.0f), 0.0f, 1e-6f);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Stencil tiling wrap (#BKE_brush_stencil_wrap_coord)
+ * \{ */
+
+TEST(BrushStencilWrap, leaves_coordinates_inside_the_tile)
+{
+  EXPECT_FLOAT_EQ(BKE_brush_stencil_wrap_coord(10.0f, 256.0f), 10.0f);
+  EXPECT_FLOAT_EQ(BKE_brush_stencil_wrap_coord(-10.0f, 256.0f), -10.0f);
+  EXPECT_FLOAT_EQ(BKE_brush_stencil_wrap_coord(0.0f, 256.0f), 0.0f);
+}
+
+TEST(BrushStencilWrap, repeats_past_the_bounds_into_the_half_open_range)
+{
+  /* 300 is 44 past dim on one side: one wrap lands at 300 - 2 * 256. */
+  EXPECT_FLOAT_EQ(BKE_brush_stencil_wrap_coord(300.0f, 256.0f), -212.0f);
+  EXPECT_FLOAT_EQ(BKE_brush_stencil_wrap_coord(-300.0f, 256.0f), 212.0f);
+  /* The upper bound is exclusive: exactly dim wraps down by one full span. */
+  EXPECT_FLOAT_EQ(BKE_brush_stencil_wrap_coord(256.0f, 256.0f), -256.0f);
+}
+
+TEST(BrushStencilWrap, non_positive_dimension_is_not_wrapped)
+{
+  for (const float dim : {0.0f, -16.0f}) {
+    /* No finite tile: the coordinate is returned as-is for the caller's reject rule. */
+    EXPECT_FLOAT_EQ(BKE_brush_stencil_wrap_coord(300.0f, dim), 300.0f);
+    EXPECT_FLOAT_EQ(BKE_brush_stencil_wrap_coord(-1.0f, dim), -1.0f);
+  }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Preserve Aspect (#BKE_brush_get_aspect_correction_from_ibuf)
+ * \{ */
+
+TEST(BrushAspect, ibuf_ratio_only_applies_when_the_mtex_opts_in)
+{
+  ImBuf *ibuf = IMB_allocImBuf(100, 200, ImBufFlags::Zero);
+
+  MTex mtex{};
+  mtex.brush_map_mode = MTEX_MAP_MODE_AREA;
+  /* No PRESERVE_ASPECT bit: the image ratio is ignored. */
+  EXPECT_EQ(BKE_brush_get_aspect_correction_from_ibuf(&mtex, ibuf), float2(1.0f));
+
+  mtex.mapping_flags |= MTEX_MAPPING_PRESERVE_ASPECT;
+  /* Tall image: widen X so it shrinks inside the square footprint. */
+  EXPECT_EQ(BKE_brush_get_aspect_correction_from_ibuf(&mtex, ibuf), float2(2.0f, 1.0f));
+
+  IMB_freeImBuf(ibuf);
+  ibuf = IMB_allocImBuf(200, 100, ImBufFlags::Zero);
+  /* Wide image: widen Y instead. */
+  EXPECT_EQ(BKE_brush_get_aspect_correction_from_ibuf(&mtex, ibuf), float2(1.0f, 2.0f));
+  IMB_freeImBuf(ibuf);
+}
+
+TEST(BrushAspect, fixed_footprint_mappings_and_missing_buffer_are_neutral)
+{
+  ImBuf *ibuf = IMB_allocImBuf(100, 200, ImBufFlags::Zero);
+
+  MTex mtex{};
+  mtex.mapping_flags |= MTEX_MAPPING_PRESERVE_ASPECT;
+
+  mtex.brush_map_mode = MTEX_MAP_MODE_STENCIL;
+  EXPECT_EQ(BKE_brush_get_aspect_correction_from_ibuf(&mtex, ibuf), float2(1.0f));
+
+  mtex.brush_map_mode = MTEX_MAP_MODE_3D;
+  EXPECT_EQ(BKE_brush_get_aspect_correction_from_ibuf(&mtex, ibuf), float2(1.0f));
+
+  EXPECT_EQ(BKE_brush_get_aspect_correction_from_ibuf(&mtex, nullptr), float2(1.0f));
+
+  IMB_freeImBuf(ibuf);
 }
 
 /** \} */

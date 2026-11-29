@@ -822,6 +822,9 @@ def draw_mask_texture_panel(layout, context, brush, *, is_popover=False, show_gr
         if brush.mask_texture and brush.mask_texture.type == 'IMAGE':
             col.operator("brush.stencil_fit_image_aspect").mask = True
         col.operator("brush.stencil_reset_transform").mask = True
+        tiling_col = col.column(heading="Tiling", align=True)
+        tiling_col.prop(mask_tex_slot, "use_stencil_tile_x", text="X")
+        tiling_col.prop(mask_tex_slot, "use_stencil_tile_y", text="Y")
 
     col.prop(brush, "use_pressure_masking", text="Pressure Masking")
     if show_invert and mask_tex_slot.texture is not None:
@@ -873,17 +876,27 @@ def draw_pbr_mask_slot(layout, context, brush):
 
     Same shape as a PBR channel: the label row carries the slot's socket menu and the assigned
     source, the slot row is always drawn (the mask texture is dropped there), and the placement
-    settings fold into Mask Transform Settings. The overlay opacity and visibility live in the
-    Cursor panel, shared with every other brush. Drawn after the channel rows, never above them:
-    the channels are what a PBR texture set is dropped on, and a Mask widget placed first used to
-    take those drops.
+    settings fold into Mask Transform Settings. The label row opens with the "Mask" checkbox: it
+    switches the assigned texture out of the stroke without unlinking it, and greys the slot's
+    controls while off so the unused feature reads as such. The overlay opacity and visibility
+    live in the Cursor panel, shared with every other brush. Drawn after the channel rows, never
+    above them: the channels are what a PBR texture set is dropped on, and a Mask widget placed
+    first used to take those drops.
     """
+    material_paint = brush.material_paint
+    use_mask_texture = material_paint is None or material_paint.use_mask_texture
+
     label_row = layout.row(align=True)
-    label_row.use_property_split = True
+    label_row.use_property_split = False
     label_row.use_property_decorate = False
     split = label_row.split(factor=0.4, align=True)
-    split.label(text="Mask")
+    label = split.row(align=True)
+    if material_paint is not None:
+        label.prop(material_paint, "use_mask_texture", text="Mask")
+    else:
+        label.label(text="Mask")
     controls = split.row(align=True)
+    controls.enabled = use_mask_texture
     controls.context_pointer_set("paint_mask_brush", brush)
     controls.template_node_socket(
         color=(0.32, 0.32, 0.32, 1.0), menu="PAINT_MT_material_paint_mask_socket",
@@ -905,24 +918,26 @@ def draw_pbr_mask_slot(layout, context, brush):
             browse_images=True, use_users=False,
         )
 
-    material_paint = brush.material_paint
     use_grid = material_paint is not None and material_paint.use_mask_grid_source_picker
     texture = brush.mask_texture_slot.texture
     broken_image_slot = texture is not None and texture.type == 'IMAGE' and texture.image is None
+
+    slot_col = layout.column()
+    slot_col.enabled = use_mask_texture
 
     if use_grid:
         # The grid template draws the slot row itself (browse / open / unlink and its own collapse
         # arrow), exactly like the stock Texture Mask panel, so no second slot row is drawn here.
         draw_brush_texture_image_grid(
-            layout, brush.mask_texture_slot, mask_texture_grid_display_mode(context),
+            slot_col, brush.mask_texture_slot, mask_texture_grid_display_mode(context),
             is_popover=False,
         )
         if texture is not None:
             # The template owns its row, so the mirror toggle sits right under it.
-            layout.prop(brush, "use_mask_texture_invert", text="Invert",
-                        icon='ARROW_LEFTRIGHT', toggle=True)
+            slot_col.prop(brush, "use_mask_texture_invert", text="Invert",
+                          icon='ARROW_LEFTRIGHT', toggle=True)
     else:
-        row = draw_texture_drop_row(layout, brush.mask_texture_slot, "texture", "Mask")
+        row = draw_texture_drop_row(slot_col, brush.mask_texture_slot, "texture", "Mask")
         # `template_ID_browser` scales its own row to two units, so match it or the buttons would
         # sit half as tall beside it. Unaligned so they keep their rounded corners.
         if broken_image_slot:
@@ -944,7 +959,9 @@ def draw_pbr_mask_slot(layout, context, brush):
         if material_paint.mask_source_has_texture:
             layout.prop(material_paint, "use_mask_source_invert", text="Invert Source")
 
-    header, panel = layout.panel("pbr_paint_mask_transform", default_closed=True)
+    transform_col = layout.column()
+    transform_col.enabled = use_mask_texture
+    header, panel = transform_col.panel("pbr_paint_mask_transform", default_closed=True)
     header.label(text="Mask Transform Settings")
     if panel:
         draw_mask_texture_panel(panel, context, brush, show_grid=False, show_invert=False)
@@ -1372,6 +1389,32 @@ class StrokePanel(BrushPanel):
                 col.prop(brush, "strength_random", text="Strength", slider=True)
                 if brush.stroke_method in {'SPACE', 'LINE', 'CURVE', 'ROLL'}:
                     col.prop(brush, "spacing_random", text="Spacing", slider=True)
+                # Substance Painter-like Dynamic Strokes seed control: reproducible random
+                # patterns per stamp, or a fixed pattern for the whole stroke.
+                col.prop(brush, "random_seed_mode", text="Seed Mode")
+                if brush.random_seed_mode != 'PER_STROKE':
+                    col.prop(brush, "random_seed", text="Seed")
+
+        # Minimum Size / Minimum Strength (Substance Painter-like floors on the pressure response):
+        # shown only while the matching pressure toggle drives the parameter. Curve Patch stamps
+        # size themselves from their control-point radii instead of the stroke pixel radius, so the
+        # floors do not apply there.
+        if brush.stroke_method != 'CURVE_PATCH' and (
+                brush.use_pressure_size or brush.use_pressure_strength):
+            col.separator()
+            pressure_min_col = col.column(heading="Pressure Minimum", align=True)
+            if brush.use_pressure_size:
+                pressure_min_col.prop(brush, "size_min", text="Size", slider=True)
+            if brush.use_pressure_strength:
+                pressure_min_col.prop(brush, "strength_min", text="Strength", slider=True)
+
+        # Flow buildup for the Image Editor canvas (Substance Painter-like Flow): the sculpt color
+        # engine already multiplies every dab by Flow, the 2D canvas opts in via this flag.
+        if mode == 'PAINT_2D':
+            col.separator()
+            col.prop(brush, "use_flow_2d")
+            if brush.use_flow_2d:
+                col.prop(brush, "flow", text="Flow", slider=True)
 
         if show_stroke_jitter:
             col.separator()
@@ -1395,6 +1438,7 @@ class StrokePanel(BrushPanel):
                 subcol.active = brush.use_pressure_jitter
                 subcol.template_curve_mapping(brush, "curve_jitter", brush=True, show_presets=True)
             col.row().prop(brush, "jitter_unit", expand=True)
+            col.prop(brush, "jitter_axis", text="Axis")
 
         col.separator()
         UnifiedPaintPanel.prop_unified(
@@ -1438,6 +1482,7 @@ class SmoothStrokePanel(BrushPanel):
 
         col = layout.column()
         col.active = brush.use_smooth_stroke
+        col.prop(brush, "smooth_stroke_mode", text="Mode")
         col.prop(brush, "smooth_stroke_radius", text="Radius", slider=True)
         col.prop(brush, "smooth_stroke_factor", text="Factor", slider=True)
 
@@ -3292,9 +3337,9 @@ def _draw_material_paint_shared_mapping(layout, material_paint, *,
     stamps alike.
 
     \a show_map_mode is false for the Shape tools: their Mask Source texture is placed in the
-    shape's own frame, where Area/View projection has no meaning. Size, Angle and the random
-    controls still apply; the shared flip is hidden because those tools sample through their own
-    UV frame.
+    shape's own frame, where Area/View projection has no meaning. Size, Preserve Aspect, Angle and
+    the random controls still apply; the shared flip is hidden because those tools sample through
+    their own UV frame.
     """
     slot = material_paint.shared_texture_slot
     col = layout.column(align=True)
@@ -3304,6 +3349,10 @@ def _draw_material_paint_shared_mapping(layout, material_paint, *,
     row.prop(material_paint, "shared_mapping_size_x", text="Size X", slider=True)
     row.prop(material_paint, "shared_mapping_size_y", text="Size Y", slider=True)
     row.prop(material_paint, "shared_mapping_scale_lock", text="", icon_only=True)
+    # Preserve Aspect has no effect on the fixed-footprint mappings (3D object space and stencil),
+    # and no image ratio to read for a Shape tool: only show it where the sampler can apply it.
+    if not show_map_mode or slot.map_mode not in {'3D', 'STENCIL'}:
+        col.prop(material_paint, "shared_mapping_preserve_aspect")
     if slot.has_texture_angle:
         col.prop(slot, "angle", text="Angle")
         if slot.has_texture_angle_source:
@@ -5049,6 +5098,11 @@ def brush_texture_settings(layout, brush, sculpt, tex_slot=None):
         if brush_texture and brush_texture.type == 'IMAGE':
             layout.operator("brush.stencil_fit_image_aspect").mask = False
         layout.operator("brush.stencil_reset_transform").mask = False
+        # Substance Painter-like Stencil Tiling: repeat the stencil past its bounds instead of
+        # cutting off.
+        tiling_col = layout.column(heading="Tiling", align=True)
+        tiling_col.prop(tex_slot, "use_stencil_tile_x", text="X")
+        tiling_col.prop(tex_slot, "use_stencil_tile_y", text="Y")
 
     # angle and texture_angle_source
     if tex_slot.has_texture_angle:
@@ -5128,6 +5182,9 @@ def brush_mask_texture_settings(layout, brush):
         if brush.mask_texture and brush.mask_texture.type == 'IMAGE':
             layout.operator("brush.stencil_fit_image_aspect").mask = True
         layout.operator("brush.stencil_reset_transform").mask = True
+        tiling_col = layout.column(heading="Tiling", align=True)
+        tiling_col.prop(mask_tex_slot, "use_stencil_tile_x", text="X")
+        tiling_col.prop(mask_tex_slot, "use_stencil_tile_y", text="Y")
 
     col = layout.column()
     col.prop(brush, "use_pressure_masking", text="Pressure Masking")

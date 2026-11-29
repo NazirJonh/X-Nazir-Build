@@ -94,6 +94,7 @@ void revision_hash_params(uint64_t &hash, const CurvePatchParams &params)
                stamp_seed,
                spacing_frac,
                jitter_amount,
+               jitter_axis,
                base_angle,
                random_angle,
                plane_normal,
@@ -124,6 +125,7 @@ void revision_hash_params(uint64_t &hash, const CurvePatchParams &params)
   revision_hash_value(hash, stamp_seed);
   revision_hash_value(hash, spacing_frac);
   revision_hash_value(hash, jitter_amount);
+  revision_hash_value(hash, int(jitter_axis));
   revision_hash_value(hash, base_angle);
   revision_hash_value(hash, random_angle);
   revision_hash_value(hash, plane_normal.x);

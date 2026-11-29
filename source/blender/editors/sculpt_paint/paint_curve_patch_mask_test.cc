@@ -261,6 +261,60 @@ TEST_F(CurvePatchMaskTest, grey_mask_texture_scales_coverage)
               1e-5f);
 }
 
+TEST_F(CurvePatchMaskTest, disabled_mask_texture_keeps_the_slot_but_stops_clipping)
+{
+  /* The checkbox switches the Mask slot's texture out of the stroke without unassigning it, so
+   * the slot keeps its texture and every sampling path reads full coverage. */
+  Brush *brush = make_brush("CPMaskDisabled");
+  const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  assign_mask(*brush, black);
+  BKE_brush_material_paint_ensure(brush);
+  brush->material_paint->mask_texture_disabled = 1;
+
+  EXPECT_NE(brush->mask_mtex.tex, nullptr) << "the texture must stay in the slot";
+  EXPECT_FALSE(BKE_brush_material_mask_texture_active(*brush));
+
+  EXPECT_FLOAT_EQ(curve_patch_mask_coverage(
+                      *brush, OB_MODE_TEXTURE_PAINT, float2(0.0f), float2(1.0f), 0, *pool),
+                  1.0f);
+
+  Paint paint{};
+  bke::PaintRuntime paint_runtime;
+  paint.runtime = &paint_runtime;
+
+  /* Region sampling. */
+  brush->mask_mtex.brush_map_mode = MTEX_MAP_MODE_VIEW;
+  EXPECT_FLOAT_EQ(BKE_brush_sample_masktex(&paint, brush, float2(0.0f), 0, pool), 1.0f);
+
+  /* Area sampling, including the invert: a disabled texture must not come back fully cut. */
+  EXPECT_FLOAT_EQ(BKE_brush_mask_tex_area_coverage_slot(*brush,
+                                                        brush->mask_mtex,
+                                                        eBrushTextureSlot::Mask,
+                                                        true,
+                                                        &paint,
+                                                        float2(0.0f),
+                                                        0.0f,
+                                                        float2(1.0f),
+                                                        0,
+                                                        pool),
+                  1.0f);
+}
+
+TEST_F(CurvePatchMaskTest, disabled_mask_texture_affects_only_the_material_mask_slot)
+{
+  /* A brush without PBR settings keeps the stock behavior: its Mask slot is still applied. */
+  Brush *brush = make_brush("CPMaskNoMaterialPaint");
+  const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  assign_mask(*brush, black);
+  EXPECT_EQ(brush->material_paint, nullptr);
+  EXPECT_TRUE(BKE_brush_material_mask_texture_active(*brush));
+
+  EXPECT_NEAR(curve_patch_mask_coverage(
+                  *brush, OB_MODE_TEXTURE_PAINT, float2(0.0f), float2(1.0f), 0, *pool),
+              0.0f,
+              1e-5f);
+}
+
 TEST_F(CurvePatchMaskTest, stamp_mask_weight_factor_scales_height_and_weight)
 {
   /* Stamps fold the Mask into each stamp's alpha, so the composited height already carries it.

@@ -363,6 +363,8 @@ static bke::CurvePatchParams make_curve_patch_params()
   params.stamp_seed = 42;
   params.spacing_frac = 0.15f;
   params.jitter_amount = 0.05f;
+  /* Off the default (BOTH) so the encode/decode round trip actually checks the new axis field. */
+  params.jitter_axis = BRUSH_JITTER_AXIS_Y;
   params.base_angle = 0.75f;
   params.random_angle = 1.25f;
   params.plane_normal = float3(0.2f, 0.3f, 0.9f);

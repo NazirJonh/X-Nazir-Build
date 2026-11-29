@@ -6138,7 +6138,7 @@ static void project_state_init(bContext *C,
         ps->paint, brush, stroke_method.value_or(eBrushStrokeType(brush->stroke_method)));
     ps->is_texbrush = (brush->mtex.tex && ps->brush_type == IMAGE_PAINT_BRUSH_TYPE_DRAW) ? true :
                                                                                            false;
-    ps->is_maskbrush = (brush->mask_mtex.tex) ? true : false;
+    ps->is_maskbrush = BKE_brush_material_mask_texture_active(*brush);
   }
   else {
     /* Brush may be nullptr. */

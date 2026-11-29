@@ -191,6 +191,9 @@ struct PaintVectorCurveParams {
   int symmetry_flags = 0;
   /** 0 for data written before opacity existed: its zero-filled members mean "unset". */
   int version = 1;
+  /** #bke::CurvePatchParams::jitter_axis (#eBrushJitterAxis): 0 = both axes, which is what data
+   * written before the field existed reads as. */
+  int jitter_axis = 0;
 };
 
 /** #PaintVectorSurfaceBinding::state. */
@@ -285,10 +288,11 @@ struct PaintVectorItem {
    * curves, which is what lets a live session keep the item's other fields. */
   int curve_id = 0;
   /* Explicit padding before a struct member: makesdna requires every struct-typed member to start
-   * on a multiple of the pointer size (8 bytes on 64 bit). The 4-byte fields above end 4 bytes short
-   * of that, so without this pad #surface_binding, the pointer below and the struct size all
+   * on a multiple of the pointer size (8 bytes on 64 bit). The 4-byte fields above, together with
+   * the embedded #PaintVectorCurveParams, must end on that boundary; keep this in step whenever
+   * that struct's size changes or #surface_binding, the pointer below and the struct size all
    * misalign (the "Align struct" / "Align pointer" / "Sizeerror" build errors). */
-  char _pad_surface_binding[4] = {};
+  char _pad_surface_binding[8] = {};
   /** Surface anchoring of the curve's control points. */
   PaintVectorSurfaceBinding surface_binding = {};
   /**

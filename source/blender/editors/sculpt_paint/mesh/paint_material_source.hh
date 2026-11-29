@@ -124,6 +124,15 @@ struct DirectSampleLayout {
   float size_y = 1.0f;
   float ofs_x = 0.0f;
   float ofs_y = 0.0f;
+  /**
+   * Preserve Aspect (see #BKE_brush_get_aspect_correction_from_ibuf): widens the raw sample
+   * coordinates along the source image's longer axis before Size and Offset are applied, so the
+   * image shrinks inside the square brush footprint instead of being stretched. Kept here rather
+   * than folded into #size_x / #size_y so that Offset stays on the un-widened axis, matching
+   * #BKE_brush_sample_tex_3d.
+   */
+  float aspect_x = 1.0f;
+  float aspect_y = 1.0f;
   float rotation = 0.0f;
   float invradius = 1.0f;
   float tex_mouse_x = 0.0f;
@@ -461,6 +470,13 @@ class ChannelSourceSet {
      */
     const ocio::ColorSpace *pooled_colorspace = nullptr;
     bool pooled_do_linear_conversion = false;
+    /**
+     * Preserve Aspect correction of this source (#BKE_brush_get_aspect_correction_from_ibuf), read
+     * once at resolve time. The 2D canvas and the UV samplers run per texel, so they must not
+     * acquire the image buffer again to ask for the ratio. (1, 1) for sources without a placement,
+     * for 3D/stencil mapping, and for every source that did not opt into Preserve Aspect.
+     */
+    float2 aspect = float2(1.0f);
     /**
      * True when this source is a plain image texture that #sample_image_direct can sample
      * without #RE_texture_evaluate (no nodes, no UDIM, default crop/filter/color).
@@ -1194,13 +1210,20 @@ struct ShapeMaskMapping {
   float rotation_random = 0.0f;
   /** Random scale variation, applied as `1 + scale_random * (rand - 0.5)`. */
   float scale_random = 0.0f;
+  /**
+   * Preserve Aspect (Image Transform Settings): widens the sampled texture-coordinate range along
+   * the source image's longer axis, so the image keeps its ratio inside the frame instead of being
+   * stretched to fill it. (1, 1) unless the shared mapping opts in and the resolved Mask Source is
+   * a non-square image, see #BKE_brush_get_aspect_correction_from_ibuf.
+   */
+  float2 aspect = float2(1.0f);
   uint32_t seed = 0x9e3779b9u;
 
   friend bool operator==(const ShapeMaskMapping &a, const ShapeMaskMapping &b)
   {
     return a.scale == b.scale && a.angle == b.angle &&
            a.rotation_random == b.rotation_random && a.scale_random == b.scale_random &&
-           a.seed == b.seed;
+           a.aspect == b.aspect && a.seed == b.seed;
   }
 };
 

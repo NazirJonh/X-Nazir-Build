@@ -473,9 +473,10 @@ struct BrushMaterialPaint {
   /** #ePaintMaterialEraseMode. */
   char erase_mode = 0;
   /**
-   * Mapping (map_mode, size, angle) shared by every channel's source texture, so multi-channel
-   * patterns (e.g. a Base Color texture with a matching Normal/Roughness texture) stay aligned
-   * instead of drifting apart because one channel's mapping was tweaked independently.
+   * Mapping (map_mode, size, angle, mapping_flags - the Preserve Aspect flag) shared by every
+   * channel's source texture, so multi-channel patterns (e.g. a Base Color texture with a matching
+   * Normal/Roughness texture) stay aligned instead of drifting apart because one channel's mapping
+   * was tweaked independently.
    * #MTex.tex is never set here; each channel keeps its own source texture identity in
    * #BrushMaterialPaintChannel.source_mtex.tex, only reading mapping from here at paint time.
    */
@@ -515,11 +516,19 @@ struct BrushMaterialPaint {
    * Lives in former padding, so the struct layout is unchanged.
    */
   char hide_mask_source_grid = 0;
+  /**
+   * Disables the Mask slot texture's (#Brush.mask_mtex) influence on this brush's strokes without
+   * unassigning it: strokes, their coords and the material-preview clipping read full coverage
+   * while the slot keeps its texture. Stored as the off state so files that predate the field read
+   * the old behavior (applied) without a doversion; the RNA `use_mask_texture` is the positive
+   * form. Lives in former padding, so the struct layout is unchanged.
+   */
+  char mask_texture_disabled = 0;
   /* #source_material is pointer-aligned: 2 (modes) + 2 (mask flag) + 1 (scale lock) + 1 (mask
-   * source invert) + 1 (mask source select mode) + 1 (hide mask source grid) + 4 (_pad_modes)
-   * keep the int + pointer pair below on their natural boundaries without hidden compiler
-   * padding. */
-  char _pad_modes[4] = {};
+   * source invert) + 1 (mask source select mode) + 1 (hide mask source grid) + 1 (mask texture
+   * disabled) + 3 (_pad_modes) keep the int + pointer pair below on their natural boundaries
+   * without hidden compiler padding. */
+  char _pad_modes[3] = {};
   /**
    * Side of the square bake buffer in pixels. Deliberately smaller than
    * #PaintModeSettings.new_channel_image_size: this is a scratch buffer several channels of which
@@ -872,7 +881,26 @@ struct Brush {
    * stroke step and consumed by #paint_space_stroke_spacing.
    */
   float spacing_random = 0.0f;
-  /* The three random floats above add 12 bytes; this keeps the members that follow on their 8-byte
+  /**
+   * Lowest fraction of the pressure response kept for size (Substance Painter-like Minimum Size):
+   * when #BRUSH_SIZE_PRESSURE is on, the size curve output is remapped into `[size_min, 1]` by
+   * #BKE_brush_pressure_floor_apply before the brush-specific size shaping. 0 keeps the plain
+   * pressure response.
+   *
+   * \note These two floats live next to the other random/stroke fields rather than in the struct
+   * tail. They extend the block from 12 to 20 bytes, so every member below shifts by 8. That is
+   * safe because the reader reconstructs changed structs field by field
+   * (`DNA_struct_reconstruct`, see `dna_genfile.cc`), zero-filling the new fields of old files.
+   */
+  float size_min = 0.0f;
+  /**
+   * Lowest fraction of the pressure response kept for strength (Substance Painter-like Minimum
+   * Flow): when #BRUSH_ALPHA_PRESSURE is on, the strength curve output is remapped into
+   * `[strength_min, 1]` by #BKE_brush_pressure_floor_apply before the brush-specific strength
+   * shaping. 0 keeps the plain pressure response.
+   */
+  float strength_min = 0.0f;
+  /* The five float fields above add 20 bytes; this keeps the members that follow on their 8-byte
    * boundary (makesdna does not insert padding itself). */
   char _pad_stroke_random[4] = {};
   ePaintBrush_flag paint_flags = {};
@@ -1154,7 +1182,13 @@ struct Brush {
    * layer's own delta over a reference with the layer removed, instead of the composed surface,
    * so the layers below are not flattened into the recorded delta. */
   char use_smooth_preserve_layers = 0;
-  char _pad5[5] = {};
+  /** Which axes the positional jitter moves the stamp on (#eBrushJitterAxis). */
+  char jitter_axis = BRUSH_JITTER_AXIS_BOTH;
+  /** How the painted point follows the raw cursor (#eBrushSmoothStrokeMode). */
+  char smooth_stroke_mode = BRUSH_SMOOTH_STROKE_LAG;
+  /** Where the stroke's random sequence comes from (#eBrushRandomSeedMode). */
+  char random_seed_mode = BRUSH_RANDOM_SEED_PER_STROKE;
+  char _pad5[2] = {};
   /**
    * Extended correction of the Mask slot's scalar coverage ("Correction Image"), see
    * #BrushMaskCorrection. Lazily allocated by #BKE_brush_mask_correction_ensure; null means the
@@ -1162,6 +1196,9 @@ struct Brush {
    * the new pointer on its 8-byte boundary without shifting any earlier member.
    */
   struct BrushMaskCorrection *mask_correction = nullptr;
+  /** Base seed for #BRUSH_RANDOM_SEED_PER_STAMP and #BRUSH_RANDOM_SEED_MANUAL. */
+  int random_seed = 0;
+  char _pad6[4] = {};
 };
 
 struct PaletteColor {

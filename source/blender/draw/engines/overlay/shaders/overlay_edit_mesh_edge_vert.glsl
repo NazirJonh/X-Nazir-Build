@@ -144,6 +144,32 @@ void geometry_main(VertOut geom_in[2],
   float4 final_color2 = (geom_in[0].select_override == 0u) ? geom_in[1].final_color :
                                                              geom_in[0].final_color;
 
+  /* Proportional editing influence highlight (see #transform_proportional_viz.cc). Blended
+   * after the selection color choice so the influence gradient stays visible along selected
+   * edges too. Only the color is blended, the alpha is never affected. */
+  if (prop_edit_viz_enabled) {
+    const float falloff1 = geom_in[0].falloff;
+    if (falloff1 > 0.0f) {
+      const float blend1 = smoothstep(0.0f, 0.25f, falloff1) * prop_edit_viz_opacity;
+      final_color1.rgb = mix(final_color1.rgb,
+                             prop_falloff_heat_color(falloff1,
+                                                     theme.colors.prop_falloff_low,
+                                                     theme.colors.prop_falloff_mid,
+                                                     theme.colors.prop_falloff_high),
+                             blend1);
+    }
+    const float falloff2 = geom_in[1].falloff;
+    if (falloff2 > 0.0f) {
+      const float blend2 = smoothstep(0.0f, 0.25f, falloff2) * prop_edit_viz_opacity;
+      final_color2.rgb = mix(final_color2.rgb,
+                             prop_falloff_heat_color(falloff2,
+                                                     theme.colors.prop_falloff_low,
+                                                     theme.colors.prop_falloff_mid,
+                                                     theme.colors.prop_falloff_high),
+                             blend2);
+    }
+  }
+
   do_vertex(0, out_vert_id, out_prim_id, final_color1, pos0, wpos0, half_size, edge_ofs.xy);
   do_vertex(1, out_vert_id, out_prim_id, final_color1, pos0, wpos0, -half_size, -edge_ofs.xy);
 

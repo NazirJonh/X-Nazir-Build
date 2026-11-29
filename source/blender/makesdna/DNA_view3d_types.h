@@ -681,7 +681,7 @@ struct View3DOverlay {
 
   /** Overall opacity of the proportional editing highlight. */
   float proportional_edit_viz_opacity = 1.0f;
-  /** Highlight edit-mode vertices colored by their proportional editing influence. */
+  /** Highlight edit-mode elements colored by their proportional editing influence. */
   char show_proportional_edit_viz = 1;
   /** Padding so #View3DOverlay keeps a size that is a multiple of 8 (see the struct end). */
   char _pad0[3] = {};

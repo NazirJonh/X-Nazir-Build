@@ -266,6 +266,14 @@ class Meshes : Overlay {
       pass.bind_ubo(DRW_CLIPPING_UBO_SLOT, &res.clip_planes_buf);
     };
 
+    auto mesh_edit_prop_viz_bind = [&](PassSimple &pass, bool enabled) {
+      /* Proportional editing falloff highlight (edges, faces and vertices). \a enabled lets the
+       * caller opt out per pass (e.g. edges in vertex select mode, see below). */
+      pass.push_constant("prop_edit_viz_enabled",
+                         enabled && (state.v3d->overlay.show_proportional_edit_viz != 0));
+      pass.push_constant("prop_edit_viz_opacity", state.v3d->overlay.proportional_edit_viz_opacity);
+    };
+
     {
       auto &pass = edit_mesh_edges_ps_;
       pass.init();
@@ -277,6 +285,10 @@ class Meshes : Overlay {
       pass.push_constant("do_smooth_wire", do_smooth_wire);
       pass.push_constant("use_vertex_selection", select_vert_);
       mesh_edit_common_resource_bind(pass, backwire_opacity, edge_ndc_offset_);
+      /* In vertex select mode the edges are only the wireframe between the falloff-colored
+       * vertices, so tinting them would smear the vertex highlight along the wires. The edge
+       * highlight is shown only in the edge / face select modes. */
+      mesh_edit_prop_viz_bind(pass, !select_vert_);
     }
     {
       auto &pass = edit_mesh_faces_ps_;
@@ -286,6 +298,7 @@ class Meshes : Overlay {
                      state.clipping_plane_count);
       pass.shader_set(res.shaders->mesh_edit_face.get());
       mesh_edit_common_resource_bind(pass, face_alpha, 0.0f);
+      mesh_edit_prop_viz_bind(pass, true);
     }
     {
       auto &pass = edit_mesh_cages_ps_;
@@ -294,6 +307,7 @@ class Meshes : Overlay {
                      state.clipping_plane_count);
       pass.shader_set(res.shaders->mesh_edit_face.get());
       mesh_edit_common_resource_bind(pass, face_alpha, cage_ndc_offset_);
+      mesh_edit_prop_viz_bind(pass, true);
     }
     {
       auto &pass = edit_mesh_face_sets_ps_;
@@ -317,9 +331,7 @@ class Meshes : Overlay {
                      state.clipping_plane_count);
       pass.shader_set(res.shaders->mesh_edit_vert.get());
       mesh_edit_common_resource_bind(pass, backwire_opacity, vert_ndc_offset_);
-      pass.push_constant("prop_edit_viz_enabled",
-                         state.v3d->overlay.show_proportional_edit_viz != 0);
-      pass.push_constant("prop_edit_viz_opacity", state.v3d->overlay.proportional_edit_viz_opacity);
+      mesh_edit_prop_viz_bind(pass, true);
     }
     {
       auto &pass = edit_mesh_facedots_ps_;

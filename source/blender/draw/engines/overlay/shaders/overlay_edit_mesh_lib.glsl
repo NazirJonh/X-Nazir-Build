@@ -46,11 +46,15 @@ struct VertOut {
   float4 final_color_outer;
   float3 world_position;
   uint select_override;
+  /* Proportional editing influence packed in the edit data flags (EDGE pass only, see
+   * #extract_edit_data). */
+  float falloff;
 };
 
 VertOut vertex_main(VertIn vert_in)
 {
   VertOut vert_out;
+  vert_out.falloff = 0.0f;
 
   vert_out.world_position = drw_point_object_to_world(vert_in.lP);
   float3 view_pos = drw_point_world_to_view(vert_out.world_position);
@@ -85,6 +89,9 @@ VertOut vertex_main(VertIn vert_in)
     vert_out.final_color = EDIT_MESH_edge_color_inner(m_data.y);
     vert_out.select_override = 1u;
   }
+  /* Proportional editing influence highlight, packed into the upper bits of the flag byte by
+   * the edit data extraction (see #extract_edit_data). */
+  vert_out.falloff = float(m_data.x >> 3) / 31.0f;
 
   float edge_crease = float(m_data.z & 0xFu) / 15.0f;
   float bweight = float(m_data.w) / 255.0f;

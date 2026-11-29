@@ -58,11 +58,11 @@ void main()
   if (prop_edit_viz_enabled && falloff > 0.0f) {
     const float blend = smoothstep(0.0f, 0.25f, falloff) * prop_edit_viz_opacity;
     final_color.rgb = mix(final_color.rgb,
-                            prop_falloff_heat_color(falloff,
-                                                    theme.colors.prop_falloff_low,
-                                                    theme.colors.prop_falloff_mid,
-                                                    theme.colors.prop_falloff_high),
-                            blend);
+                          prop_falloff_heat_color(falloff,
+                                                  theme.colors.prop_falloff_low,
+                                                  theme.colors.prop_falloff_mid,
+                                                  theme.colors.prop_falloff_high),
+                          blend);
   }
   gl_PointSize = theme.sizes.vert * ((vertex_crease > 0.0f) ? 3.0f : 2.0f);
   /* Make selected and active vertex always on top. */
@@ -96,6 +96,20 @@ void main()
 
 #elif defined(FACE)
   final_color = EDIT_MESH_face_color(m_data.x);
+  /* Proportional editing influence highlight (see #transform_proportional_viz.cc), packed into
+   * the upper bits of the face flag byte by the edit data extraction (see #extract_edit_data).
+   * The color is a smooth varying, so the per-corner blend gives a gradient across the face.
+   * Only the color is blended, the alpha (the face fill visibility) is never affected. */
+  const float falloff = float(m_data.x >> 3) / 31.0f;
+  if (prop_edit_viz_enabled && falloff > 0.0f) {
+    const float blend = smoothstep(0.0f, 0.25f, falloff) * prop_edit_viz_opacity;
+    final_color.rgb = mix(final_color.rgb,
+                          prop_falloff_heat_color(falloff,
+                                                  theme.colors.prop_falloff_low,
+                                                  theme.colors.prop_falloff_mid,
+                                                  theme.colors.prop_falloff_high),
+                          blend);
+  }
   bool occluded = true;
 
 #  ifdef GPU_METAL

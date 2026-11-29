@@ -93,7 +93,9 @@ struct MeshRenderData {
   int freestyle_face_ofs;
   /**
    * Proportional editing falloff factors per edit-mesh vertex, indexed by #BMVert index.
-   * Empty when no proportional transform is running (see #ED_transform.hh).
+   * Empty when no proportional transform is running (see #ED_transform.hh). Read at full
+   * precision by the vertex points batch; the edge and face shaders consume a 5-bit quantized
+   * copy packed into the edit data flags instead (see #extract_edit_data).
    */
   Span<float> prop_falloff;
   /** Mesh */

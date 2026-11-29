@@ -7217,8 +7217,8 @@ static void rna_def_space_view3d_overlay(BlenderRNA *brna)
   RNA_def_property_ui_text(
       prop,
       "Proportional Editing Highlight",
-      "Color edit-mode vertices / control points based on how strongly the proportional falloff "
-      "affects them");
+      "Color edit-mode elements (vertices, edges, faces / control points) based on how strongly "
+      "the proportional falloff affects them");
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
 
   prop = RNA_def_property(srna, "proportional_edit_viz_opacity", PROP_FLOAT, PROP_FACTOR);
@@ -7226,8 +7226,7 @@ static void rna_def_space_view3d_overlay(BlenderRNA *brna)
   RNA_def_property_ui_text(
       prop,
       "Proportional Highlight Opacity",
-      "Overall opacity of the proportional editing highlight drawn over the vertices / control "
-      "points");
+      "Overall opacity of the proportional editing highlight drawn over the edited elements");
   RNA_def_property_range(prop, 0.0f, 1.0f);
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
 }

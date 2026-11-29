@@ -102,6 +102,89 @@ static void mesh_render_data_vert_flag(const MeshRenderData &mr,
   }
 }
 
+/** \name Proportional editing falloff highlight
+ *
+ * The proportional editing falloff highlight colors edges and faces by their influence (see
+ * #blender::ed::transform::get_proportional_falloff_factors). So the edge and face shaders can
+ * read it through the `data` attribute they already consume, the per-vertex factor is quantized
+ * into the 5 upper bits (3-7) of #EditLoopData::v_flag (the shaders decode it as
+ * `float(data.x >> 3) / 31.0f`). It stays zero while no proportional transform is running, and the
+ * vertex points batch keeps reading the full precision #MeshRenderData::prop_falloff through its
+ * own `falloff` attribute.
+ * \{ */
+
+/** #EditLoopData::v_flag bits used by the mesh edit overlay. The bits above are reserved for the
+ * proportional editing falloff highlight: #mesh_render_data_face_flag can still write the UV edit
+ * flags (e.g. #VFLAG_FACE_UV_ACTIVE) into the same byte, so the face value is masked down to these
+ * before the falloff is packed (the UV overlay uses the separate UV edit data VBO). */
+static constexpr uchar VFLAG_MESH_EDIT_FACE_MASK = VFLAG_FACE_ACTIVE | VFLAG_FACE_SELECTED |
+                                                   VFLAG_FACE_FREESTYLE;
+
+/** Quantize the falloff \a factor into the reserved bits of #EditLoopData::v_flag (bits 3-7). */
+static uchar mesh_render_data_prop_falloff_bits(float factor)
+{
+  if (factor <= 0.0f) {
+    return 0;
+  }
+  if (factor > 1.0f) {
+    factor = 1.0f;
+  }
+  return uchar(int(factor * 31.0f + 0.5f) << 3);
+}
+
+/** Falloff bits of \a eve. */
+static uchar mesh_render_data_prop_falloff_vert_bits(const MeshRenderData &mr, const BMVert *eve)
+{
+  if ((eve == nullptr) || mr.prop_falloff.is_empty()) {
+    return 0;
+  }
+  const int vert_index = BM_elem_index_get(eve);
+  if (uint(vert_index) >= uint(mr.prop_falloff.size())) {
+    return 0;
+  }
+  return mesh_render_data_prop_falloff_bits(mr.prop_falloff[vert_index]);
+}
+
+/** Average falloff bits of the vertices of \a eed. Used for the subdivided points along a
+ * coarse edge, which are not at a coarse vertex. */
+static uchar mesh_render_data_prop_falloff_edge_bits(const MeshRenderData &mr, const BMEdge *eed)
+{
+  if ((eed == nullptr) || mr.prop_falloff.is_empty()) {
+    return 0;
+  }
+  float total = 0.0f;
+  int counted = 0;
+  for (const BMVert *eve : {eed->v1, eed->v2}) {
+    const int vert_index = BM_elem_index_get(eve);
+    if (uint(vert_index) < uint(mr.prop_falloff.size())) {
+      total += mr.prop_falloff[vert_index];
+      counted++;
+    }
+  }
+  return (counted != 0) ? mesh_render_data_prop_falloff_bits(total / counted) : uchar(0);
+}
+
+/** Average falloff bits of the vertices of \a efa. Used for the interior points of a subdivided
+ * face, which are neither at a coarse vertex nor on a coarse edge. */
+static uchar mesh_render_data_prop_falloff_face_bits(const MeshRenderData &mr, const BMFace *efa)
+{
+  if ((efa == nullptr) || mr.prop_falloff.is_empty()) {
+    return 0;
+  }
+  float total = 0.0f;
+  const BMLoop *loop = BM_FACE_FIRST_LOOP(efa);
+  for ([[maybe_unused]] const int i : IndexRange(efa->len)) {
+    const int vert_index = BM_elem_index_get(loop->v);
+    if (uint(vert_index) < uint(mr.prop_falloff.size())) {
+      total += mr.prop_falloff[vert_index];
+    }
+    loop = loop->next;
+  }
+  return (efa->len != 0) ? mesh_render_data_prop_falloff_bits(total / efa->len) : uchar(0);
+}
+
+/** \} */
+
 static const GPUVertFormat &get_edit_data_format()
 {
   static const GPUVertFormat format = []() {
@@ -130,11 +213,14 @@ static void extract_edit_data_mesh(const MeshRenderData &mr, MutableSpan<EditLoo
       if (const BMFace *bm_face = bm_original_face_get(mr, face)) {
         mesh_render_data_face_flag(mr, bm_face, uv_offsets_none, face_value);
       }
+      /* Keep the falloff bits free (see #VFLAG_MESH_EDIT_FACE_MASK). */
+      face_value.v_flag &= VFLAG_MESH_EDIT_FACE_MASK;
       for (const int corner : faces[face]) {
         EditLoopData &value = corners_data[corner];
         value = face_value;
         if (const BMVert *bm_vert = bm_original_vert_get(mr, corner_verts[corner])) {
           mesh_render_data_vert_flag(mr, bm_vert, value);
+          value.v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, bm_vert);
         }
         if (const BMEdge *bm_edge = bm_original_edge_get(mr, corner_edges[corner])) {
           mesh_render_data_edge_flag(mr, bm_edge, value);
@@ -159,9 +245,11 @@ static void extract_edit_data_mesh(const MeshRenderData &mr, MutableSpan<EditLoo
         const int2 edge = edges[edge_i];
         if (const BMVert *bm_vert = bm_original_vert_get(mr, edge[0])) {
           mesh_render_data_vert_flag(mr, bm_vert, value_1);
+          value_1.v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, bm_vert);
         }
         if (const BMVert *bm_vert = bm_original_vert_get(mr, edge[1])) {
           mesh_render_data_vert_flag(mr, bm_vert, value_2);
+          value_2.v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, bm_vert);
         }
       },
       exec_mode::grain_size(2048));
@@ -171,6 +259,7 @@ static void extract_edit_data_mesh(const MeshRenderData &mr, MutableSpan<EditLoo
         loose_vert_data[pos] = {};
         if (const BMVert *eve = bm_original_vert_get(mr, vert)) {
           mesh_render_data_vert_flag(mr, eve, loose_vert_data[pos]);
+          loose_vert_data[pos].v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, eve);
         }
       },
       exec_mode::grain_size(2048));
@@ -190,6 +279,8 @@ static void extract_edit_data_bm(const MeshRenderData &mr, MutableSpan<EditLoopD
       const BMFace &face = *BM_face_at_index(&const_cast<BMesh &>(bm), face_index);
       EditLoopData face_value = {};
       mesh_render_data_face_flag(mr, &face, uv_offsets_none, face_value);
+      /* Keep the falloff bits free (see #VFLAG_MESH_EDIT_FACE_MASK). */
+      face_value.v_flag &= VFLAG_MESH_EDIT_FACE_MASK;
       const BMLoop *loop = BM_FACE_FIRST_LOOP(&face);
       for ([[maybe_unused]] const int i : IndexRange(face.len)) {
         const int index = BM_elem_index_get(loop);
@@ -197,6 +288,7 @@ static void extract_edit_data_bm(const MeshRenderData &mr, MutableSpan<EditLoopD
         value = face_value;
         mesh_render_data_edge_flag(mr, loop->e, value);
         mesh_render_data_vert_flag(mr, loop->v, value);
+        value.v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, loop->v);
         loop = loop->next;
       }
     }
@@ -212,6 +304,8 @@ static void extract_edit_data_bm(const MeshRenderData &mr, MutableSpan<EditLoopD
         value_2 = value_1;
         mesh_render_data_vert_flag(mr, edge.v1, value_1);
         mesh_render_data_vert_flag(mr, edge.v2, value_2);
+        value_1.v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, edge.v1);
+        value_2.v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, edge.v2);
       },
       exec_mode::grain_size(2048));
 
@@ -220,6 +314,7 @@ static void extract_edit_data_bm(const MeshRenderData &mr, MutableSpan<EditLoopD
         loose_vert_data[pos] = {};
         const BMVert &vert = *BM_vert_at_index(&const_cast<BMesh &>(bm), vert_i);
         mesh_render_data_vert_flag(mr, &vert, loose_vert_data[pos]);
+        loose_vert_data[pos].v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, &vert);
       },
       exec_mode::grain_size(2048));
 }
@@ -259,11 +354,14 @@ static void extract_edit_subdiv_data_mesh(const MeshRenderData &mr,
   threading::parallel_for(IndexRange(subdiv_cache.num_subdiv_quads), 2048, [&](IndexRange range) {
     for (const int subdiv_quad : range) {
       const int coarse_face = subdiv_loop_face_index[subdiv_quad * 4];
+      const BMFace *bm_face = bm_original_face_get(mr, coarse_face);
 
       EditLoopData face_value = {};
-      if (const BMFace *bm_face = bm_original_face_get(mr, coarse_face)) {
+      if (bm_face != nullptr) {
         mesh_render_data_face_flag(mr, bm_face, uv_offsets_none, face_value);
       }
+      /* Keep the falloff bits free (see #VFLAG_MESH_EDIT_FACE_MASK). */
+      face_value.v_flag &= VFLAG_MESH_EDIT_FACE_MASK;
       for (const int subdiv_corner : IndexRange(subdiv_quad * 4, 4)) {
         EditLoopData &value = corners_data[subdiv_corner];
         value = face_value;
@@ -279,6 +377,23 @@ static void extract_edit_subdiv_data_mesh(const MeshRenderData &mr,
         if (edge_origindex != -1) {
           if (const BMEdge *bm_edge = BM_edge_at_index(mr.bm, edge_origindex)) {
             mesh_render_data_edge_flag(mr, bm_edge, value);
+          }
+        }
+
+        /* Falloff highlight: the factor of the coarse vertex, or the interpolated average
+         * along the coarse edge / face for subdivided points that are not at a coarse vertex
+         * (so the highlight stays continuous across the subdivided surface). */
+        if (!mr.prop_falloff.is_empty()) {
+          if (vert_origindex != -1) {
+            value.v_flag |= mesh_render_data_prop_falloff_vert_bits(
+                mr, bm_original_vert_get(mr, vert_origindex));
+          }
+          else if (edge_origindex != -1) {
+            value.v_flag |= mesh_render_data_prop_falloff_edge_bits(
+                mr, BM_edge_at_index(mr.bm, edge_origindex));
+          }
+          else {
+            value.v_flag |= mesh_render_data_prop_falloff_face_bits(mr, bm_face);
           }
         }
       }
@@ -301,9 +416,20 @@ static void extract_edit_subdiv_data_mesh(const MeshRenderData &mr,
         const int2 edge = edges[edge_i];
         if (const BMVert *bm_vert = bm_original_vert_get(mr, edge[0])) {
           mesh_render_data_vert_flag(mr, bm_vert, data.first());
+          data.first().v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, bm_vert);
         }
         if (const BMVert *bm_vert = bm_original_vert_get(mr, edge[1])) {
           mesh_render_data_vert_flag(mr, bm_vert, data.last());
+          data.last().v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, bm_vert);
+        }
+        /* Interior points of the strip interpolate the falloff between the endpoints (their
+         * vertices carry no flags of their own). */
+        if (!mr.prop_falloff.is_empty()) {
+          const uchar edge_bits = mesh_render_data_prop_falloff_edge_bits(
+              mr, bm_original_edge_get(mr, edge_i));
+          for (const int k : IndexRange(1, verts_per_edge - 2)) {
+            data[k].v_flag |= edge_bits;
+          }
         }
       },
       exec_mode::grain_size(2048));
@@ -313,6 +439,7 @@ static void extract_edit_subdiv_data_mesh(const MeshRenderData &mr,
         loose_vert_data[pos] = {};
         if (const BMVert *eve = bm_original_vert_get(mr, vert)) {
           mesh_render_data_vert_flag(mr, eve, loose_vert_data[pos]);
+          loose_vert_data[pos].v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, eve);
         }
       },
       exec_mode::grain_size(2048));
@@ -342,6 +469,8 @@ static void extract_edit_subdiv_data_bm(const MeshRenderData &mr,
 
       EditLoopData face_value = {};
       mesh_render_data_face_flag(mr, bm_face, uv_offsets_none, face_value);
+      /* Keep the falloff bits free (see #VFLAG_MESH_EDIT_FACE_MASK). */
+      face_value.v_flag &= VFLAG_MESH_EDIT_FACE_MASK;
 
       for (const int subdiv_corner : IndexRange(subdiv_quad * 4, 4)) {
         EditLoopData &value = corners_data[subdiv_corner];
@@ -351,12 +480,21 @@ static void extract_edit_subdiv_data_bm(const MeshRenderData &mr,
         if (vert_origindex != -1) {
           const BMVert *bm_vert = BM_vert_at_index(mr.bm, vert_origindex);
           mesh_render_data_vert_flag(mr, bm_vert, value);
+          value.v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, bm_vert);
         }
 
         const int edge_origindex = subdiv_loop_edge_index[subdiv_corner];
         if (edge_origindex != -1) {
           const BMEdge *bm_edge = BM_edge_at_index(mr.bm, edge_origindex);
           mesh_render_data_edge_flag(mr, bm_edge, value);
+          /* Subdivided points along the edge are not at a coarse vertex: interpolate. */
+          if (vert_origindex == -1) {
+            value.v_flag |= mesh_render_data_prop_falloff_edge_bits(mr, bm_edge);
+          }
+        }
+        else if (vert_origindex == -1) {
+          /* Interior points of the subdivided face: average of the coarse face vertices. */
+          value.v_flag |= mesh_render_data_prop_falloff_face_bits(mr, bm_face);
         }
       }
     }
@@ -372,6 +510,13 @@ static void extract_edit_subdiv_data_bm(const MeshRenderData &mr,
         data.fill(value);
         mesh_render_data_vert_flag(mr, edge->v1, data.first());
         mesh_render_data_vert_flag(mr, edge->v2, data.last());
+        data.first().v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, edge->v1);
+        data.last().v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, edge->v2);
+        /* Interior points of the strip interpolate the falloff between the endpoints. */
+        const uchar edge_bits = mesh_render_data_prop_falloff_edge_bits(mr, edge);
+        for (const int k : IndexRange(1, verts_per_edge - 2)) {
+          data[k].v_flag |= edge_bits;
+        }
       },
       exec_mode::grain_size(2048));
 
@@ -380,6 +525,7 @@ static void extract_edit_subdiv_data_bm(const MeshRenderData &mr,
         loose_vert_data[pos] = {};
         const BMVert *vert = BM_vert_at_index(&bm, vert_i);
         mesh_render_data_vert_flag(mr, vert, loose_vert_data[pos]);
+        loose_vert_data[pos].v_flag |= mesh_render_data_prop_falloff_vert_bits(mr, vert);
       },
       exec_mode::grain_size(2048));
 }
@@ -405,7 +551,10 @@ gpu::VertBufPtr extract_edit_data_subdiv(const MeshRenderData &mr,
  *
  * Per-corner copy of the per-vertex proportional editing falloff factors (see
  * #blender::ed::transform::get_proportional_falloff_factors). Only the edit vertices points
- * batch consumes this data. Values are zero while no proportional transform is running.
+ * batch consumes this data, at full precision. The edge and face shaders read a 5-bit quantized
+ * copy packed into the edit data flags instead (see #mesh_render_data_prop_falloff_bits), which
+ * avoids an extra vertex buffer for them. Values are zero while no proportional transform is
+ * running.
  * \{ */
 
 static const GPUVertFormat &get_edit_falloff_format()

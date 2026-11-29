@@ -209,6 +209,29 @@ bool BKE_paint_layers_view_pass_sync(Main *bmain, Material &ma);
 /** Whether \a node is the Mix Shader #BKE_paint_layers_view_pass_sync installs. */
 bool BKE_paint_layers_is_view_pass_mix(const bNode &node);
 
+/** Whether \a node is the Mix Shader the paint-mode alpha checker installs. */
+bool BKE_paint_layers_is_alpha_checker_mix(const bNode &node);
+
+/**
+ * Turn the paint-mode alpha checker of \a ma on or off. While on, the 3D Viewport shows the theme's
+ * transparency checker under every pixel the stack leaves uncovered (alpha below one), so an empty,
+ * disabled or partly transparent stack reads as "no data" rather than as black. The checker is a
+ * display aid: it lives only for the paint mode, and the exit path turns it off again.
+ */
+void BKE_paint_layers_alpha_checker_set(Main *bmain, Material &ma, bool enabled);
+
+/** Whether \a ma's paint-mode alpha checker is live. */
+bool BKE_paint_layers_alpha_checker_get(const Material &ma);
+
+/**
+ * Turn the installed checker off without a pass sync, for a material whose live mode state was
+ * dropped (a file load): the chain stays in the tree, its Value node closes the gate.
+ */
+void BKE_paint_layers_alpha_checker_disarm(Material &ma);
+
+/** Remove every checker node the sync installed, for a teardown of the layered material. */
+void BKE_paint_layers_alpha_checker_remove(Material &ma);
+
 /** \} */
 
 /* -------------------------------------------------------------------- */

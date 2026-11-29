@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <algorithm>
 #include <limits>
 
 #include "draw_view_data.hh"
@@ -16,6 +17,10 @@
 #include "BKE_image_partial_update.hh"
 #include "BKE_paint_perf_debug.hh"
 
+#include "DNA_userdef_types.h"
+
+#include "UI_resources.hh"
+
 namespace blender::image_engine {
 
 void ScreenSpaceDrawingMode::add_shgroups() const
@@ -28,8 +33,30 @@ void ScreenSpaceDrawingMode::add_shgroups() const
   pass.shader_set(shader);
   pass.push_constant("far_near_distances", sh_params.far_near);
   pass.push_constant("shuffle", sh_params.shuffle);
-  pass.push_constant("draw_flags", int32_t(sh_params.flags));
+  /* The checker belongs to a composite that was actually produced. A space set to show one whose
+   * material resolves to nothing is drawn as the plain image, and the checker there would hide the
+   * very pixels the fallback exists to show. The GPU override reports itself through the sentinel
+   * revision, the CPU one through #state.has_display_override. */
+  int32_t draw_flags = int32_t(sh_params.flags);
+  const bool override_present =
+      instance_.state.has_display_override ||
+      instance_.state.display_override_revision == std::numeric_limits<uint64_t>::max();
+  if (!override_present) {
+    draw_flags &= ~IMAGE_DRAW_FLAG_ALPHA_CHECKER;
+  }
+  pass.push_constant("draw_flags", draw_flags);
   pass.push_constant("is_image_premultiplied", sh_params.use_premul_alpha);
+  /* The alpha checker's look is the theme's, so it matches every other transparency checker in the
+   * UI. It is only read by the shader when #IMAGE_DRAW_FLAG_ALPHA_CHECKER is set. */
+  float checker_primary[4];
+  float checker_secondary[4];
+  ui::theme::get_color_4fv(TH_TRANSPARENT_CHECKER_PRIMARY, checker_primary);
+  ui::theme::get_color_4fv(TH_TRANSPARENT_CHECKER_SECONDARY, checker_secondary);
+  const float checker_size = std::max(
+      1.0f, ui::theme::get_value_f(TH_TRANSPARENT_CHECKER_SIZE) * U.pixelsize);
+  pass.push_constant("checker_primary", float4(checker_primary));
+  pass.push_constant("checker_secondary", float4(checker_secondary));
+  pass.push_constant("checker_size", checker_size);
   pass.bind_texture("depth_tx", dtxl->depth);
 
   float4x4 image_mat = float4x4::identity();

@@ -1031,6 +1031,8 @@ static void blend_row_linear(float dst[4],
     for (const int i : IndexRange(3)) {
       dst[i] = dst[i] * (1.0f - fac) + combined[i] * fac;
     }
+    /* The fourth component is the blend's own here: the blend-independent coverage a Normal row
+     * publishes is laid by #composite_row_blend, so Combine and Replace agree. */
     return;
   }
   /* Every other mode is a paint blend code, and CompositeBlend holds the very code the description
@@ -1120,19 +1122,30 @@ float height_blend_step(const int height_blend,
  * it has a mode (#blend_row_height), the ordinary blend otherwise (#blend_row_linear). The one
  * place the choice is made, so the top-level stack and a folder's isolated accumulation cannot
  * pick differently for the same row.
+ *
+ * \param track_coverage: the row lays its factor as the channel's blend-independent coverage
+ *   (`dst[3] = dst[3] + f * (1 - dst[3])`) whatever its blend does with the fourth component. The
+ *   Normal channel sets it, so Replace and Combine produce the same coverage.
  */
 static void composite_row_blend(float dst[4],
                                 const float top[4],
                                 const CompositeBlend blend,
                                 const int16_t height_blend,
                                 const float height_scale,
-                                const float factor)
+                                const float factor,
+                                const bool track_coverage)
 {
+  const float coverage_below = dst[3];
   if (height_blend != MA_PAINT_LAYER_HEIGHT_BLEND_INHERIT) {
     blend_row_height(dst, top, height_blend, height_scale, factor, blend == CompositeBlend::Mix);
-    return;
   }
-  blend_row_linear(dst, top, blend, factor);
+  else {
+    blend_row_linear(dst, top, blend, factor);
+  }
+  if (track_coverage) {
+    const float fac = clamp_f(factor, 0.0f, 1.0f);
+    dst[3] = coverage_below + fac * (1.0f - coverage_below);
+  }
 }
 
 /* The shared dispatcher (#paint_layer_filter_apply) reads the material's own filter codes. */
@@ -1834,12 +1847,15 @@ static void composite_folder_accumulate(const PaintMaterialCompositeLayer &folde
       }
       /* The row's blend at full factor, then the mix towards its own colour by what is there. */
       float blended[4] = {straight[0], straight[1], straight[2], straight[3]};
+      /* The folder accumulates its own coverage (`coverage[i] = a + f * (1 - a)`) beside the
+       * premultiplied colour, so this inner blend lays no coverage of its own. */
       composite_row_blend(blended,
                           child_color.data() + i * 4,
                           child.blend,
                           child.height_blend,
                           child.height_scale,
-                          1.0f);
+                          1.0f,
+                          /*track_coverage=*/false);
       const float *c = child_color.data() + i * 4;
       for (const int k : IndexRange(4)) {
         const float c_eff = c[k] + (blended[k] - c[k]) * a;
@@ -2151,7 +2167,8 @@ bool BKE_paint_material_composite_eval_linear(const PaintMaterialCompositeStack 
                               layer.blend,
                               layer.height_blend,
                               layer.height_scale,
-                              layer.opacity * factor_storage[i]);
+                              layer.opacity * factor_storage[i],
+                              layer.tracks_coverage);
         }
         tile_layers_evaluated++;
       }
@@ -4008,6 +4025,13 @@ bool BKE_paint_material_channel_tracks_content_alpha(const eMaterialPaintChannel
   return info.stores_image();
 }
 
+bool BKE_paint_material_channel_tracks_coverage(const eMaterialPaintChannel channel)
+{
+  /* Normal has no content alpha of its own; its coverage is the blend-independent amount the
+   * alpha checker needs, and the display composites carry it in the fourth component. */
+  return channel == PAINT_MATERIAL_CHANNEL_NORMAL;
+}
+
 bool BKE_paint_material_composite_stack_dimensions(
     Span<PaintMaterialCompositeImageLayer> image_layers,
     int &r_width,
@@ -4204,7 +4228,8 @@ uint64_t BKE_paint_material_composite_stack_hash(
                             layer.constant_color[2],
                             layer.constant_color[3]);
     hash = get_default_hash(hash, layer.color_alpha_coverage, layer.is_folder);
-    hash = get_default_hash(hash, layer.empty_base, layer.tracks_content_alpha);
+    hash = get_default_hash(
+        hash, layer.empty_base, layer.tracks_content_alpha, layer.tracks_coverage);
     /* The read-time conversions are part of what the composite shows: a DirectX normal's green
      * flip and a map encoding that reads glossiness or an F0 colour into the channel both change
      * every texel, so either moving has to retire the cached composite. */
@@ -4801,7 +4826,10 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
     const bool has_bottom = BKE_paint_layers_is_layered(ma) && channel >= 0 &&
                             channel < PAINT_MATERIAL_CHANNEL_NUM;
     if (has_bottom) {
-      BKE_paint_layers_channel_bottom_color(eMaterialPaintChannel(channel), bottom_color);
+      /* The display's fourth component is the channel's coverage, not the bottom colour's alpha:
+       * the stack has laid nothing until a row covers a texel. Only the display cache starts there;
+       * the map/bake composite keeps the bottom alpha (see composite_channel_linear). */
+      BKE_paint_layers_channel_display_bottom_color(eMaterialPaintChannel(channel), bottom_color);
     }
     /* The slices are rendered here and nowhere earlier: the description above was enough to find
      * out that nothing changed, which is what almost every call is. */

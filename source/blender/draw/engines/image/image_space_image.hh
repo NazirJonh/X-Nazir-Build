@@ -129,6 +129,16 @@ class SpaceImageAccessor : public AbstractSpaceAccessor {
         r_shader_parameters.flags |= IMAGE_DRAW_FLAG_APPLY_ALPHA;
       }
     }
+
+    /* A paint-stack composite shows what the stack covers; where it leaves the canvas uncovered
+     * the editor draws the transparency checker rather than black. A channel pass that is being
+     * inspected as data (the shuffling modes above) is left alone: its alpha is the value under
+     * the cursor, not coverage. */
+    if (ED_space_image_has_composite(sima) &&
+        (r_shader_parameters.flags & IMAGE_DRAW_FLAG_SHUFFLING) == 0)
+    {
+      r_shader_parameters.flags |= IMAGE_DRAW_FLAG_ALPHA_CHECKER;
+    }
   }
 
   bool use_tile_drawing() const override

@@ -18,6 +18,15 @@ void main()
 
   float4 tex_color = texelFetch(image_tx, uvs_clamped - offset, 0);
 
+  if ((draw_flags & IMAGE_DRAW_FLAG_ALPHA_CHECKER) != 0) {
+    tex_color = image_engine_alpha_checker(tex_color,
+                                           uv_screen,
+                                           is_image_premultiplied,
+                                           checker_primary,
+                                           checker_secondary,
+                                           checker_size);
+  }
+
   out_color = image_engine_apply_parameters(
       tex_color, draw_flags, is_image_premultiplied, shuffle, FAR_DISTANCE, NEAR_DISTANCE);
 }

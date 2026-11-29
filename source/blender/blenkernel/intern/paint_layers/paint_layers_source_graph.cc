@@ -516,6 +516,10 @@ bool BKE_paint_layers_revert_to_plain(Main &bmain,
   bNode *principled_found = const_cast<bNode *>(
       BKE_paint_material_principled_find(ma, principled_reason));
 
+  /* The paint-mode checker is a display aid, not part of the user's graph: its chain goes before
+   * the viewer Mix it sits on, so the Surface is free for the Principled again. */
+  BKE_paint_layers_alpha_checker_remove(ma);
+
   /* The nodes the generator minted go the way of the stack: the Normal Map and Bump the routing
    * placed, and the paint pass viewer's Mix and Emission. A node that only carries the ownership
    * marker -- a duplicate the user made of a helper, or one the stack adopted from their graph --

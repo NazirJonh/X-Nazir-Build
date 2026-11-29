@@ -560,6 +560,7 @@ NodeOutput PaintLayersTreeBuilder::mask_factor_ensure(bNodeTree &tree,
       return {};
     }
   }
+
   bNode *mix = bke::node_add_static_node(nullptr, tree, SH_NODE_MIX);
   if (mix == nullptr) {
     discard();
@@ -945,6 +946,9 @@ NodeOutput PaintLayersTreeBuilder::mask_factor_ensure(bNodeTree &tree,
 
   layout::frame_add(tree, "Mask", nodes);
 
+  /* The mask's coverage: the base item's own alpha, weighted by its opacity. A flat mask value
+   * covers fully; a map's holes are what the Mask pass shows as "no data". */
+  mask_coverages_.add(&layer, weight);
   mask_factors_.add(&layer, current);
   return current;
 }
@@ -1009,6 +1013,23 @@ void PaintLayersTreeBuilder::mask_output_ensure(LayerGroup &group, const Materia
   bke::node_add_link(*group.tree, *grey.node, *grey.socket, *combine, *green);
   bke::node_add_link(*group.tree, *grey.node, *grey.socket, *combine, *blue);
   bke::node_add_link(*group.tree, *combine, *color, *group.group_output, *out);
+
+  /* The mask's coverage, beside its grey: the base item's alpha (or one for a flat mask value).
+   * The Mask pass reads it for the transparency checker. */
+  if (const NodeOutput *coverage = mask_coverages_.lookup_ptr(&layer)) {
+    bNodeTreeInterfaceSocket *coverage_iface = layer_group_add_socket(
+        group, "Mask Coverage", "NodeSocketFloat", NODE_INTERFACE_SOCKET_OUTPUT);
+    bNodeSocket *coverage_out =
+        (coverage_iface != nullptr && coverage_iface->identifier != nullptr) ?
+            bke::node_find_socket(*group.group_output,
+                                  SOCK_IN,
+                                  UString::from_ptr_noinline(coverage_iface->identifier)) :
+            nullptr;
+    if (coverage_out != nullptr && coverage->node != nullptr && coverage->socket != nullptr) {
+      bke::node_add_link(
+          *group.tree, *coverage->node, *coverage->socket, *group.group_output, *coverage_out);
+    }
+  }
 }
 
 /** A Math node of \a operation over \a a and the constant \a b; null when it cannot be made. */
@@ -3297,6 +3318,7 @@ RowResult PaintLayersTreeBuilder::build_row(const MaterialPaintLayer &layer,
   bNode *group_input = group.group_input;
   const MaterialPaintChannelInfo &info = BKE_paint_material_channel_info(
       eMaterialPaintChannel(channel));
+  bNodeTreeInterfaceSocket *coverage_iface = nullptr;
   const MaterialPaintLayerChannel *record = paint_layer_channel_find(layer, channel);
   /* A row whose bake stands in is built from the bake's maps alone: it holds nothing it would lay
    * itself, so it is built like a leaf whatever it is. A bake of the row's *content* alone (a row
@@ -3611,6 +3633,41 @@ RowResult PaintLayersTreeBuilder::build_row(const MaterialPaintLayer &layer,
     }
   }
 
+  /* A channel that publishes a blend-independent coverage exposes what this row lays: its factor.
+   * The root chain accumulates that as `a' = a + f * (1 - a)`. A folder's factor already holds the
+   * coverage of what it contains, so the same expression serves it. */
+  if (channel_tracks_coverage(channel)) {
+    char coverage_name[192];
+    SNPRINTF(coverage_name, "Coverage %s", info.ui_name);
+    coverage_iface = layer_group_add_socket(
+        group, coverage_name, "NodeSocketFloat", NODE_INTERFACE_SOCKET_OUTPUT);
+    bNodeSocket *coverage_out =
+        (coverage_iface != nullptr && coverage_iface->identifier != nullptr) ?
+            bke::node_find_socket(*group.group_output,
+                                  SOCK_IN,
+                                  UString::from_ptr_noinline(coverage_iface->identifier)) :
+            nullptr;
+    if (coverage_out == nullptr) {
+      return {};
+    }
+    bNode *cover_source = factor_node;
+    bNodeSocket *cover_socket = factor;
+    if (cover_source == nullptr || cover_socket == nullptr) {
+      /* No factor at all: the row covers fully. */
+      cover_source = bke::node_add_static_node(nullptr, tree, SH_NODE_VALUE);
+      cover_socket = (cover_source != nullptr) ? socket_out(*cover_source, "Value") : nullptr;
+      if (cover_socket == nullptr) {
+        return {};
+      }
+      if (cover_socket->default_value != nullptr) {
+        static_cast<bNodeSocketValueFloat *>(cover_socket->default_value)->value = 1.0f;
+      }
+      grid_.place_extra(*cover_source);
+    }
+    bke::node_add_link(
+        tree, *cover_source, *cover_socket, *group.group_output, *coverage_out);
+  }
+
   /* The blend over Below. Normal combines two tangent-space maps rather than interpolating their
    * encoded values, which would flatten the relief; everything else uses the channel's blend. A
    * Height record whose effective mode is not Inherit takes the delta-space chain instead of a
@@ -3849,6 +3906,13 @@ RowResult PaintLayersTreeBuilder::build_row(const MaterialPaintLayer &layer,
   if (result.below == nullptr || result.result == nullptr) {
     return {};
   }
+  if (coverage_iface != nullptr) {
+    result.coverage_factor = bke::node_find_socket(
+        *group.instance, SOCK_OUT, UString::from_ptr_noinline(coverage_iface->identifier));
+    if (result.coverage_factor == nullptr) {
+      return {};
+    }
+  }
   if (isolated) {
     result.below_coverage = bke::node_find_socket(
         *group.instance, SOCK_IN, UString::from_ptr_noinline(below_coverage_iface->identifier));
@@ -3929,6 +3993,12 @@ RowResult PaintLayersTreeBuilder::row_link_reused(const MaterialPaintLayer &laye
     result.below_coverage = instance_input("Below Coverage", "NodeSocketFloat", true);
     result.result_coverage = instance_input("Result Coverage", "NodeSocketFloat", false);
     if (result.below_coverage == nullptr || result.result_coverage == nullptr) {
+      return {};
+    }
+  }
+  if (channel_tracks_coverage(channel)) {
+    result.coverage_factor = instance_input("Coverage", "NodeSocketFloat", false);
+    if (result.coverage_factor == nullptr) {
       return {};
     }
   }

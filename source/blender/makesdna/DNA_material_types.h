@@ -163,6 +163,14 @@ enum eMaterialPaintLayersFlag : short {
    * load (see #BKE_paint_layers_source_cache_validate).
    */
   MA_PAINT_LAYERS_SOURCE_STALE = 1 << 11,
+  /**
+   * The paint-mode alpha checker is live on this material's generated graph: the coverage checker is
+   * mixed over the Principled so the 3D Viewport reads uncovered pixels as "no data" while painting.
+   * Set on the mode entry and cleared on the mode exit, so it never reaches a render. Runtime only:
+   * the file reader drops it and closes the chain's gate, so a file saved while painting does not
+   * load back with the checker on. A memfile undo keeps it, so Ctrl+Z keeps the display aid.
+   */
+  MA_PAINT_LAYERS_ALPHA_CHECKER = 1 << 12,
 };
 ENUM_OPERATORS(eMaterialPaintLayersFlag)
 

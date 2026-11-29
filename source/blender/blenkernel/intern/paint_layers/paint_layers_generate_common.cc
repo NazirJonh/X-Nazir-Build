@@ -38,6 +38,7 @@
 #include "BKE_node_tree_update.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_material_composite.hh"
 #include "BKE_paint_material_resolve.hh"
 
 #include "paint_layers_intern.hh"
@@ -1000,6 +1001,16 @@ void input_link_restore(Material &ma,
   }
   bke::node_remove_socket_links(*ma.nodetree, input);
   bke::node_add_link(*ma.nodetree, from_node, from_socket, input_node, input);
+}
+
+bool channel_tracks_coverage(const int channel)
+{
+  if (channel < 0 || channel >= PAINT_MATERIAL_CHANNEL_NUM) {
+    return false;
+  }
+  /* Normal has no content alpha of its own: its whiteout blend leaves the fourth component
+   * untouched, so a separate coverage chain is what lets the alpha checker read its map holes. */
+  return BKE_paint_material_channel_tracks_coverage(eMaterialPaintChannel(channel));
 }
 
 bNodeSocket *instance_output_find(bNodeTree &tree, bNode &instance, const char *result_name)

@@ -975,6 +975,36 @@ TEST_F(PaintLayersDescription, value_setters_write_and_tag)
       BKE_paint_layers_channel_set_value(*ma, layer, PAINT_MATERIAL_CHANNEL_ROUGHNESS, value));
 }
 
+TEST_F(PaintLayersDescription, any_row_enabled_reads_visibility_through_folders)
+{
+  Material *ma = BKE_material_add(bmain, "AnyRowMat");
+  /* An empty stack covers nothing. */
+  EXPECT_FALSE(BKE_paint_layers_any_row_enabled(*ma));
+
+  MaterialPaintLayer *row = BKE_paint_layers_add(*ma, "Row", nullptr, PaintLayerPlace::Above);
+  ASSERT_NE(row, nullptr);
+  EXPECT_TRUE(BKE_paint_layers_any_row_enabled(*ma));
+
+  /* A hidden row, and one at zero opacity, covers nothing either. */
+  ASSERT_TRUE(BKE_paint_layers_set_enabled(*ma, row, false));
+  EXPECT_FALSE(BKE_paint_layers_any_row_enabled(*ma));
+  ASSERT_TRUE(BKE_paint_layers_set_enabled(*ma, row, true));
+  ASSERT_TRUE(BKE_paint_layers_set_opacity(*ma, row, 0.0f));
+  EXPECT_FALSE(BKE_paint_layers_any_row_enabled(*ma));
+  ASSERT_TRUE(BKE_paint_layers_set_opacity(*ma, row, 1.0f));
+
+  /* A folder hides what it holds when it is disabled, and the row still hides itself. */
+  MaterialPaintLayer *rows[1] = {row};
+  MaterialPaintLayer *folder = BKE_paint_layers_group(*ma, Span<MaterialPaintLayer *>(rows, 1));
+  ASSERT_NE(folder, nullptr);
+  EXPECT_TRUE(BKE_paint_layers_any_row_enabled(*ma));
+  ASSERT_TRUE(BKE_paint_layers_set_enabled(*ma, folder, false));
+  EXPECT_FALSE(BKE_paint_layers_any_row_enabled(*ma));
+  ASSERT_TRUE(BKE_paint_layers_set_enabled(*ma, folder, true));
+  ASSERT_TRUE(BKE_paint_layers_set_enabled(*ma, row, false));
+  EXPECT_FALSE(BKE_paint_layers_any_row_enabled(*ma));
+}
+
 TEST_F(PaintLayersDescription, active_set_moves_the_cursor_without_marking_the_stack)
 {
   Material *ma = BKE_material_add(bmain, "ActiveMat");

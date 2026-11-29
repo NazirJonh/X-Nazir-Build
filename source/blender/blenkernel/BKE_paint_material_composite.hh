@@ -750,10 +750,19 @@ struct PaintMaterialCompositeRowParams : PaintMaterialCompositeConstant {
   /**
    * Whether the row's fourth component is its content alpha, raised by each correction by the over
    * model (`a = a + f * (1 - a)`), rather than the coverage it blends by. The Normal channel keeps
-   * the colour's own, and the generated graph tracks the same quantity (see
+   * the colour's own; its blend-independent coverage is accumulated beside it (see
+   * #BKE_paint_material_channel_tracks_coverage). The generated graph tracks the same quantity (see
    * #BKE_paint_material_channel_tracks_content_alpha).
    */
   bool tracks_content_alpha = false;
+  /**
+   * Whether the row's factor is also the channel's blend-independent coverage, accumulated as
+   * `a' = a + f * (1 - a)` whatever the row's blend does with the fourth component. True for the
+   * Normal channel, whose whiteout blend (and its Replace Mix) says nothing about coverage. The
+   * display composites and the 2D GPU preview read it; the generated graph exposes it as
+   * `Result Coverage <channel>`.
+   */
+  bool tracks_coverage = false;
   /**
    * An adjustment (#eMaterialPaintLayerFilter, or 0 for none): the row has no colour of its own, its
    * colour is this filter applied to the stack below it, and it is laid over that stack by the
@@ -1256,6 +1265,15 @@ struct PaintMaterialCompositeLayer : PaintMaterialCompositeRowParams {
  * colour chain's own, which a Mix lerps and an isolating folder's divide drops.
  */
 bool BKE_paint_material_channel_tracks_content_alpha(eMaterialPaintChannel channel);
+
+/**
+ * Whether \a channel publishes a blend-independent coverage: how much of the canvas its rows lay,
+ * `coverage += factor * (1 - coverage)`, whatever the channel's own blend does with the fourth
+ * component. Normal needs it because its whiteout blend leaves the alpha model untouched; the
+ * generated graph exposes it as `Result Coverage Normal`, and the display composites accumulate it
+ * into the fourth component so the transparency checker reads a normal map's holes.
+ */
+bool BKE_paint_material_channel_tracks_coverage(eMaterialPaintChannel channel);
 
 /**
  * The match a map-driven mask coverage operator lays from one sampled texel.

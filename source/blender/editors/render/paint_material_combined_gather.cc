@@ -737,6 +737,12 @@ ImBuf *combined_preview_ensure(Main &bmain,
    * rebuild. */
   uint64_t inputs_hash = get_default_hash(width, height, inputs.emission_strength);
 
+  /* A layered stack with no enabled row covers nothing. The Alpha channel is neutralised before its
+   * hash is taken (see the channel loop), so the Combined preview reads as uncovered instead of as
+   * opaque black. */
+  const bool alpha_covers_nothing = BKE_paint_layers_is_layered(ma) &&
+                                    !BKE_paint_layers_any_row_enabled(ma);
+
   for (const int channel_index : IndexRange(int64_t(combined_shading_channels.size()))) {
     const eMaterialPaintChannel channel = combined_shading_channels[channel_index];
     CombinedChannelInput &input = inputs.channels[int(channel)];
@@ -886,6 +892,18 @@ ImBuf *combined_preview_ensure(Main &bmain,
     }
 
     /* 5. Default: #inputs.channels was pre-filled with it above. */
+
+    /* A layered stack with no enabled row covers nothing: the Alpha channel would otherwise keep
+     * its neutral one (the opacity authored on top of the coverage), and the Combined preview would
+     * read as opaque black. Zeroing it here is display-only -- the maps are untouched -- and lets
+     * the editor draw its transparency checker through the whole canvas. */
+    if (alpha_covers_nothing && channel == PAINT_MATERIAL_CHANNEL_ALPHA) {
+      input.ibuf = nullptr;
+      input.constant = float4(0.0f);
+      input.is_srgb = false;
+      source = CombinedChannelSource::Constant;
+      source_detail = 0;
+    }
 
     inputs_hash = get_default_hash(
         inputs_hash, int(channel), int(source), source_detail, input.constant, int(input.is_srgb));
@@ -1774,7 +1792,27 @@ bool combined_preview_gpu_update(const Material &ma,
     const eMaterialPaintChannel channel = combined_shading_channels[i];
     float4 init_color = BKE_paint_material_combined_default_value(channel);
     if (has_stack[i]) {
-      BKE_paint_layers_channel_bottom_color(channel, &init_color.x);
+      /* The accumulator's fourth component is the channel's coverage, exactly as the CPU display
+       * composite starts: the bottom colour is a value the rows fade towards, not something they
+       * laid. Without this a scalar channel's accumulator stays opaque everywhere and the 2D
+       * transparency checker never shows through a hole. The map/bake composite keeps the plain
+       * bottom (see #BKE_paint_layers_channel_display_bottom_color). */
+      BKE_paint_layers_channel_display_bottom_color(channel, &init_color.x);
+    }
+    else if (wanted_channel >= 0 && i == wanted_channel &&
+             (BKE_paint_material_channel_tracks_content_alpha(channel) ||
+              BKE_paint_material_channel_tracks_coverage(channel)))
+    {
+      /* The channel pass has no stack at all: that is "nothing there" everywhere, exactly as the
+       * 3D checker reads a channel with no generated result. */
+      init_color.w = 0.0f;
+    }
+    /* The same display-only rule the CPU inputs carry: a layered stack with no enabled row covers
+     * nothing, so its Alpha starts at zero and the transparency checker shows through. */
+    if (channel == PAINT_MATERIAL_CHANNEL_ALPHA && BKE_paint_layers_is_layered(ma) &&
+        !BKE_paint_layers_any_row_enabled(ma))
+    {
+      init_color = float4(0.0f);
     }
     /* Seeds the accumulator: with no opacity the layer below changes nothing. */
     screen.dest = accum[i];

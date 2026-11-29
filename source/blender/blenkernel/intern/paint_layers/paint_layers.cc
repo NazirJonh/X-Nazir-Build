@@ -327,6 +327,32 @@ static const MaterialPaintLayer *paint_layers_parent_read(const Material &ma,
   return parent;
 }
 
+bool BKE_paint_layers_any_row_enabled(const Material &ma)
+{
+  bool any = false;
+  BKE_paint_layers_foreach(
+      ma,
+      [&](const MaterialPaintLayer &layer, const MaterialPaintLayer *parent) -> bool {
+        /* A row only takes part when it is enabled and visible in its own right and every folder
+         * above it is too: a disabled folder, or one at opacity zero, hides what it holds. */
+        if ((layer.flag & MA_PAINT_LAYER_ENABLED) == 0 || layer.opacity <= 0.0f ||
+            BKE_paint_layers_is_folder(layer))
+        {
+          return true;
+        }
+        for (const MaterialPaintLayer *up = parent; up != nullptr;
+             up = paint_layers_parent_read(ma, *up))
+        {
+          if ((up->flag & MA_PAINT_LAYER_ENABLED) == 0 || up->opacity <= 0.0f) {
+            return true;
+          }
+        }
+        any = true;
+        return false;
+      });
+  return any;
+}
+
 /**
  * The const read behind the owner lookups: the stack row whose corrections (\a row with
  * #MA_PAINT_LAYER_ROLE_EFFECT) or mask items (#MA_PAINT_LAYER_ROLE_MASK_ITEM) hold \a row. Any
@@ -5710,6 +5736,10 @@ void BKE_paint_layers_channel_bottom_color(const eMaterialPaintChannel channel, 
       r_color[0] = r_color[1] = r_color[2] = 1.0f;
       break;
     case PAINT_MATERIAL_CHANNEL_BASE_COLOR:
+      /* The bottom is a map value: an export or a bake keeps it opaque, so an uncovered texel is
+       * the neutral black a row fades towards. The display paths start the fourth component at
+       * nothing covered instead (see #BKE_paint_layers_channel_display_bottom_color). */
+      break;
     case PAINT_MATERIAL_CHANNEL_METALLIC:
     case PAINT_MATERIAL_CHANNEL_CUSTOM:
     case PAINT_MATERIAL_CHANNEL_EMISSION:
@@ -5720,6 +5750,20 @@ void BKE_paint_layers_channel_bottom_color(const eMaterialPaintChannel channel, 
     case PAINT_MATERIAL_CHANNEL_SHEEN:
     case PAINT_MATERIAL_CHANNEL_ANISOTROPIC:
       break;
+  }
+}
+
+void BKE_paint_layers_channel_display_bottom_color(const eMaterialPaintChannel channel,
+                                                   float r_color[4])
+{
+  BKE_paint_layers_channel_bottom_color(channel, r_color);
+  /* The display's fourth component is the channel's coverage, not the bottom colour's alpha: the
+   * stack has laid nothing until a row covers a texel. Normal tracks no content alpha but publishes
+   * a blend-independent coverage, which the display composites accumulate in that component too. */
+  if (BKE_paint_material_channel_tracks_content_alpha(channel) ||
+      BKE_paint_material_channel_tracks_coverage(channel))
+  {
+    r_color[3] = 0.0f;
   }
 }
 

@@ -64,6 +64,7 @@
 #include "BKE_image_paint_selection.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_lib_query.hh"
+#include "BKE_library.hh"
 #include "BKE_main.hh"
 #include "BKE_material.hh"
 #include "BKE_mesh.hh"
@@ -527,6 +528,12 @@ static void material_paint_layers_blend_read(BlendDataReader *reader, Material &
       ~(MA_PAINT_LAYERS_BAKE_STALE | MA_PAINT_LAYERS_BAKE_CANCELLED |
         MA_PAINT_LAYERS_BAKE_SCHEDULED | MA_PAINT_LAYERS_PREVIEW_WANTED |
         MA_PAINT_LAYERS_VALUES_ONLY | MA_PAINT_LAYERS_RAMP_ONLY | MA_PAINT_LAYERS_SOURCE_STALE);
+  if (!BLO_read_data_is_undo(reader)) {
+    /* The paint-mode alpha checker belongs to the live mode, not to the material: a file saved
+     * while painting must not bring the checker back as a render-time effect. An undo keeps it, so
+     * Ctrl+Z in the middle of a stroke does not drop the display aid. */
+    material.paint_layers_flag &= ~MA_PAINT_LAYERS_ALPHA_CHECKER;
+  }
   BLO_read_struct_list(reader, MaterialPaintLayer, &material.paint_layers);
   for (MaterialPaintLayer &layer : material.paint_layers) {
     material_paint_layer_blend_read(reader, layer);
@@ -798,6 +805,22 @@ static void material_blend_read_data(BlendDataReader *reader, ID *id)
 }
 
 /**
+ * The alpha checker's Value node lives in the material's tree, which is only linked by the time
+ * this runs. A material whose live mode state was dropped above keeps the saved node value, so
+ * close the gate here: the chain stays, the display does not.
+ */
+static void material_blend_read_after_liblink(BlendLibReader * /*reader*/, ID *id)
+{
+  Material *ma = id_cast<Material *>(id);
+  /* A linked material's tree belongs to its library: never rewrite it for a display aid. An
+   * override's tree is a local copy and is safe to close (the gate is the correct render state);
+   * a local material is the one that saved the chain. */
+  if (ID_IS_EDITABLE(&ma->id) && !BKE_paint_layers_alpha_checker_get(*ma)) {
+    BKE_paint_layers_alpha_checker_disarm(*ma);
+  }
+}
+
+/**
  * Carry the bake runtime across a memfile undo. A changed material is read back as a new ID whose
  * runtime entry is empty, while the global map it replaced survived undo under an unchanged
  * `session_uid`; handing the entry to the new ID keeps the subscriptions of its baked rows, so
@@ -843,7 +866,7 @@ IDTypeInfo IDType_ID_MA = {
 
     .blend_write = material_blend_write,
     .blend_read_data = material_blend_read_data,
-    .blend_read_after_liblink = nullptr,
+    .blend_read_after_liblink = material_blend_read_after_liblink,
 
     .blend_read_undo_preserve = material_undo_preserve,
 

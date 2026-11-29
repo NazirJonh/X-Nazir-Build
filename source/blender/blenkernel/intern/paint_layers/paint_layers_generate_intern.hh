@@ -77,6 +77,29 @@ inline constexpr const char *INSTANCE_OWNER_PROP = "pbr_paint_layers_instance";
  */
 inline constexpr const char *VIEW_PASS_MIX_PROP = "pbr_paint_view_pass_mix";
 inline constexpr const char *VIEW_PASS_EMISSION_PROP = "pbr_paint_view_pass_emission";
+/**
+ * On the nodes the paint-mode alpha checker installs in the material's embedded tree: the Mix Shader
+ * that overlays it, the checker texture, its coordinate source, the Emission that carries it, and
+ * the Value that turns the whole chain on for the duration of the mode. Marks, like the view pass's,
+ * so a user's own nodes are never mistaken for them.
+ */
+inline constexpr const char *VIEW_PASS_CHECKER_MIX_PROP = "pbr_paint_checker_mix";
+inline constexpr const char *VIEW_PASS_CHECKER_TEX_PROP = "pbr_paint_checker_tex";
+inline constexpr const char *VIEW_PASS_CHECKER_COORD_PROP = "pbr_paint_checker_coord";
+inline constexpr const char *VIEW_PASS_CHECKER_EMIT_PROP = "pbr_paint_checker_emission";
+inline constexpr const char *VIEW_PASS_CHECKER_ENABLE_PROP = "pbr_paint_checker_enable";
+/**
+ * Markers of the first checker shape (a Separate Color and a Multiply), kept so a file saved by an
+ * earlier build of this branch has its leftovers removed when the chain is rebuilt. Unreleased, so
+ * no migration is needed beyond dropping those nodes; they are never created again.
+ */
+inline constexpr const char *VIEW_PASS_CHECKER_SEP_BASE_PROP = "pbr_paint_checker_sep_base";
+inline constexpr const char *VIEW_PASS_CHECKER_SEP_ALPHA_PROP = "pbr_paint_checker_sep_alpha";
+inline constexpr const char *VIEW_PASS_CHECKER_MUL_PROP = "pbr_paint_checker_mul";
+inline constexpr const char *VIEW_PASS_CHECKER_INV_PROP = "pbr_paint_checker_inv";
+inline constexpr const char *VIEW_PASS_CHECKER_GATE_PROP = "pbr_paint_checker_gate";
+inline constexpr const char *VIEW_PASS_CHECKER_FORCE_PROP = "pbr_paint_checker_force";
+inline constexpr const char *VIEW_PASS_CHECKER_MAX_PROP = "pbr_paint_checker_max";
 /** On a layer's own node group: the marker of the layer it holds. The tree also carries
  * #TREE_OWNER_PROP of the material, so a copy never adopts the source's groups. */
 inline constexpr const char *TREE_LAYER_PROP = "pbr_paint_layers_layer_tree";
@@ -428,6 +451,14 @@ bNodeSocket *instance_input_find(bNodeTree &tree, bNode &instance, const char *n
 bNodeSocket *principled_channel_socket(Material &ma, int channel);
 bNodeSocket *socket_in(bNode &node, const char *name);
 bNodeSocket *socket_out(bNode &node, StringRefNull name);
+
+/**
+ * Whether \a channel publishes a blend-independent coverage output: `coverage += factor * (1 -
+ * coverage)` per row, laid by rows regardless of how the channel's own blend treats the fourth
+ * component. Normal is the first such channel; it tracks no content alpha and its whiteout blend
+ * leaves the alpha model untouched.
+ */
+bool channel_tracks_coverage(int channel);
 
 /** The four floats a chain's bottom value is carried in, read off a node socket's default. The
  * wiring's adoption takes a graph's value this way (#source_input_default_set). */

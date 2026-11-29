@@ -521,7 +521,10 @@ bool BKE_paint_material_combined_eval(const CombinedInputs &inputs,
           out[0] = lit.x;
           out[1] = lit.y;
           out[2] = lit.z;
-          out[3] = alpha;
+          /* The stack's coverage is the base colour's own alpha; the Alpha channel is the opacity
+           * authored on top of it. Their product is what the editor shows through the transparency
+           * checker, so a hole in a map reads as uncovered rather than as opaque black. */
+          out[3] = alpha * std::clamp(base.w, 0.0f, 1.0f);
         }
       }
     });

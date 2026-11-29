@@ -84,6 +84,12 @@ enum eMaterialPaintLayerSource : int8_t;
  */
 bool BKE_paint_layers_is_layered(const Material &ma);
 
+/**
+ * Whether any leaf row of \a ma's stack is enabled. A stack with none covers nothing, which is what
+ * the display checker reads as "no data here".
+ */
+bool BKE_paint_layers_any_row_enabled(const Material &ma);
+
 /** A description edit: whatever is derived from the description is stale until it is rebuilt. */
 void BKE_paint_layers_tag_edited(Material &ma);
 
@@ -4006,6 +4012,18 @@ bool BKE_paint_layers_normal_replace(const MaterialPaintLayer &layer);
  * table, or a partially covered row would fade towards different values in each of them.
  */
 void BKE_paint_layers_channel_bottom_color(eMaterialPaintChannel channel, float r_color[4]);
+
+/**
+ * As #BKE_paint_layers_channel_bottom_color, but with the RGBA a *display* composite starts from:
+ * the fourth component is the channel's coverage, zero until a row covers a texel, for the channels
+ * that track a content alpha or a blend-independent coverage (Normal). The RGB is unchanged, and the
+ * map/bake paths keep the plain bottom (see #BKE_paint_layers_channel_bottom_color).
+ *
+ * Only a viewer that shows the transparency checker reads this; a bake or an export must not start
+ * from a transparent bottom, or its uncovered texels would differ from what the material renders.
+ */
+void BKE_paint_layers_channel_display_bottom_color(eMaterialPaintChannel channel,
+                                                   float r_color[4]);
 
 /**
  * Append every image a layered material of \a bmain holds a map in -- a row's, a correction's or a

@@ -1272,6 +1272,26 @@ class PaintLayersGraphEvalTest : public bke::BlenderGTestBase {
     return add_image(name, 4, rgba);
   }
 
+  /**
+   * Rewrite the byte pixels of a generated \a image after something changed its colorspace.
+   * Assigning an image to a channel can move it to Non-Color, which regenerates a generated
+   * image's buffer from its blank colour and discards what #add_solid_image wrote.
+   */
+  void set_solid_image(
+      Image *image, const uchar r, const uchar g, const uchar b, const uchar a)
+  {
+    const uchar rgba[4] = {r, g, b, a};
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+    uchar *pixels = ibuf->byte_data_for_write();
+    for (const int64_t i : IndexRange(int64_t(ibuf->x) * ibuf->y)) {
+      for (const int c : IndexRange(4)) {
+        pixels[i * 4 + c] = rgba[c];
+      }
+    }
+    BKE_image_release_ibuf(image, ibuf, lock);
+  }
+
   /** A solid 4x4 float data image, stored premultiplied: \a rgb is the straight value and is
    * multiplied by \a a on the way in, the association a float map holds (see
    * #composite_decode_tile). Height is the channel such a map belongs to. */
@@ -1419,7 +1439,10 @@ class PaintLayersGraphEvalTest : public bke::BlenderGTestBase {
     }
     Vector<float> linear(int64_t(width) * height * 4);
     float bottom[4];
-    BKE_paint_layers_channel_bottom_color(channel, bottom);
+    /* The CPU reference starts where the display composite does: the fourth component is the
+     * channel's coverage, zero until a row covers a texel (Normal included, through its
+     * blend-independent coverage). The map/bake path keeps the plain bottom instead. */
+    BKE_paint_layers_channel_display_bottom_color(channel, bottom);
     EXPECT_TRUE(BKE_paint_material_composite_eval_images_linear(
         layers,
         PaintMaterialCompositeLinearTarget::frame(linear, width),

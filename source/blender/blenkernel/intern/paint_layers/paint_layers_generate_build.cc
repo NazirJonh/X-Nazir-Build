@@ -2113,10 +2113,45 @@ bool PaintLayersTreeBuilder::result_interface_create()
       result_outputs_.add(channel, socket);
     }
   }
+  /* The content alpha rides next to the colour as a float, the same amount the colour's fourth
+   * component carries: what the paint-mode alpha checker reads as the channel's coverage. A channel
+   * that tracks none (Normal) gets no output and so no checker. */
+  for (const int channel : wired_channels_) {
+    if (!BKE_paint_material_channel_tracks_content_alpha(eMaterialPaintChannel(channel))) {
+      continue;
+    }
+    const MaterialPaintChannelInfo &info = BKE_paint_material_channel_info(
+        eMaterialPaintChannel(channel));
+    char result_name[64];
+    SNPRINTF(result_name, "Result Content Alpha %s", info.ui_name);
+    bNodeTreeInterfaceSocket *socket = interface.add_socket(
+        result_name, "", "NodeSocketFloat", NODE_INTERFACE_SOCKET_OUTPUT, nullptr);
+    if (socket != nullptr) {
+      result_alpha_outputs_.add(channel, socket);
+    }
+  }
+  /* A blend-independent coverage, for the channels that publish one (Normal). It is what the alpha
+   * checker reads where the channel's own blend leaves the fourth component alone. */
+  for (const int channel : wired_channels_) {
+    if (!channel_tracks_coverage(channel)) {
+      continue;
+    }
+    const MaterialPaintChannelInfo &info = BKE_paint_material_channel_info(
+        eMaterialPaintChannel(channel));
+    char result_name[64];
+    SNPRINTF(result_name, "Result Coverage %s", info.ui_name);
+    bNodeTreeInterfaceSocket *socket = interface.add_socket(
+        result_name, "", "NodeSocketFloat", NODE_INTERFACE_SOCKET_OUTPUT, nullptr);
+    if (socket != nullptr) {
+      result_coverage_outputs_.add(channel, socket);
+    }
+  }
   /* The active row's mask, exposed next to the channels for the viewport's Mask pass. It is linked
    * after the channels (the active row's group may be built by any of them). */
   mask_output_ = interface.add_socket(
       "Result Mask", "", "NodeSocketColor", NODE_INTERFACE_SOCKET_OUTPUT, nullptr);
+  mask_coverage_output_ = interface.add_socket(
+      "Result Mask Coverage", "", "NodeSocketFloat", NODE_INTERFACE_SOCKET_OUTPUT, nullptr);
   if (!source_inputs_.is_empty()) {
     group_input_ = bke::node_add_node(nullptr, tree_, "NodeGroupInput"_ustr);
     if (group_input_ == nullptr) {
@@ -2173,8 +2208,9 @@ NodeOutput PaintLayersTreeBuilder::channel_bottom_add(const int channel, const f
   }
   /* The bottom of every chain is a constant rather than the first layer's own map: a chain that
    * started at a bare image would have no Mix node of its own, and the layer's opacity could not
-   * be applied at all. The shared channel table is what the CPU composite starts from too, so a
-   * partially covered row fades towards the same colour on both sides. */
+   * be applied at all. The RGBA is the display bottom, the same the CPU display composite starts
+   * from, so a partially covered row fades towards the same colour on both sides and an uncovered
+   * texel starts as "nothing laid" for the alpha checker. */
   bNode *bottom_node = bke::node_add_static_node(nullptr, tree_, SH_NODE_RGB);
   if (bottom_node == nullptr) {
     return {};
@@ -2186,7 +2222,7 @@ NodeOutput PaintLayersTreeBuilder::channel_bottom_add(const int channel, const f
     return {};
   }
   float bottom_color[4];
-  BKE_paint_layers_channel_bottom_color(eMaterialPaintChannel(channel), bottom_color);
+  BKE_paint_layers_channel_display_bottom_color(eMaterialPaintChannel(channel), bottom_color);
   if (bNodeSocketValueRGBA *value = static_cast<bNodeSocketValueRGBA *>(bottom_out->default_value))
   {
     copy_v4_v4(value->value, bottom_color);
@@ -2199,7 +2235,22 @@ ChainEnd PaintLayersTreeBuilder::channel_chain_build(const int channel,
                                                      const float location_y,
                                                      float &location_x)
 {
-  return this->list_build(ma_.paint_layers, below, channel, location_y, location_x, false);
+  ChainEnd start = below;
+  /* A coverage chain starts at nothing covered. The root accumulates each row's factor into it;
+   * an isolating folder below it receives the same running value through its Below Coverage. */
+  if (channel_tracks_coverage(channel) && start.coverage.socket == nullptr) {
+    bNode *zero = bke::node_add_static_node(nullptr, tree_, SH_NODE_VALUE);
+    bNodeSocket *zero_out = (zero != nullptr) ? socket_out(*zero, "Value") : nullptr;
+    if (zero != nullptr && zero_out != nullptr) {
+      if (zero_out->default_value != nullptr) {
+        static_cast<bNodeSocketValueFloat *>(zero_out->default_value)->value = 0.0f;
+      }
+      zero->location[0] = 0.0f;
+      zero->location[1] = location_y - 480.0f;
+      start.coverage = {zero, zero_out};
+    }
+  }
+  return this->list_build(ma_.paint_layers, start, channel, location_y, location_x, false);
 }
 
 /**
@@ -2543,9 +2594,26 @@ ChainEnd PaintLayersTreeBuilder::list_build(const ListBaseT<MaterialPaintLayer> 
           tree_, *folder_alpha.node, *folder_alpha.socket, *row.instance, *row.folder_alpha);
     }
     end.color = {row.instance, row.result};
-    end.coverage = (isolated && row.result_coverage != nullptr) ?
-                       NodeOutput{row.instance, row.result_coverage} :
-                       NodeOutput{};
+    if (isolated && row.result_coverage != nullptr) {
+      /* The folder's own coverage already includes what is below it and the folder's factor. */
+      end.coverage = {row.instance, row.result_coverage};
+    }
+    else if (end.coverage.socket != nullptr && row.coverage_factor != nullptr) {
+      /* `a' = a + f * (1 - a)`: the row's factor raised into the coverage so far. The Mix node
+       * keeps the chain independent of how the channel's own blend treats the fourth component. */
+      bNode *cover = mix_float_node_add(tree_);
+      bNodeSocket *cover_a = (cover != nullptr) ? socket_in(*cover, "A_Float") : nullptr;
+      bNodeSocket *cover_b = (cover != nullptr) ? socket_in(*cover, "B_Float") : nullptr;
+      bNodeSocket *cover_fac = (cover != nullptr) ? socket_in(*cover, "Factor_Float") : nullptr;
+      bNodeSocket *cover_out = (cover != nullptr) ? socket_out(*cover, "Result_Float") : nullptr;
+      if (cover_a != nullptr && cover_b != nullptr && cover_fac != nullptr && cover_out != nullptr) {
+        static_cast<bNodeSocketValueFloat *>(cover_b->default_value)->value = 1.0f;
+        bke::node_add_link(tree_, *end.coverage.node, *end.coverage.socket, *cover, *cover_a);
+        bke::node_add_link(
+            tree_, *row.instance, *row.coverage_factor, *cover, *cover_fac);
+        end.coverage = {cover, cover_out};
+      }
+    }
     end.alpha = (row.result_alpha != nullptr) ? NodeOutput{row.instance, row.result_alpha} :
                                                 NodeOutput{};
     location_x += 180.0f;
@@ -2633,16 +2701,18 @@ void PaintLayersTreeBuilder::build()
     float location_x = 180.0f;
     ChainEnd start;
     start.color = bottom;
-    /* The content alpha starts from the channel's bottom alpha, as the CPU composite does. */
+    /* The content alpha is the channel's coverage and starts empty, as the CPU display composite
+     * does: the bottom colour is a value, not something the stack has laid. */
     if (BKE_paint_material_channel_tracks_content_alpha(eMaterialPaintChannel(channel))) {
       bNode *alpha_bottom = bke::node_add_static_node(nullptr, tree_, SH_NODE_VALUE);
       bNodeSocket *alpha_out = (alpha_bottom != nullptr) ? socket_out(*alpha_bottom, "Value") :
                                                           nullptr;
       if (alpha_out != nullptr) {
-        float bottom_color[4];
-        BKE_paint_layers_channel_bottom_color(eMaterialPaintChannel(channel), bottom_color);
+        /* The content alpha starts at nothing covered, whatever neutral value the channel's RGB
+         * fades towards. This is the coverage the alpha checker reads: a stack with no row, or a
+         * hole in a map, must read as uncovered rather than as the bottom colour being data. */
         if (alpha_out->default_value != nullptr) {
-          static_cast<bNodeSocketValueFloat *>(alpha_out->default_value)->value = bottom_color[3];
+          static_cast<bNodeSocketValueFloat *>(alpha_out->default_value)->value = 0.0f;
         }
         alpha_bottom->location[0] = 0.0f;
         alpha_bottom->location[1] = location_y - 120.0f;
@@ -2674,6 +2744,51 @@ void PaintLayersTreeBuilder::build()
         bke::node_remove_node(nullptr, tree_, *compose, true, false);
       }
     }
+    /* The coverage the paint-mode alpha checker reads, beside the colour. An empty stack keeps the
+     * socket's zero, which is what "nothing covered" means. */
+    if (bNodeTreeInterfaceSocket *const *alpha_iface = result_alpha_outputs_.lookup_ptr(channel)) {
+      if ((*alpha_iface)->identifier != nullptr) {
+        bNodeSocket *alpha_socket = bke::node_find_socket(
+            *group_output_, SOCK_IN, UString::from_ptr_noinline((*alpha_iface)->identifier));
+        if (alpha_socket != nullptr) {
+          if (bNodeSocketValueFloat *value = static_cast<bNodeSocketValueFloat *>(
+                  alpha_socket->default_value))
+          {
+            value->value = 0.0f;
+          }
+          if (chain_end.alpha.node != nullptr && chain_end.alpha.socket != nullptr) {
+            bke::node_add_link(tree_,
+                               *chain_end.alpha.node,
+                               *chain_end.alpha.socket,
+                               *group_output_,
+                               *alpha_socket);
+          }
+        }
+      }
+    }
+    /* The blend-independent coverage (Normal), beside the colour and its content alpha. */
+    if (bNodeTreeInterfaceSocket *const *coverage_iface =
+            result_coverage_outputs_.lookup_ptr(channel))
+    {
+      if ((*coverage_iface)->identifier != nullptr) {
+        bNodeSocket *coverage_socket = bke::node_find_socket(
+            *group_output_, SOCK_IN, UString::from_ptr_noinline((*coverage_iface)->identifier));
+        if (coverage_socket != nullptr) {
+          if (bNodeSocketValueFloat *value = static_cast<bNodeSocketValueFloat *>(
+                  coverage_socket->default_value))
+          {
+            value->value = 0.0f;
+          }
+          if (chain_end.coverage.node != nullptr && chain_end.coverage.socket != nullptr) {
+            bke::node_add_link(tree_,
+                               *chain_end.coverage.node,
+                               *chain_end.coverage.socket,
+                               *group_output_,
+                               *coverage_socket);
+          }
+        }
+      }
+    }
     bke::node_add_link(tree_, *end.node, *end.socket, *group_output_, *result_socket);
     location_y += 240.0f;
   }
@@ -2691,6 +2806,12 @@ void PaintLayersTreeBuilder::root_mask_output_link()
   if (out == nullptr) {
     return;
   }
+  bNodeSocket *coverage_out =
+      (mask_coverage_output_ != nullptr && mask_coverage_output_->identifier != nullptr) ?
+          bke::node_find_socket(*group_output_,
+                                SOCK_IN,
+                                UString::from_ptr_noinline(mask_coverage_output_->identifier)) :
+          nullptr;
   for (const auto item : layer_groups_.items()) {
     if (!BLI_uuid_equal(item.key->marker, ma_.active_layer_marker)) {
       continue;
@@ -2702,6 +2823,14 @@ void PaintLayersTreeBuilder::root_mask_output_link()
     bNodeSocket *mask_out = instance_output_find(*group->tree, *group->instance, "Mask");
     if (mask_out != nullptr) {
       bke::node_add_link(tree_, *group->instance, *mask_out, *group_output_, *out);
+    }
+    if (coverage_out != nullptr) {
+      bNodeSocket *mask_coverage = instance_output_find(
+          *group->tree, *group->instance, "Mask Coverage");
+      if (mask_coverage != nullptr) {
+        bke::node_add_link(
+            tree_, *group->instance, *mask_coverage, *group_output_, *coverage_out);
+      }
     }
     return;
   }

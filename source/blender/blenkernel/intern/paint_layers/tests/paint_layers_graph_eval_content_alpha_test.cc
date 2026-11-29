@@ -88,6 +88,29 @@ TEST_F(PaintLayersContentAlphaTest, a_blend_other_than_mix_keeps_the_alpha_below
   EXPECT_NEAR(graph_pixel(kColor).a, 1.0f, 2e-3f);
 }
 
+TEST_F(PaintLayersContentAlphaTest, a_normal_row_lays_blend_independent_coverage)
+{
+  /* Normal's whiteout blend leaves the fourth component alone on the GPU and in the generated
+   * chain, so the CPU display composite accumulates the row's factor as coverage beside the
+   * encoded normal. A single row at half opacity over a half-transparent map covers a quarter. */
+  Image *image = add_solid_image("Normal", 128, 128, 255, 128);
+  MaterialPaintLayer *row = add_layer("Normal", image, PAINT_MATERIAL_CHANNEL_NORMAL);
+  /* Assigning the channel moved the image to Non-Color, which regenerates a generated image's
+   * buffer from its blank colour; write the intended pixels back once the channel owns it. */
+  set_solid_image(image, 128, 128, 255, 128);
+  ASSERT_TRUE(BKE_paint_layers_set_opacity(*ma, row, 0.5f));
+
+  const RGBA cpu = cpu_pixel(PAINT_MATERIAL_CHANNEL_NORMAL);
+  EXPECT_NEAR(cpu.a, 0.5f * (128.0f / 255.0f), 2e-3f);
+
+  /* Replace blends the encoded normals with a plain Mix; the coverage is still the row's factor,
+   * not that Mix's fourth component. */
+  ASSERT_TRUE(BKE_paint_layers_channel_blend_set(
+      *ma, *row, PAINT_MATERIAL_CHANNEL_NORMAL, MA_PAINT_LAYER_BLEND_NORMAL_REPLACE));
+  const RGBA replace = cpu_pixel(PAINT_MATERIAL_CHANNEL_NORMAL);
+  EXPECT_NEAR(replace.a, cpu.a, 2e-3f);
+}
+
 TEST_F(PaintLayersContentAlphaTest, a_correction_raises_the_alpha_by_the_over_model)
 {
   add_layer("Bottom", add_solid_image("Bottom", 200, 100, 50, 255));

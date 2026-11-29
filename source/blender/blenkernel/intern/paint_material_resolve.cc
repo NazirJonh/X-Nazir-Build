@@ -130,12 +130,17 @@ const bNode *BKE_paint_material_principled_find(const Material &ma,
   }
 
   const bNodeSocket *source = resolve_source_socket(*surface, r_group_path);
-  if (source != nullptr && source->owner_node().type_legacy == SH_NODE_MIX_SHADER &&
-      BKE_paint_layers_is_view_pass_mix(source->owner_node()))
+  /* The viewport pass preview mixes an Emission over the Principled, and the paint-mode alpha
+   * checker mixes a checker over that preview. The material behind them is still that Principled:
+   * painting into it must keep resolving the channels, so follow the first shader input of each
+   * display Mix rather than reporting the preview as an ambiguous shader. The hop bound is the
+   * malformed-tree guard the socket walk already uses. */
+  int display_hops = 0;
+  while (source != nullptr && display_hops++ < 8 &&
+         source->owner_node().type_legacy == SH_NODE_MIX_SHADER &&
+         (BKE_paint_layers_is_view_pass_mix(source->owner_node()) ||
+          BKE_paint_layers_is_alpha_checker_mix(source->owner_node())))
   {
-    /* The viewport pass preview mixes an Emission over the Principled. The material behind it is
-     * still that Principled: painting into it must keep resolving the channels, so follow the
-     * first shader input rather than reporting the preview as an ambiguous shader. */
     const bNodeSocket *first_shader = nullptr;
     for (const bNodeSocket &input : source->owner_node().inputs) {
       if (input.type == SOCK_SHADER) {
@@ -143,12 +148,11 @@ const bNode *BKE_paint_material_principled_find(const Material &ma,
         break;
       }
     }
-    if (first_shader != nullptr) {
-      source = resolve_source_socket(*first_shader, r_group_path);
-    }
-    else {
+    if (first_shader == nullptr) {
       source = nullptr;
+      break;
     }
+    source = resolve_source_socket(*first_shader, r_group_path);
   }
   if (source == nullptr || source->owner_node().type_legacy != SH_NODE_BSDF_PRINCIPLED) {
     /* A Mix/Add Shader has no single Principled to read: picking one of its branches would give

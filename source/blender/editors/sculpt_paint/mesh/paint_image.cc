@@ -16,6 +16,7 @@
 
 #include "MEM_guardedalloc.h"
 
+#include "BLI_index_range.hh"
 #include "BLI_listbase.h"
 #include "BLI_math_color.h"
 #include "BLI_math_vector.hh"
@@ -46,6 +47,8 @@
 #include "BKE_mesh.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_object.hh"
+#include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_generate.hh"
 #include "BKE_paint_layers_target.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_types.hh"
@@ -788,6 +791,15 @@ void ED_object_texture_paint_mode_enter_ex(Main &bmain,
 
   ob.mode |= OB_MODE_TEXTURE_PAINT;
 
+  /* Texture Paint shows the same layered material preview as Sculpt Mode, so the alpha checker is
+   * armed for every layered slot here too and retired on exit below. */
+  for (const int slot : IndexRange(1, ob.totcol)) {
+    Material *ma = BKE_object_material_get(&ob, slot);
+    if (ma != nullptr && BKE_paint_layers_is_layered(*ma) && ID_IS_EDITABLE(&ma->id)) {
+      BKE_paint_layers_alpha_checker_set(&bmain, *ma, true);
+    }
+  }
+
   BKE_paint_init(&bmain, &scene, PaintMode::Texture3D);
 
   BKE_paint_brushes_validate(&bmain, &scene, &imapaint.paint);
@@ -826,6 +838,14 @@ void ED_object_texture_paint_mode_enter(bContext *C)
 void ED_object_texture_paint_mode_exit_ex(Main &bmain, Scene &scene, Object &ob)
 {
   ob.mode &= ~OB_MODE_TEXTURE_PAINT;
+
+  /* The checker is a painting aid: it must never outlive the mode. */
+  for (const int slot : IndexRange(1, ob.totcol)) {
+    Material *ma = BKE_object_material_get(&ob, slot);
+    if (ma != nullptr && BKE_paint_layers_is_layered(*ma) && ID_IS_EDITABLE(&ma->id)) {
+      BKE_paint_layers_alpha_checker_set(&bmain, *ma, false);
+    }
+  }
 
   if (U.glreslimit != 0) {
     BKE_image_free_all_gputextures(&bmain);

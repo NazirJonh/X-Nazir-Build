@@ -12,7 +12,6 @@
 
 #include "BKE_paint_layers_generate.hh"
 
-#include <cstdio>
 #include <iterator>
 #include <utility>
 
@@ -776,6 +775,12 @@ bool BKE_paint_layers_is_view_pass_mix(const bNode &node)
          prop_int_get(node.prop, VIEW_PASS_MIX_PROP, 0) != 0;
 }
 
+bool BKE_paint_layers_is_alpha_checker_mix(const bNode &node)
+{
+  return node.type_legacy == SH_NODE_MIX_SHADER &&
+         prop_int_get(node.prop, VIEW_PASS_CHECKER_MIX_PROP, 0) != 0;
+}
+
 /** The active row of \a ma, or null. */
 static MaterialPaintLayer *view_pass_active_layer(const Material &ma)
 {
@@ -1032,11 +1037,29 @@ static bool view_pass_mask_root_link(Main *bmain, Material &ma, bool *r_changed)
   if (mask_out == nullptr || root_output == nullptr || root_out == nullptr) {
     return false;
   }
-  if (viewer_socket_linked_to(root, *root_out, *mask_out)) {
+  bool changed = false;
+  if (!viewer_socket_linked_to(root, *root_out, *mask_out)) {
+    bke::node_remove_socket_links(root, *root_out);
+    bke::node_add_link(root, *instance, *mask_out, *root_output, *root_out);
+    changed = true;
+  }
+  /* The mask's coverage follows the same active row: the checker reads its alpha holes. */
+  bNodeSocket *coverage_out = tree_group_output_socket_find(root, "Result Mask Coverage");
+  bNodeSocket *coverage_mask = (group != nullptr) ? instance_output_find(
+                                                        *group, *instance, "Mask Coverage") :
+                                                    nullptr;
+  if (coverage_out != nullptr && coverage_mask != nullptr &&
+      !viewer_socket_linked_to(root, *coverage_out, *coverage_mask))
+  {
+    root.ensure_topology_cache();
+    bNode &coverage_node = coverage_out->owner_node();
+    bke::node_remove_socket_links(root, *coverage_out);
+    bke::node_add_link(root, *instance, *coverage_mask, coverage_node, *coverage_out);
+    changed = true;
+  }
+  if (!changed) {
     return true;
   }
-  bke::node_remove_socket_links(root, *root_out);
-  bke::node_add_link(root, *instance, *mask_out, *root_output, *root_out);
   BKE_ntree_update_tag_all(&root);
   if (bmain != nullptr) {
     BKE_ntree_update_after_single_tree_change(*bmain, root);
@@ -1046,6 +1069,318 @@ static bool view_pass_mask_root_link(Main *bmain, Material &ma, bool *r_changed)
     *r_changed = true;
   }
   return true;
+}
+
+/** Find the marked node \a prop_key of \a type_legacy, or create and mark it. */
+static bNode *marked_node_ensure(Material &ma,
+                                 const char *prop_key,
+                                 const int type_legacy,
+                                 bool &r_changed)
+{
+  bNode *node = viewer_node_find(ma, prop_key, type_legacy);
+  if (node != nullptr) {
+    return node;
+  }
+  node = bke::node_add_static_node(nullptr, *ma.nodetree, type_legacy);
+  if (node == nullptr) {
+    return nullptr;
+  }
+  prop_int_set(node->prop, prop_key, 1);
+  r_changed = true;
+  return node;
+}
+
+/** Write \a value into a float socket's default, reporting whether it moved. */
+static bool socket_float_set(bNodeSocket *socket, const float value)
+{
+  if (socket == nullptr || socket->default_value == nullptr) {
+    return false;
+  }
+  bNodeSocketValueFloat *storage = static_cast<bNodeSocketValueFloat *>(socket->default_value);
+  if (storage->value == value) {
+    return false;
+  }
+  storage->value = value;
+  return true;
+}
+
+/** Write a grey into a colour socket's default, reporting whether it moved. */
+static bool socket_color_grey_set(bNodeSocket *socket, const float value)
+{
+  if (socket == nullptr || socket->default_value == nullptr) {
+    return false;
+  }
+  bNodeSocketValueRGBA *storage = static_cast<bNodeSocketValueRGBA *>(socket->default_value);
+  if (storage->value[0] == value && storage->value[1] == value && storage->value[2] == value) {
+    return false;
+  }
+  storage->value[0] = storage->value[1] = storage->value[2] = value;
+  storage->value[3] = 1.0f;
+  return true;
+}
+
+/** Link \a from_socket into \a to_socket when it is not already the source, and nothing else is. */
+static bool socket_link_ensure(bNodeTree &tree,
+                               bNode &from_node,
+                               bNodeSocket &from_socket,
+                               bNode &to_node,
+                               bNodeSocket &to_socket)
+{
+  for (const bNodeLink &link : tree.links) {
+    if (link.tosock == &to_socket && link.fromsock == &from_socket &&
+        link.fromnode == &from_node)
+    {
+      return false;
+    }
+  }
+  bke::node_remove_socket_links(tree, to_socket);
+  bke::node_add_link(tree, from_node, from_socket, to_node, to_socket);
+  return true;
+}
+
+/** The generated group's coverage output for \a channel, or null when the channel exposes none. */
+static bNodeSocket *view_pass_coverage_find(const Material &ma, bNode &instance, const int channel)
+{
+  if (ma.paint_layers_tree == nullptr || channel < 0 || channel >= PAINT_MATERIAL_CHANNEL_NUM) {
+    return nullptr;
+  }
+  const MaterialPaintChannelInfo &info = BKE_paint_material_channel_info(
+      eMaterialPaintChannel(channel));
+  char name[64];
+  /* A blend-independent coverage wins where the channel publishes one: Normal's whiteout blend
+   * leaves content alpha alone, so its content alpha is not coverage. */
+  if (channel_tracks_coverage(channel)) {
+    SNPRINTF(name, "Result Coverage %s", info.ui_name);
+    if (bNodeSocket *coverage = instance_output_find(*ma.paint_layers_tree, instance, name)) {
+      return coverage;
+    }
+  }
+  if (!BKE_paint_material_channel_tracks_content_alpha(eMaterialPaintChannel(channel))) {
+    return nullptr;
+  }
+  SNPRINTF(name, "Result Content Alpha %s", info.ui_name);
+  return instance_output_find(*ma.paint_layers_tree, instance, name);
+}
+
+/**
+ * Route the Material Output's Surface away from \a checker_mix, back to whatever feeds the Mix's
+ * first shader input. Called before the checker chain is removed or bypassed: without it the
+ * Surface would stay linked to a node that is about to go (or to a half-built chain whose gate was
+ * closed), and the material would render black outside the paint mode.
+ *
+ * Returns true when the Surface moved.
+ */
+static bool alpha_checker_surface_bypass(Material &ma, bNode &checker_mix)
+{
+  if (ma.nodetree == nullptr) {
+    return false;
+  }
+  bNodeTree &tree = *ma.nodetree;
+  bNode *output = ntreeShaderOutputNode(&tree, SHD_OUTPUT_ALL);
+  bNodeSocket *surface = (output != nullptr) ? socket_in(*output, "Surface") : nullptr;
+  bNodeSocket *checker_out = socket_out(checker_mix, "Shader");
+  if (surface == nullptr || checker_out == nullptr) {
+    return false;
+  }
+  /* Move only our own chain: the checker must be the Surface's single source. A Surface the user
+   * routed, or one with several links, is their graph and is left alone. */
+  int surface_links = 0;
+  bool checker_feeds_surface = false;
+  for (const bNodeLink &link : tree.links) {
+    if (link.tosock != surface) {
+      continue;
+    }
+    surface_links++;
+    if (link.fromsock == checker_out && link.fromnode == &checker_mix) {
+      checker_feeds_surface = true;
+    }
+  }
+  if (!checker_feeds_surface || surface_links != 1) {
+    return false;
+  }
+
+  /* The checker Mix's first shader input is the display branch it was laid over: the viewer Mix
+   * for a channel pass, the Principled for Combined. That is what the Surface must show again. */
+  bNode *source_node = nullptr;
+  bNodeSocket *source_socket = nullptr;
+  for (bNodeSocket &input : checker_mix.inputs) {
+    if (input.type != SOCK_SHADER) {
+      continue;
+    }
+    for (const bNodeLink &link : tree.links) {
+      if (link.tosock == &input) {
+        source_node = link.fromnode;
+        source_socket = link.fromsock;
+        break;
+      }
+    }
+    break;
+  }
+
+  if (source_node == nullptr) {
+    /* A half-built chain may have left the Mix's first input unlinked: the material's own surface
+     * is still the Principled, and that is what must not render black. */
+    for (bNode &node : tree.nodes) {
+      if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+        source_node = &node;
+        source_socket = socket_out(node, "BSDF");
+        break;
+      }
+    }
+  }
+
+  bke::node_remove_socket_links(tree, *surface);
+  if (source_node != nullptr && source_socket != nullptr) {
+    bke::node_add_link(tree, *source_node, *source_socket, *output, *surface);
+  }
+  return true;
+}
+
+/**
+ * The paint-mode alpha checker: a checker under whatever the viewer shows wherever the stack
+ * leaves the canvas uncovered, so an empty or partly transparent channel reads as "no data"
+ * instead of as black.
+ *
+ * The chain sits after the viewer Mix, so it covers the material's own shading and every channel
+ * pass alike. \a coverage is the selected channel's content alpha (its "Result Content Alpha");
+ * \a coverage_when_missing is what the factor reads when the channel exposes none (1 = fully
+ * covered, no checker; 0 = nothing there, checker everywhere). One Value socket gates the whole
+ * chain and is the only thing that moves when the paint mode is entered or left. Returns the
+ * shader socket to feed the Material Output, or null when the chain could not be built.
+ */
+static bNodeSocket *view_pass_alpha_checker_sync(Material &ma,
+                                                 bNode *instance,
+                                                 bNode &viewer_mix,
+                                                 bNodeSocket &viewer_out,
+                                                 bNodeSocket *coverage,
+                                                 const float coverage_when_missing,
+                                                 bool &r_changed)
+{
+  if (ma.nodetree == nullptr) {
+    return nullptr;
+  }
+  bNodeTree &tree = *ma.nodetree;
+
+  /* The first implementation read the Base Color result's alpha through a Separate Color node,
+   * which has no Alpha output in a shader tree. Its marked nodes are still in saved materials;
+   * drop them so the chain has one shape. */
+  Vector<bNode *> stale;
+  for (bNode &node : tree.nodes) {
+    if (prop_int_get(node.prop, VIEW_PASS_CHECKER_SEP_BASE_PROP, 0) != 0 ||
+        prop_int_get(node.prop, VIEW_PASS_CHECKER_SEP_ALPHA_PROP, 0) != 0 ||
+        prop_int_get(node.prop, VIEW_PASS_CHECKER_MUL_PROP, 0) != 0)
+    {
+      stale.append(&node);
+    }
+  }
+  for (bNode *node : stale) {
+    bke::node_remove_node(nullptr, tree, *node, true, false);
+    r_changed = true;
+  }
+
+  bNode *mix = marked_node_ensure(ma, VIEW_PASS_CHECKER_MIX_PROP, SH_NODE_MIX_SHADER, r_changed);
+  bNode *tex = marked_node_ensure(ma, VIEW_PASS_CHECKER_TEX_PROP, SH_NODE_TEX_CHECKER, r_changed);
+  bNode *coord = marked_node_ensure(
+      ma, VIEW_PASS_CHECKER_COORD_PROP, SH_NODE_TEX_COORD, r_changed);
+  bNode *emit = marked_node_ensure(ma, VIEW_PASS_CHECKER_EMIT_PROP, SH_NODE_EMISSION, r_changed);
+  bNode *enable = marked_node_ensure(ma, VIEW_PASS_CHECKER_ENABLE_PROP, SH_NODE_VALUE, r_changed);
+  bNode *inv = marked_node_ensure(ma, VIEW_PASS_CHECKER_INV_PROP, SH_NODE_MATH, r_changed);
+  bNode *gate = marked_node_ensure(ma, VIEW_PASS_CHECKER_GATE_PROP, SH_NODE_MATH, r_changed);
+  bNode *force = marked_node_ensure(ma, VIEW_PASS_CHECKER_FORCE_PROP, SH_NODE_VALUE, r_changed);
+  bNode *forced = marked_node_ensure(ma, VIEW_PASS_CHECKER_MAX_PROP, SH_NODE_MATH, r_changed);
+  if (mix == nullptr || tex == nullptr || coord == nullptr || emit == nullptr ||
+      enable == nullptr || inv == nullptr || gate == nullptr || force == nullptr ||
+      forced == nullptr)
+  {
+    return nullptr;
+  }
+
+  STRNCPY_UTF8(mix->label, "Paint Alpha Checker");
+  STRNCPY_UTF8(tex->label, "Paint Alpha Checker Texture");
+  STRNCPY_UTF8(emit->label, "Paint Alpha Checker Emission");
+  STRNCPY_UTF8(enable->label, "Paint Alpha Checker Enable");
+  STRNCPY_UTF8(force->label, "Paint Alpha Checker Force");
+  inv->custom1 = NODE_MATH_SUBTRACT;
+  gate->custom1 = NODE_MATH_MULTIPLY;
+  forced->custom1 = NODE_MATH_MAXIMUM;
+
+  /* The checker's look: the same two greys the transparency checker uses elsewhere, on the object
+   * so the cells stay put while the view rotates. */
+  bNodeSocket *tex_vector = socket_in(*tex, "Vector");
+  bNodeSocket *tex_color1 = socket_in(*tex, "Color1");
+  bNodeSocket *tex_color2 = socket_in(*tex, "Color2");
+  bNodeSocket *tex_scale = socket_in(*tex, "Scale");
+  bNodeSocket *tex_color = socket_out(*tex, "Color");
+  bNodeSocket *coord_generated = socket_out(*coord, "Generated");
+  bNodeSocket *emit_color = socket_in(*emit, "Color");
+  bNodeSocket *emit_strength = socket_in(*emit, "Strength");
+  bNodeSocket *emit_out = socket_out(*emit, "Emission");
+  if (tex_vector == nullptr || tex_color1 == nullptr || tex_color2 == nullptr ||
+      tex_scale == nullptr || tex_color == nullptr || coord_generated == nullptr ||
+      emit_color == nullptr || emit_strength == nullptr || emit_out == nullptr)
+  {
+    return nullptr;
+  }
+  r_changed = socket_float_set(tex_scale, 32.0f) || r_changed;
+  r_changed = socket_color_grey_set(tex_color1, 0.13f) || r_changed;
+  r_changed = socket_color_grey_set(tex_color2, 0.35f) || r_changed;
+  r_changed = socket_float_set(emit_strength, 1.0f) || r_changed;
+  r_changed = socket_link_ensure(tree, *coord, *coord_generated, *tex, *tex_vector) || r_changed;
+  r_changed = socket_link_ensure(tree, *tex, *tex_color, *emit, *emit_color) || r_changed;
+
+  /* Coverage: 1 - content alpha, raised to one when the stack has no enabled row, times the mode
+   * gate. A channel that exposes no coverage reads as fully covered, so it cannot introduce a
+   * checker by itself -- except where the empty canvas should show through. */
+  bNodeSocket *inv_a = socket_in(*inv, "Value");
+  bNodeSocket *inv_b = socket_in(*inv, "Value_001");
+  bNodeSocket *inv_out = socket_out(*inv, "Value");
+  bNodeSocket *gate_a = socket_in(*gate, "Value");
+  bNodeSocket *gate_b = socket_in(*gate, "Value_001");
+  bNodeSocket *gate_out = socket_out(*gate, "Value");
+  bNodeSocket *enable_out = socket_out(*enable, "Value");
+  bNodeSocket *force_out = socket_out(*force, "Value");
+  bNodeSocket *forced_a = socket_in(*forced, "Value");
+  bNodeSocket *forced_b = socket_in(*forced, "Value_001");
+  bNodeSocket *forced_out = socket_out(*forced, "Value");
+  bNodeSocket *mix_fac = socket_in(*mix, "Fac");
+  bNodeSocket *mix_viewer = socket_in(*mix, "Shader");
+  bNodeSocket *mix_checker = socket_in(*mix, "Shader_001");
+  bNodeSocket *mix_out = socket_out(*mix, "Shader");
+  if (inv_a == nullptr || inv_b == nullptr || inv_out == nullptr || gate_a == nullptr ||
+      gate_b == nullptr || gate_out == nullptr || enable_out == nullptr || force_out == nullptr ||
+      forced_a == nullptr || forced_b == nullptr || forced_out == nullptr ||
+      mix_fac == nullptr || mix_viewer == nullptr || mix_checker == nullptr || mix_out == nullptr)
+  {
+    return nullptr;
+  }
+
+  const bool any_enabled = BKE_paint_layers_any_row_enabled(ma);
+  r_changed = socket_float_set(inv_a, 1.0f) || r_changed;
+  if (coverage != nullptr && instance != nullptr) {
+    r_changed = socket_link_ensure(tree, *instance, *coverage, *inv, *inv_b) || r_changed;
+  }
+  else {
+    bke::node_remove_socket_links(tree, *inv_b);
+    r_changed = socket_float_set(inv_b, coverage_when_missing) || r_changed;
+  }
+  r_changed = socket_link_ensure(tree, *inv, *inv_out, *forced, *forced_a) || r_changed;
+  /* A stack with no enabled row shows the checker over everything, which reads as "nothing here
+   * yet" even before the generated coverage has been rebuilt. */
+  r_changed = socket_float_set(force_out, any_enabled ? 0.0f : 1.0f) || r_changed;
+  r_changed = socket_link_ensure(tree, *force, *force_out, *forced, *forced_b) || r_changed;
+  r_changed = socket_link_ensure(tree, *forced, *forced_out, *gate, *gate_a) || r_changed;
+  r_changed = socket_link_ensure(tree, *enable, *enable_out, *gate, *gate_b) || r_changed;
+  r_changed = socket_link_ensure(tree, *gate, *gate_out, *mix, *mix_fac) || r_changed;
+  r_changed = socket_link_ensure(tree, viewer_mix, viewer_out, *mix, *mix_viewer) || r_changed;
+  r_changed = socket_link_ensure(tree, *emit, *emit_out, *mix, *mix_checker) || r_changed;
+
+  /* The one value the mode transition moves. */
+  r_changed = socket_float_set(
+                  enable_out,
+                  (ma.paint_layers_flag & MA_PAINT_LAYERS_ALPHA_CHECKER) != 0 ? 1.0f : 0.0f) ||
+              r_changed;
+
+  return mix_out;
 }
 
 bool BKE_paint_layers_view_pass_sync(Main *bmain, Material &ma)
@@ -1068,8 +1403,20 @@ bool BKE_paint_layers_view_pass_sync(Main *bmain, Material &ma)
   }
 
   bNode *mix = viewer_node_find(ma, VIEW_PASS_MIX_PROP, SH_NODE_MIX_SHADER);
-  if (pass == PAINT_LAYER_PASS_COMBINED) {
-    if (mix != nullptr && viewer_mix_factor_set(*ma.nodetree, *mix, 0.0f)) {
+  const bool checker_wanted = (ma.paint_layers_flag & MA_PAINT_LAYERS_ALPHA_CHECKER) != 0;
+  if (pass == PAINT_LAYER_PASS_COMBINED && !checker_wanted) {
+    bool changed = mix != nullptr && viewer_mix_factor_set(*ma.nodetree, *mix, 0.0f);
+    /* The checker stays in the tree after the mode leaves; this value is what hides it, so the
+     * material renders its own surface again. */
+    if (bNode *enable = viewer_node_find(ma, VIEW_PASS_CHECKER_ENABLE_PROP, SH_NODE_VALUE)) {
+      changed = socket_float_set(socket_out(*enable, "Value"), 0.0f) || changed;
+    }
+    /* Closing the gate is enough while the chain is intact, but a half-built one would forward an
+     * unlinked shader and render black. Route the Surface back to the branch the checker covered. */
+    if (bNode *checker = viewer_node_find(ma, VIEW_PASS_CHECKER_MIX_PROP, SH_NODE_MIX_SHADER)) {
+      changed = alpha_checker_surface_bypass(ma, *checker) || changed;
+    }
+    if (changed) {
       viewer_depsgraph_tag(bmain, ma);
     }
     return true;
@@ -1082,8 +1429,16 @@ bool BKE_paint_layers_view_pass_sync(Main *bmain, Material &ma)
   /* Any failure leaves the material on its combined shading: a half-installed viewer must never
    * keep showing a pass whose channel moved. */
   const auto fail = [&]() -> bool {
-    const bool factor_changed = mix != nullptr && viewer_mix_factor_set(tree, *mix, 0.0f);
-    if (changed || factor_changed) {
+    changed = (mix != nullptr && viewer_mix_factor_set(tree, *mix, 0.0f)) || changed;
+    if (bNode *enable = viewer_node_find(ma, VIEW_PASS_CHECKER_ENABLE_PROP, SH_NODE_VALUE)) {
+      changed = socket_float_set(socket_out(*enable, "Value"), 0.0f) || changed;
+    }
+    /* The same guard as the Combined early return: never leave the Surface on our chain when the
+     * sync gives up on it. */
+    if (bNode *checker = viewer_node_find(ma, VIEW_PASS_CHECKER_MIX_PROP, SH_NODE_MIX_SHADER)) {
+      changed = alpha_checker_surface_bypass(ma, *checker) || changed;
+    }
+    if (changed) {
       viewer_depsgraph_tag(bmain, ma);
     }
     return false;
@@ -1123,6 +1478,10 @@ bool BKE_paint_layers_view_pass_sync(Main *bmain, Material &ma)
 
   int surface_links_num = 0;
   bNode *surface_from = viewer_socket_source(tree, *surface, surface_links_num);
+  /* The checker sits between the viewer Mix and the Surface once it is installed; that is still
+   * our own display chain and must not be mistaken for a user's shader. */
+  const bool surface_from_checker = surface_from != nullptr &&
+                                    BKE_paint_layers_is_alpha_checker_mix(*surface_from);
   if (mix == nullptr) {
     /* Only a material whose Surface the generator routes from a Principled gets a viewer: on a
      * hand-built shader the Mix would change what the user sees without their asking. */
@@ -1139,10 +1498,12 @@ bool BKE_paint_layers_view_pass_sync(Main *bmain, Material &ma)
     mix->location[0] = output->location[0] - 200.0f;
     mix->location[1] = output->location[1];
   }
-  else if (!(surface_links_num == 1 && surface_from == mix)) {
+  else if (!(surface_links_num == 1 && (surface_from == mix || surface_from_checker))) {
     /* The Mix is ours, but the user may have detached it. Reattach only where the Surface is free
-     * or still fed by the Principled; anything else is their graph. */
-    if (surface_links_num != 0 && !(surface_links_num == 1 && surface_from == &principled)) {
+     * or still fed by the Principled (or by our checker); anything else is their graph. */
+    if (surface_links_num != 0 && !(surface_links_num == 1 && surface_from == &principled) &&
+        !surface_from_checker)
+    {
       return fail();
     }
     changed = changed || surface_links_num != 0;
@@ -1155,15 +1516,51 @@ bool BKE_paint_layers_view_pass_sync(Main *bmain, Material &ma)
   if (mix_principled == nullptr || mix_viewer == nullptr || mix_out == nullptr) {
     return fail();
   }
-  if (!viewer_socket_linked_to(tree, *surface, *mix_out)) {
-    bke::node_remove_socket_links(tree, *surface);
-    bke::node_add_link(tree, *mix, *mix_out, *output, *surface);
-    changed = true;
+
+  bNode *instance = instance_find(ma, ma.paint_layers_owner_uid);
+  /* Combined needs no generated result: an empty stack has no instance at all, and the checker
+   * still has to read as "nothing here" over the material's own shading. */
+  if (pass != PAINT_LAYER_PASS_COMBINED &&
+      (instance == nullptr || ma.paint_layers_tree == nullptr))
+  {
+    return fail();
   }
+  /* The viewer's material input takes the Principled's own shading. The alpha checker, when it is
+   * live, is installed after this Mix (see the end of the function), so one chain covers this
+   * branch and every pass branch. */
   if (!viewer_socket_linked_to(tree, *mix_principled, *bsdf)) {
     bke::node_remove_socket_links(tree, *mix_principled);
     bke::node_add_link(tree, principled, *bsdf, *mix, *mix_principled);
     changed = true;
+  }
+
+  if (pass == PAINT_LAYER_PASS_COMBINED) {
+    /* Combined shows the material's own shading, never a generated result: the checker is the only
+     * thing ready here (the cheap no-checker case returned above). */
+    bNode *display_node = mix;
+    bNodeSocket *display_socket = mix_out;
+    bNodeSocket *coverage = (instance != nullptr) ?
+                                view_pass_coverage_find(
+                                    ma, *instance, int(PAINT_MATERIAL_CHANNEL_BASE_COLOR)) :
+                                nullptr;
+    const float coverage_when_missing = BKE_paint_layers_any_row_enabled(ma) ? 1.0f : 0.0f;
+    if (bNodeSocket *checked = view_pass_alpha_checker_sync(
+            ma, instance, *mix, *mix_out, coverage, coverage_when_missing, changed))
+    {
+      tree.ensure_topology_cache();
+      display_node = &checked->owner_node();
+      display_socket = checked;
+    }
+    if (!viewer_socket_linked_to(tree, *surface, *display_socket)) {
+      bke::node_remove_socket_links(tree, *surface);
+      bke::node_add_link(tree, *display_node, *display_socket, *output, *surface);
+      changed = true;
+    }
+    changed = viewer_mix_factor_set(tree, *mix, 0.0f) || changed;
+    if (changed) {
+      viewer_depsgraph_tag(bmain, ma);
+    }
+    return true;
   }
 
   bNode *emission = viewer_node_find(ma, VIEW_PASS_EMISSION_PROP, SH_NODE_EMISSION);
@@ -1200,10 +1597,6 @@ bool BKE_paint_layers_view_pass_sync(Main *bmain, Material &ma)
     changed = true;
   }
 
-  bNode *instance = instance_find(ma, ma.paint_layers_owner_uid);
-  if (instance == nullptr || ma.paint_layers_tree == nullptr) {
-    return fail();
-  }
   bNodeSocket *result = nullptr;
   if (pass == PAINT_LAYER_MAP_MASK) {
     /* The root's mask output has to follow the active row before the material can show it. */
@@ -1248,11 +1641,130 @@ bool BKE_paint_layers_view_pass_sync(Main *bmain, Material &ma)
     changed = true;
   }
 
+  /* The paint-mode alpha checker sits after the viewer Mix, so one chain covers every pass. Its
+   * factor is the selected channel's coverage. */
+  bNode *display_node = mix;
+  bNodeSocket *display_socket = mix_out;
+  if (checker_wanted) {
+    /* A channel no row takes part in has no result at all: that is "nothing there" everywhere, not
+     * "fully covered". Mask is never checkered, and a channel that exposes only its colour (Normal)
+     * reads as covered. */
+    float coverage_when_missing = 1.0f;
+    bNodeSocket *coverage = nullptr;
+    if (pass == PAINT_LAYER_MAP_MASK) {
+      /* The active mask's own alpha, exposed beside its colour. Its absence means the mask is a
+       * flat value (or a tree not rebuilt yet), which covers fully. */
+      coverage = instance_output_find(*ma.paint_layers_tree, *instance, "Result Mask Coverage");
+    }
+    else {
+      coverage = view_pass_coverage_find(ma, *instance, pass);
+      coverage_when_missing = (result == nullptr) ?
+                                  0.0f :
+                                  (BKE_paint_layers_any_row_enabled(ma) ? 1.0f : 0.0f);
+    }
+    if (bNodeSocket *checked = view_pass_alpha_checker_sync(
+            ma, instance, *mix, *mix_out, coverage, coverage_when_missing, changed))
+    {
+      tree.ensure_topology_cache();
+      display_node = &checked->owner_node();
+      display_socket = checked;
+    }
+  }
+  else if (bNode *enable = viewer_node_find(ma, VIEW_PASS_CHECKER_ENABLE_PROP, SH_NODE_VALUE)) {
+    changed = socket_float_set(socket_out(*enable, "Value"), 0.0f) || changed;
+  }
+  if (!viewer_socket_linked_to(tree, *surface, *display_socket)) {
+    bke::node_remove_socket_links(tree, *surface);
+    bke::node_add_link(tree, *display_node, *display_socket, *output, *surface);
+    changed = true;
+  }
+
+  /* A channel pass shows the emission branch through the viewer Mix. */
   changed = viewer_mix_factor_set(tree, *mix, 1.0f) || changed;
   if (changed) {
     viewer_depsgraph_tag(bmain, ma);
   }
   return true;
+}
+
+bool BKE_paint_layers_alpha_checker_get(const Material &ma)
+{
+  return (ma.paint_layers_flag & MA_PAINT_LAYERS_ALPHA_CHECKER) != 0;
+}
+
+void BKE_paint_layers_alpha_checker_set(Main *bmain, Material &ma, const bool enabled)
+{
+  /* The checker lives on a layered material's generated graph and its viewer chain: a plain
+   * material has nothing to cover, so arming it would only leave a flag behind. Disarming still
+   * runs, to clear a bit an earlier state left. */
+  if (enabled && !BKE_paint_layers_is_layered(ma)) {
+    return;
+  }
+  const bool was = (ma.paint_layers_flag & MA_PAINT_LAYERS_ALPHA_CHECKER) != 0;
+  if (was == enabled) {
+    /* The value node may still be stale after a copy or an undo: the sync is idempotent and keeps
+     * the tree honest. */
+    BKE_paint_layers_view_pass_sync(bmain, ma);
+    return;
+  }
+  if (enabled) {
+    ma.paint_layers_flag |= MA_PAINT_LAYERS_ALPHA_CHECKER;
+  }
+  else {
+    ma.paint_layers_flag &= ~MA_PAINT_LAYERS_ALPHA_CHECKER;
+  }
+  BKE_paint_layers_view_pass_sync(bmain, ma);
+}
+
+void BKE_paint_layers_alpha_checker_disarm(Material &ma)
+{
+  if (ma.nodetree == nullptr) {
+    return;
+  }
+  bNode *enable = viewer_node_find(ma, VIEW_PASS_CHECKER_ENABLE_PROP, SH_NODE_VALUE);
+  if (enable != nullptr) {
+    socket_float_set(socket_out(*enable, "Value"), 0.0f);
+  }
+}
+
+void BKE_paint_layers_alpha_checker_remove(Material &ma)
+{
+  ma.paint_layers_flag &= ~MA_PAINT_LAYERS_ALPHA_CHECKER;
+  if (ma.nodetree == nullptr) {
+    return;
+  }
+  bNodeTree &tree = *ma.nodetree;
+  /* Free the Surface first: the chain is about to go, and a Surface left pointing at it would
+   * render black until something else rewired it. The caller may remove the rest of the display
+   * chain afterwards, which then finds a clean, already routed Surface. */
+  if (bNode *checker_mix = viewer_node_find(ma, VIEW_PASS_CHECKER_MIX_PROP, SH_NODE_MIX_SHADER)) {
+    alpha_checker_surface_bypass(ma, *checker_mix);
+  }
+  const char *const props[] = {VIEW_PASS_CHECKER_MIX_PROP,
+                               VIEW_PASS_CHECKER_TEX_PROP,
+                               VIEW_PASS_CHECKER_COORD_PROP,
+                               VIEW_PASS_CHECKER_EMIT_PROP,
+                               VIEW_PASS_CHECKER_ENABLE_PROP,
+                               VIEW_PASS_CHECKER_SEP_BASE_PROP,
+                               VIEW_PASS_CHECKER_SEP_ALPHA_PROP,
+                               VIEW_PASS_CHECKER_MUL_PROP,
+                               VIEW_PASS_CHECKER_INV_PROP,
+                               VIEW_PASS_CHECKER_GATE_PROP,
+                               VIEW_PASS_CHECKER_FORCE_PROP,
+                               VIEW_PASS_CHECKER_MAX_PROP};
+  Vector<bNode *> checker;
+  for (bNode &node : tree.nodes) {
+    for (const char *prop : props) {
+      if (prop_int_get(node.prop, prop, 0) != 0) {
+        checker.append(&node);
+        break;
+      }
+    }
+  }
+  for (bNode *node : checker) {
+    bke::node_remove_node(nullptr, tree, *node, true, false);
+  }
+  BKE_ntree_update_tag_all(&tree);
 }
 
 /** \} */

@@ -103,6 +103,9 @@ constexpr int gpu_layer_row_store = 4096;
 constexpr int gpu_layer_row_use = 8192;
 constexpr int gpu_layer_empty_base = 16384;
 constexpr int gpu_layer_tracks_alpha = 32768;
+/* The row lays its factor as the channel's blend-independent coverage. Mirrors
+ * COMBINED_LAYER_TRACKS_COVERAGE. */
+constexpr int gpu_layer_tracks_coverage = 536870912;
 constexpr int gpu_layer_adjustment = 65536;
 /* The row reads an Anchor Point slice from a screen-space slot. Mirrors the shader. */
 constexpr int gpu_layer_slot = 524288;
@@ -148,8 +151,8 @@ static_assert((gpu_layer_mirror_v &
                 gpu_layer_repeat_u | gpu_layer_repeat_v | gpu_layer_tangent_normal |
                 gpu_layer_normal_directx | gpu_layer_mirror_u | gpu_layer_has_mask |
                 gpu_layer_row_store | gpu_layer_row_use | gpu_layer_empty_base |
-                gpu_layer_tracks_alpha | gpu_layer_adjustment | gpu_layer_slot |
-                gpu_map_nearest)) == 0,
+                gpu_layer_tracks_alpha | gpu_layer_tracks_coverage | gpu_layer_adjustment |
+                gpu_layer_slot | gpu_map_nearest)) == 0,
               "Mirror V overlaps another layer flag");
 static_assert((gpu_layer_mirror_u &
                (gpu_layer_init | gpu_layer_has_map | gpu_layer_alpha_coverage |
@@ -157,7 +160,8 @@ static_assert((gpu_layer_mirror_u &
                 gpu_layer_repeat_u | gpu_layer_repeat_v | gpu_layer_tangent_normal |
                 gpu_layer_normal_directx | gpu_layer_has_mask | gpu_layer_row_store |
                 gpu_layer_row_use | gpu_layer_empty_base | gpu_layer_tracks_alpha |
-                gpu_layer_adjustment | gpu_layer_slot | gpu_map_nearest)) == 0,
+                gpu_layer_tracks_coverage | gpu_layer_adjustment | gpu_layer_slot |
+                gpu_map_nearest)) == 0,
               "Mirror U overlaps another layer flag");
 static_assert((gpu_layer_projected &
                (gpu_layer_init | gpu_layer_has_map | gpu_layer_alpha_coverage |
@@ -165,9 +169,9 @@ static_assert((gpu_layer_projected &
                 gpu_layer_repeat_u | gpu_layer_repeat_v | gpu_layer_tangent_normal |
                 gpu_layer_normal_directx | gpu_layer_mirror_u | gpu_layer_mirror_v |
                 gpu_layer_has_mask | gpu_layer_row_store | gpu_layer_row_use |
-                gpu_layer_empty_base | gpu_layer_tracks_alpha | gpu_layer_adjustment |
-                gpu_layer_slot | gpu_map_nearest | gpu_layer_map_glossiness |
-                gpu_layer_map_glossiness_alpha | gpu_layer_map_f0 |
+                gpu_layer_empty_base | gpu_layer_tracks_alpha | gpu_layer_tracks_coverage |
+                gpu_layer_adjustment | gpu_layer_slot | gpu_map_nearest |
+                gpu_layer_map_glossiness | gpu_layer_map_glossiness_alpha | gpu_layer_map_f0 |
                 gpu_layer_map_f0_glossiness_alpha)) == 0,
               "Projected overlaps another layer flag");
 

@@ -71,6 +71,10 @@ struct RowResult {
   /** Inside a folder: the coverage accumulated below, and the one with this row laid over it. */
   bNodeSocket *below_coverage = nullptr;
   bNodeSocket *result_coverage = nullptr;
+  /** The coverage this row itself lays (its factor), for a channel that publishes one. The root
+   * chain accumulates it into the channel's coverage; a folder's factor already holds the
+   * coverage of what it contains. */
+  bNodeSocket *coverage_factor = nullptr;
   /** A folder: its contents' straight colour and coverage, the source and factor base of the row. */
   bNodeSocket *folder_color = nullptr;
   bNodeSocket *folder_coverage = nullptr;
@@ -1234,6 +1238,8 @@ class PaintLayersTreeBuilder {
   Map<const MaterialPaintLayer *, NodeOutput> mapping_clip_masks_;
   /** A row's built mask factor, so the second channel reads the nodes the first one made. */
   Map<const MaterialPaintLayer *, NodeOutput> mask_factors_;
+  /** The same row's mask coverage: how much of the canvas its mask items lay. */
+  Map<const MaterialPaintLayer *, NodeOutput> mask_coverages_;
   /** The rows whose group already exposes their mask output. */
   Set<const MaterialPaintLayer *> mask_outputs_;
   /** A row's built object-mask visibility, shared the same way. */
@@ -1247,8 +1253,17 @@ class PaintLayersTreeBuilder {
    */
   Map<const MaterialPaintLayer *, NodeOutput> height_won_;
   Map<int, bNodeTreeInterfaceSocket *> result_outputs_;
+  /**
+   * The root's float output per channel that tracks content alpha: the coverage the paint-mode
+   * alpha checker reads. Keyed by channel, next to #result_outputs_'s colour output.
+   */
+  Map<int, bNodeTreeInterfaceSocket *> result_alpha_outputs_;
+  /** The root's blend-independent coverage output per channel that publishes one (Normal). */
+  Map<int, bNodeTreeInterfaceSocket *> result_coverage_outputs_;
   /** The root's mask output, fed by the active row's group after the channels are built. */
   bNodeTreeInterfaceSocket *mask_output_ = nullptr;
+  /** The root's float mask coverage, beside #mask_output_: the active mask's own alpha. */
+  bNodeTreeInterfaceSocket *mask_coverage_output_ = nullptr;
   bNode *group_output_ = nullptr;
   /**
    * A source-graph material's chain bottoms: the interface input per channel that the wiring step

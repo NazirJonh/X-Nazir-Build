@@ -402,15 +402,18 @@ void ED_paint_object_view_pass_restore(Main &bmain, const Scene *scene, Object &
   }
   bool changed = false;
   view_pass_slot_materials_foreach(ob, [&](Material &ma) {
+    if (sculpt_users.contains(&ma)) {
+      /* Still previewed by an object that stays in the mode: leave the pass as it is, so nothing
+       * about the shared material moves while painting goes on. */
+      return;
+    }
+    /* Leaving the mode always retires the display checker, whatever the Restore option does with
+     * the pass: the checker is a painting aid and must never reach a render. */
+    BKE_paint_layers_alpha_checker_set(&bmain, ma, false);
     if (!restore) {
       /* The pass stays what it is, so a pass remembered by an earlier exit would only come back
        * stale: forget it. */
       ma.paint_layers_view_pass_prev = 0;
-      return;
-    }
-    if (sculpt_users.contains(&ma)) {
-      /* Still previewed by an object that stays in the mode: leave the pass as it is, so nothing
-       * about the shared material moves while painting goes on. */
       return;
     }
     if (BKE_paint_layers_view_pass_get(ma) == PAINT_LAYER_PASS_COMBINED) {
@@ -438,6 +441,8 @@ void ED_paint_object_view_pass_recall(Main &bmain, const Scene *scene, Object &o
   const Span<int> passes = BKE_paint_layers_view_passes();
   bool changed = false;
   view_pass_slot_materials_foreach(ob, [&](Material &ma) {
+    /* Entering the mode is what arms the display checker, whatever the pass it comes back on. */
+    BKE_paint_layers_alpha_checker_set(&bmain, ma, true);
     const int prev = ma.paint_layers_view_pass_prev;
     /* Consumed whatever the restore manages: a memory that failed once must not linger. */
     ma.paint_layers_view_pass_prev = 0;
@@ -503,6 +508,7 @@ void ED_paint_object_view_pass_align(Main &bmain, const Scene *scene, Object &ac
     }
     /* The memory is spent, the same as a recall's: the object entered the mode and took the
      * common view, so a pass parked by its own earlier exit must not resurrect over that. */
+    BKE_paint_layers_alpha_checker_set(&bmain, *ma, true);
     ma->paint_layers_view_pass_prev = 0;
     if (view_pass_apply_and_sync(bmain,
                                  *ma,

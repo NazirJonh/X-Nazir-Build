@@ -73,6 +73,9 @@
 #define COMBINED_LAYER_EMPTY_BASE 16384
 /* The fourth component of the row's colour is a content alpha the corrections raise. */
 #define COMBINED_LAYER_TRACKS_ALPHA 32768
+/* The row lays its factor as the channel's blend-independent coverage, whatever its blend does
+ * with the fourth component. Mirrors gpu_layer_tracks_coverage. */
+#define COMBINED_LAYER_TRACKS_COVERAGE 536870912
 /* An adjustment: the row's colour is the stack so far with a filter applied. */
 #define COMBINED_LAYER_ADJUSTMENT 65536
 /* The row reads an Anchor Point slice from a screen-space slot: the colour in `layer_tx`, the
@@ -2223,6 +2226,7 @@ void layer_comp([[resource_table]] LayerResources &srt,
   }
 
   float fac = clamp(srt.opacity * coverage, 0.0f, 1.0f);
+  const float coverage_below = dst.w;
   if (srt.blend == COMBINED_BLEND_NORMAL_COMBINE) {
     dst.xyz = mix(dst.xyz, normal_combine(dst.xyz, top.xyz), fac);
   }
@@ -2231,6 +2235,11 @@ void layer_comp([[resource_table]] LayerResources &srt,
   }
   else {
     dst.xyz = blend_rgb(srt.blend, dst.xyz, top.xyz, fac);
+  }
+  if ((srt.flags & COMBINED_LAYER_TRACKS_COVERAGE) != 0) {
+    /* Coverage, blend-independent: what the normal row lays, for the 2D transparency checker and
+     * the generated `Result Coverage Normal`. Combine and Replace agree. */
+    dst.w = coverage_below + fac * (1.0f - coverage_below);
   }
   imageStore(srt.accum_img, texel, dst);
 }
@@ -4018,7 +4027,10 @@ void shade_comp([[resource_table]] ShadeResources &srt,
 
   /* The half-float display texture: a specular spike must not become infinity. */
   lit = min(lit, float3(65504.0f));
-  imageStore(srt.output_img, texel, float4(lit, alpha));
+  /* The stack's coverage is the base colour's own alpha; the Alpha channel is the opacity authored
+   * on top of it. Mirrors the CPU shade pass in `paint_material_combined.cc`, clamp included. */
+  const float out_alpha = alpha * clamp(base.w, 0.0f, 1.0f);
+  imageStore(srt.output_img, texel, float4(lit, out_alpha));
 }
 
 /** \} */

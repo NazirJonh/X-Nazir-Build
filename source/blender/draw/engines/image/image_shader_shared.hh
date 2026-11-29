@@ -12,6 +12,8 @@ enum [[host_shared]] eImageDrawFlags : uint32_t {
   IMAGE_DRAW_FLAG_APPLY_ALPHA = (1 << 1),
   IMAGE_DRAW_FLAG_SHUFFLING = (1 << 2),
   IMAGE_DRAW_FLAG_DEPTH = (1 << 3),
+  /** Composite the pixels over the theme's transparency checker where their alpha is below one. */
+  IMAGE_DRAW_FLAG_ALPHA_CHECKER = (1 << 4),
 };
 #ifndef GPU_SHADER
 ENUM_OPERATORS(eImageDrawFlags)

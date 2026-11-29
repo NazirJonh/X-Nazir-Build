@@ -209,12 +209,26 @@ static void image_curve_patch_session_init_common(
   session.zoom_2d = std::max(zoomx, zoomy);
 }
 
-ImageCurvePatchSession *image_curve_patch_session_begin(bContext *C,
-                                                        ReportList *reports,
-                                                        const bke::CurvesGeometry &initial_curve,
-                                                        Brush *brush,
-                                                        const Paint *paint)
+ImageCurvePatchSession *image_curve_patch_session_begin_multi(
+    bContext *C,
+    ReportList *reports,
+    Span<bke::CurvesGeometry> uv_curves,
+    Brush *brush,
+    const Paint *paint)
 {
+  /* One patch per curve, and a patch needs at least two control points to build a ribbon -- the
+   * same rule the apply operator enforces per spline before it gets here. Checked before
+   * anything else, so a malformed argument cannot disturb a session that is already running. */
+  if (uv_curves.is_empty()) {
+    BKE_report(reports, RPT_ERROR, "Curve Patch: no curve to stamp");
+    return nullptr;
+  }
+  for (const bke::CurvesGeometry &curve : uv_curves) {
+    if (curve.points_num() < 2) {
+      BKE_report(reports, RPT_ERROR, "Curve Patch: every curve needs at least two points");
+      return nullptr;
+    }
+  }
   /* Spec §7.3 ("Determinism of replay") limits the supported brush types to baseline DRAW.
    * Anything else would force us to snapshot more state (clone offsets, smear history, fill
    * thresholds) and isn't worth carrying in Stage 5 -- the modal operator's poll will reject it
@@ -268,12 +282,17 @@ ImageCurvePatchSession *image_curve_patch_session_begin(bContext *C,
    * `unique_ptr` to guard here anyway: every failure exit is above this line, so the object cannot
    * leak between its construction and the assignment to `g_active_session` below. */
   ImageCurvePatchSession *session = MEM_new<ImageCurvePatchSession>(__func__);
-  /* The anchor path has exactly one canonical curve and one patch; the vectors stay
-   * index-parallel for the session's whole life (the 2D modal adds and removes POINTS, never
-   * patches). */
-  session->uv_curves.append(initial_curve);
-  session->doc.patches.resize(1);
-  session->ref_tiles.append_as();
+  /* One patch per curve; the three index-parallel vectors are filled right here, in one place, so
+   * their count invariant holds from the first observable moment -- and cannot be broken on the
+   * way to the registration below, which nothing past the construction above can fail. The
+   * vectors stay index-parallel for the session's whole life (the 2D modal adds and removes
+   * POINTS, never patches). */
+  session->uv_curves.reserve(uv_curves.size());
+  for (const bke::CurvesGeometry &curve : uv_curves) {
+    session->uv_curves.append(curve);
+  }
+  session->doc.patches.resize(uv_curves.size());
+  session->ref_tiles.resize(uv_curves.size());
   image_curve_patch_session_init_common(C, *session, brush, paint, sima->image);
   const float pixel_radius = BKE_brush_radius_get(paint, brush);
   session->radius_per_size = (pixel_radius / session->zoom_2d) /
@@ -281,6 +300,17 @@ ImageCurvePatchSession *image_curve_patch_session_begin(bContext *C,
 
   g_active_session = session;
   return g_active_session;
+}
+
+ImageCurvePatchSession *image_curve_patch_session_begin(bContext *C,
+                                                        ReportList *reports,
+                                                        const bke::CurvesGeometry &initial_curve,
+                                                        Brush *brush,
+                                                        const Paint *paint)
+{
+  /* The anchor stroke passes exactly one curve; the wrapper keeps that caller untouched. */
+  return image_curve_patch_session_begin_multi(
+      C, reports, Span<bke::CurvesGeometry>(&initial_curve, 1), brush, paint);
 }
 
 ImageCurvePatchSession *image_curve_patch_session_begin_layer(bContext *C,
@@ -456,12 +486,23 @@ static void curve_patch_restore_to_anchor(ImageCurvePatchSession &session)
   }
 }
 
-void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *session)
+bool image_curve_patch_session_commit(bContext *C,
+                                      ImageCurvePatchSession *session,
+                                      const char *undo_name)
 {
-  BLI_assert(session == g_active_session);
   if (session == nullptr) {
-    return;
+    return false;
   }
+  if (session != g_active_session) {
+    /* A caller holding a pointer past the session's lifetime (or to a session that never was the
+     * active one). The assert catches the broken caller in a debug build; in a release build the
+     * live session -- if any -- keeps its registration and its memory: nulling #g_active_session
+     * here would orphan it, and freeing the foreign pointer would free it behind its owner's
+     * back. */
+    BLI_assert_msg(false, "commit called for a stale session");
+    return false;
+  }
+  bool committed = false;
   /* The pixels the final re-stamp stored in the row's reference map. A row that entered cropped is
    * shrunk back to them after the session is gone -- see the crop in the epilogue below. */
   WrittenBounds written;
@@ -475,7 +516,18 @@ void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *sessi
      */
     curve_patch_restore_to_anchor(*session);
     image_curve_patch_raster_draw_final(C, *session, &written, &patch_written);
-    ED_image_undo_push_from_tile_map("Curve Patch", PaintMode::Texture2D, session->tiles);
+    /* The push only writes tiles the final stamp re-validated, so a rebuild that left nothing
+     * stampable (the curve missed the canvas and every UDIM) would push an empty history entry --
+     * skip the push and let the caller know instead, with the same skip test the raster draw
+     * applies per patch. The session below is dropped either way. */
+    const bool has_stampable_geometry = std::any_of(
+        session->doc.patches.begin(),
+        session->doc.patches.end(),
+        [](const CurvePatchItem &patch) { return !patch.geometry.spline.is_empty(); });
+    if (has_stampable_geometry) {
+      ED_image_undo_push_from_tile_map(undo_name, PaintMode::Texture2D, session->tiles);
+      committed = true;
+    }
   }
   if (session->is_layer && C != nullptr) {
     /* Write the curves back into the row's container, request the bake and push the memfile
@@ -487,6 +539,7 @@ void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *sessi
   Vector<rcti> patch_px;
   written_bounds_rects_append(patch_written, patch_px);
   image_curve_patch_session_commit_epilogue(session, written, C, patch_px);
+  return committed;
 }
 
 void image_curve_patch_session_commit_epilogue(ImageCurvePatchSession *session,

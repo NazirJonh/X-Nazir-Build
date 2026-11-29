@@ -24,6 +24,7 @@
 
 #include "BLI_math_vector_types.hh"
 #include "BLI_rect.h"
+#include "BLI_span.hh"
 #include "BLI_uuid.h"
 #include "BLI_vector.hh"
 
@@ -56,6 +57,7 @@ struct ReportList;
 struct Scene;
 struct SpaceImage;
 struct View2D;
+struct wmOperatorType;
 
 namespace ed::sculpt_paint {
 
@@ -293,8 +295,29 @@ struct ImageCurvePatchSession {
  * \{ */
 
 /**
+ * Open a session around one or more canonical UV-space curves: one patch per curve, stamped in
+ * \a uv_curves order so a later one composites over an earlier one. This is the owner of the
+ * whole setup: it validates every curve (a patch needs at least two control points), runs the
+ * same gates as the single-curve entry below (brush type, editor image, 4 channels, paint-layer
+ * stroke gate), snapshots the frozen parameters, and fills the three index-parallel vectors
+ * (#uv_curves, #CurvePatchDocument::patches, #ref_tiles) in one place, before anything can fail.
+ * No caller ever observes their count invariant broken, and nothing of the new session is left
+ * behind on a refusal -- nullptr is returned with the reason reported.
+ *
+ * Every curve of \a uv_curves must be a canonical UV curve (z = 0 everywhere; positions and
+ * handles carry UV only).
+ */
+ImageCurvePatchSession *image_curve_patch_session_begin_multi(
+    bContext *C,
+    ReportList *reports,
+    Span<bke::CurvesGeometry> uv_curves,
+    Brush *brush,
+    const Paint *paint);
+
+/**
  * Open a session around the canonical initial UV-space curve. The caller passes the locally
- * evaluated initial path on the way out of the anchor stroke. The session:
+ * evaluated initial path on the way out of the anchor stroke. Thin wrapper over
+ * #image_curve_patch_session_begin_multi with that one curve. The session:
  * - Snapshots all frozen paint parameters from `brush` and `paint`.
  * - Opens a fresh image undo transaction owned by the session (only when the slot check above
  *   succeeds).
@@ -384,11 +407,21 @@ bool image_curve_patch_session_edits_row(const Material &ma, const bUUID &row_ma
 bool image_curve_patch_session_solo(const ImageCurvePatchSession &session);
 
 /**
- * Commit: re-stamp at final quality, turn the session's captured tiles into a single undo history
- * entry, free the active paint stroke handle, crop the row to the per-patch islands the final
- * re-stamp wrote (their union when no islands were tracked), drop the session.
+ * Commit: re-stamp at final quality, turn the session's captured tiles into a single image undo
+ * history entry named \a undo_name, free the active paint stroke handle, crop the row to the
+ * per-patch islands the final re-stamp wrote (their union when no islands were tracked), drop the
+ * session. A layer session additionally writes its curves back into the row's container
+ * (#curve_patch_layer_commit_session_2d) -- that branch is picked here, never by the caller.
+ *
+ * Returns false when nothing was committed: \a session is null or stale (a caller holding a
+ * pointer past the session's lifetime -- the live session, if any, keeps its registration), or
+ * the final re-stamp produced nothing to write (the curve missed the canvas and every UDIM), in
+ * which case no empty history entry is pushed either. The session is dropped on every path; an
+ * interactive caller that does not care about the outcome can ignore the return value.
  */
-void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *session);
+bool image_curve_patch_session_commit(bContext *C,
+                                      ImageCurvePatchSession *session,
+                                      const char *undo_name = "Curve Patch");
 
 /**
  * The trailing half of #image_curve_patch_session_commit: capture the row's address and crop state
@@ -477,4 +510,18 @@ float2 image_curve_patch_editor_uv_origin(const SpaceImage *sima);
 /* \} */
 
 }  // namespace ed::sculpt_paint
+
+/* Defined in `paint_image_curve_patch_apply.cc`. */
+namespace ed::sculpt_paint::image::curve_patch::apply {
+
+/**
+ * Stamp a Curve Patch along a paint curve into the 2D image canvas in one shot, without entering
+ * the live editor -- the Paint-mode counterpart of #SCULPT_OT_curve_patch_apply. Takes the curve
+ * from the operator's `paint_curve` property or the active image-paint brush, in the Image
+ * Editor's region-pixel space (`use_3d_space == false`); the session host and its coordinate
+ * contract are the ones of this header.
+ */
+void PAINT_OT_curve_patch_apply(wmOperatorType *ot);
+
+}  // namespace ed::sculpt_paint::image::curve_patch::apply
 }  // namespace blender

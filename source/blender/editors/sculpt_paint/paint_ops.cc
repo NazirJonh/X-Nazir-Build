@@ -114,11 +114,13 @@
 #include "UI_view2d.hh"
 
 #include "paint_curve_intern.hh"
+#include "paint_curve_patch_apply.hh"
 #include "paint_curve_patch_edit_intern.hh"
 #include "paint_curve_patch_layer.hh"
 #include "paint_clone.hh"
 #include "paint_clone_mesh_source.hh"
 #include "paint_clone_source.hh"
+#include "paint_image_curve_patch.hh"
 #include "paint_image_curve_patch_edit.hh"
 #include "paint_intern.hh"
 #include "paint_layers_gradient.hh"
@@ -3755,6 +3757,7 @@ void ED_operatortypes_paint()
   WM_operatortype_append(PAINT_OT_image_paint);
   WM_operatortype_append(PAINT_OT_texture_fill);
   WM_operatortype_append(image::curve_patch::edit::PAINT_OT_image_curve_patch_edit);
+  WM_operatortype_append(image::curve_patch::apply::PAINT_OT_curve_patch_apply);
   WM_operatortype_append(image::curve_patch::edit::PAINT_OT_image_curve_patch_handle_type_set);
   WM_operatortype_append(image::curve_patch::edit::PAINT_OT_image_curve_patch_delete_point);
   WM_operatortype_append(image::curve_patch::edit::PAINT_OT_image_curve_patch_toggle_cyclic);

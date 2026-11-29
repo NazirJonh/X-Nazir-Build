@@ -737,7 +737,11 @@ void SCULPT_OT_curve_patch_apply(wmOperatorType *ot)
 
   ot->exec = curve_patch_apply_exec;
   /* Deliberately NOT `sculpt_mode_poll_view3d()`: this operator never reads a region, and
-   * requiring one would rule out the background runs it exists for. */
+   * requiring one would rule out the background runs it exists for. Deliberately NOT extended to
+   * PAINT_TEXTURE either: the stamp runs on the Sculpt-mode stack (a live SculptSession, its Paint
+   * BVH, the symmetry machinery), not on the object mesh alone -- extending the poll alone would
+   * only move the failure to a "not in Sculpt Mode" report mid-exec. The Paint-mode apply drives
+   * its own host instead: #PAINT_OT_curve_patch_apply (`paint_image_curve_patch_apply.cc`). */
   ot->poll = sculpt_mode_poll;
 
   /* `OPTYPE_UNDO` is load-bearing, not decoration: `ReliefEffect::push_position_step()` closes the

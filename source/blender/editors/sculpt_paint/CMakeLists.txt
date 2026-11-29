@@ -35,6 +35,7 @@ set(SRC
   paint_curve_geometry.cc
   paint_image_curve_patch.cc
   paint_image_curve_patch_anchor.cc
+  paint_image_curve_patch_apply.cc
   paint_image_curve_patch_raster.cc
   paint_image_curve_patch_edit.cc
   paint_curve_patch_apply.cc

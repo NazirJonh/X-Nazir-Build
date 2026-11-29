@@ -100,14 +100,14 @@ TEST_F(PaintLayersContentAlphaTest, a_normal_row_lays_blend_independent_coverage
   set_solid_image(image, 128, 128, 255, 128);
   ASSERT_TRUE(BKE_paint_layers_set_opacity(*ma, row, 0.5f));
 
-  const RGBA cpu = cpu_pixel(PAINT_MATERIAL_CHANNEL_NORMAL);
+  const RGBA cpu = cpu_pixel(PAINT_MATERIAL_CHANNEL_NORMAL, /*coverage_alpha=*/true);
   EXPECT_NEAR(cpu.a, 0.5f * (128.0f / 255.0f), 2e-3f);
 
   /* Replace blends the encoded normals with a plain Mix; the coverage is still the row's factor,
    * not that Mix's fourth component. */
   ASSERT_TRUE(BKE_paint_layers_channel_blend_set(
       *ma, *row, PAINT_MATERIAL_CHANNEL_NORMAL, MA_PAINT_LAYER_BLEND_NORMAL_REPLACE));
-  const RGBA replace = cpu_pixel(PAINT_MATERIAL_CHANNEL_NORMAL);
+  const RGBA replace = cpu_pixel(PAINT_MATERIAL_CHANNEL_NORMAL, /*coverage_alpha=*/true);
   EXPECT_NEAR(replace.a, cpu.a, 2e-3f);
 }
 

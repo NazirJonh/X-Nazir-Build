@@ -2130,8 +2130,9 @@ bool PaintLayersTreeBuilder::result_interface_create()
       result_alpha_outputs_.add(channel, socket);
     }
   }
-  /* A blend-independent coverage, for the channels that publish one (Normal). It is what the alpha
-   * checker reads where the channel's own blend leaves the fourth component alone. */
+  /* A blend-independent coverage, for every channel that publishes one. It is what the alpha
+   * checker reads: the amount the rows laid, whatever the channel's own blend does with the fourth
+   * component. */
   for (const int channel : wired_channels_) {
     if (!channel_tracks_coverage(channel)) {
       continue;
@@ -2602,6 +2603,9 @@ ChainEnd PaintLayersTreeBuilder::list_build(const ListBaseT<MaterialPaintLayer> 
       /* `a' = a + f * (1 - a)`: the row's factor raised into the coverage so far. The Mix node
        * keeps the chain independent of how the channel's own blend treats the fourth component. */
       bNode *cover = mix_float_node_add(tree_);
+      if (cover != nullptr) {
+        grid_.place_extra(*cover);
+      }
       bNodeSocket *cover_a = (cover != nullptr) ? socket_in(*cover, "A_Float") : nullptr;
       bNodeSocket *cover_b = (cover != nullptr) ? socket_in(*cover, "B_Float") : nullptr;
       bNodeSocket *cover_fac = (cover != nullptr) ? socket_in(*cover, "Factor_Float") : nullptr;
@@ -2766,7 +2770,7 @@ void PaintLayersTreeBuilder::build()
         }
       }
     }
-    /* The blend-independent coverage (Normal), beside the colour and its content alpha. */
+    /* The blend-independent coverage, beside the colour and its content alpha. */
     if (bNodeTreeInterfaceSocket *const *coverage_iface =
             result_coverage_outputs_.lookup_ptr(channel))
     {

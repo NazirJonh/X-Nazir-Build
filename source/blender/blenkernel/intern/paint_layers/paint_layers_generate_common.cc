@@ -1008,8 +1008,8 @@ bool channel_tracks_coverage(const int channel)
   if (channel < 0 || channel >= PAINT_MATERIAL_CHANNEL_NUM) {
     return false;
   }
-  /* Normal has no content alpha of its own: its whiteout blend leaves the fourth component
-   * untouched, so a separate coverage chain is what lets the alpha checker read its map holes. */
+  /* Every channel publishes a blend-independent coverage beside its colour, so the alpha checker
+   * reads what the rows laid rather than how the channel's blend treats the fourth component. */
   return BKE_paint_material_channel_tracks_coverage(eMaterialPaintChannel(channel));
 }
 

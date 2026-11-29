@@ -2872,8 +2872,6 @@ bool composite_image_layer_build(const Material &ma,
       out.enabled = true;
       out.tracks_content_alpha = BKE_paint_material_channel_tracks_content_alpha(
           eMaterialPaintChannel(channel));
-      out.tracks_coverage = BKE_paint_material_channel_tracks_coverage(
-          eMaterialPaintChannel(channel));
       /* The bake already holds the reader's corrections, mask and opacity, as a substituted row's
        * does, so none of them is described again. */
       return true;
@@ -2951,8 +2949,6 @@ bool composite_image_layer_build(const Material &ma,
       out.enabled = true;
       out.tracks_content_alpha = BKE_paint_material_channel_tracks_content_alpha(
           eMaterialPaintChannel(channel));
-      out.tracks_coverage = BKE_paint_material_channel_tracks_coverage(
-          eMaterialPaintChannel(channel));
       return true;
     }
   }
@@ -3012,8 +3008,6 @@ bool composite_image_layer_build(const Material &ma,
   }
   out.enabled = true;
   out.tracks_content_alpha = BKE_paint_material_channel_tracks_content_alpha(
-      eMaterialPaintChannel(channel));
-  out.tracks_coverage = BKE_paint_material_channel_tracks_coverage(
       eMaterialPaintChannel(channel));
   /* The corrections lay over the row's colour, in the order they were added. A correction that
    * lays nothing in this channel is not carried, as the generator builds nothing for it. A row
@@ -3187,8 +3181,6 @@ bool BKE_paint_layers_composite_image_layers(
     bottom.color_iuser = nullptr;
     bottom.is_source_cache = true;
     bottom.tracks_content_alpha = BKE_paint_material_channel_tracks_content_alpha(
-        eMaterialPaintChannel(channel));
-    bottom.tracks_coverage = BKE_paint_material_channel_tracks_coverage(
         eMaterialPaintChannel(channel));
     r_layers.append(std::move(bottom));
   }
@@ -7239,8 +7231,6 @@ bool BKE_paint_layers_corrections_row_describe(const Material &ma,
   r_row.empty_base = true;
   r_row.empty_base_size = size;
   r_row.tracks_content_alpha = BKE_paint_material_channel_tracks_content_alpha(
-      eMaterialPaintChannel(channel));
-  r_row.tracks_coverage = BKE_paint_material_channel_tracks_coverage(
       eMaterialPaintChannel(channel));
   for (const MaterialPaintLayer *effect : corrections) {
     const int64_t before = r_row.content_corrections.size();

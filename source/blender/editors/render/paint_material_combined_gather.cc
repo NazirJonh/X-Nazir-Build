@@ -1799,12 +1799,9 @@ bool combined_preview_gpu_update(const Material &ma,
        * bottom (see #BKE_paint_layers_channel_display_bottom_color). */
       BKE_paint_layers_channel_display_bottom_color(channel, &init_color.x);
     }
-    else if (wanted_channel >= 0 && i == wanted_channel &&
-             (BKE_paint_material_channel_tracks_content_alpha(channel) ||
-              BKE_paint_material_channel_tracks_coverage(channel)))
-    {
+    else if (wanted_channel >= 0) {
       /* The channel pass has no stack at all: that is "nothing there" everywhere, exactly as the
-       * 3D checker reads a channel with no generated result. */
+       * 3D checker reads a channel with no generated result. Every channel publishes a coverage. */
       init_color.w = 0.0f;
     }
     /* The same display-only rule the CPU inputs carry: a layered stack with no enabled row covers

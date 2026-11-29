@@ -45,9 +45,9 @@ TEST_F(PaintLayersGenerateTest, color_chain_builds_one_mix_over_two_maps)
 
   /* One Color channel is wired here (Base Color). The two maps are two Image Textures, each over
    * what is below through one Mix of its own, plus the two alpha-model Mix nodes of the channel
-   * (the mixed alpha and the selector). */
+   * (the mixed alpha and the selector), plus one coverage Mix per row. */
   EXPECT_EQ(count_type(*tree, SH_NODE_TEX_IMAGE), 2);
-  EXPECT_EQ(count_type(*tree, SH_NODE_MIX), 6);
+  EXPECT_EQ(count_type(*tree, SH_NODE_MIX), 8);
   EXPECT_TRUE(interface_has_socket(*tree, "Result Base Color", true));
 }
 

@@ -756,14 +756,6 @@ struct PaintMaterialCompositeRowParams : PaintMaterialCompositeConstant {
    */
   bool tracks_content_alpha = false;
   /**
-   * Whether the row's factor is also the channel's blend-independent coverage, accumulated as
-   * `a' = a + f * (1 - a)` whatever the row's blend does with the fourth component. True for the
-   * Normal channel, whose whiteout blend (and its Replace Mix) says nothing about coverage. The
-   * display composites and the 2D GPU preview read it; the generated graph exposes it as
-   * `Result Coverage <channel>`.
-   */
-  bool tracks_coverage = false;
-  /**
    * An adjustment (#eMaterialPaintLayerFilter, or 0 for none): the row has no colour of its own, its
    * colour is this filter applied to the stack below it, and it is laid over that stack by the
    * row's own blend, opacity and mask. Never inside a folder.
@@ -1269,9 +1261,9 @@ bool BKE_paint_material_channel_tracks_content_alpha(eMaterialPaintChannel chann
 /**
  * Whether \a channel publishes a blend-independent coverage: how much of the canvas its rows lay,
  * `coverage += factor * (1 - coverage)`, whatever the channel's own blend does with the fourth
- * component. Normal needs it because its whiteout blend leaves the alpha model untouched; the
- * generated graph exposes it as `Result Coverage Normal`, and the display composites accumulate it
- * into the fourth component so the transparency checker reads a normal map's holes.
+ * component. Every channel does: the generated graph exposes it as `Result Coverage <channel>`, and
+ * the display composites accumulate it into the fourth component so the transparency checker reads
+ * the map holes and the canvas the stack left uncovered.
  */
 bool BKE_paint_material_channel_tracks_coverage(eMaterialPaintChannel channel);
 
@@ -1383,6 +1375,12 @@ struct PaintMaterialCompositeStack {
    */
   float bottom_color[4] = {};
   bool has_bottom_color = false;
+  /**
+   * Whether the fourth component written by each row is the channel's coverage (`a' = a + f * (1 -
+   * a)`) rather than the colour's own alpha. The display composites set it; a bake or an export
+   * leaves it false and keeps the content alpha.
+   */
+  bool coverage_alpha = false;
 };
 
 struct PaintMaterialCompositeEvalStats {
@@ -1474,6 +1472,8 @@ struct CompositeImageLock {
  * \param eval_width, eval_height: the grid to evaluate at rather than the stack's own dimensions,
  *                                 exactly as #BKE_paint_material_composite_eval_images_linear
  *                                 reads them; zero keeps the stack's.
+ * \param coverage_alpha: write the channel's coverage into the fourth component of every row
+ *                        instead of the colour's own alpha; false keeps the content alpha.
  */
 class PaintMaterialCompositeLinearSession {
   Vector<CompositeImageLock> locks_;
@@ -1498,7 +1498,8 @@ class PaintMaterialCompositeLinearSession {
       Span<PaintMaterialCompositeImageLayer> image_layers,
       const float bottom_color[4] = nullptr,
       int eval_width = 0,
-      int eval_height = 0);
+      int eval_height = 0,
+      bool coverage_alpha = false);
 
   /**
    * Open a session over the single row \a row, at the row's own size: what
@@ -1572,6 +1573,9 @@ bool BKE_paint_material_composite_eval_linear(const PaintMaterialCompositeStack 
  *                                   grid. The low-resolution twin of a full evaluation for an
  *                                   interactive preview -- see
  *                                   #BKE_paint_material_composite_cache_ensure.
+ * \param coverage_alpha: write the channel's coverage into the fourth component of every row
+ *                        instead of the colour's own alpha. The display composites set it; a bake
+ *                        or an export leaves it false and keeps the content alpha.
  */
 bool BKE_paint_material_composite_eval_images_linear(
     Span<PaintMaterialCompositeImageLayer> image_layers,
@@ -1580,7 +1584,8 @@ bool BKE_paint_material_composite_eval_images_linear(
     PaintMaterialCompositeEvalStats *r_stats = nullptr,
     const float bottom_color[4] = nullptr,
     int eval_width = 0,
-    int eval_height = 0);
+    int eval_height = 0,
+    bool coverage_alpha = false);
 
 /**
  * Render one row to straight scene-linear colour and the coverage it lays by, both before the
@@ -1633,6 +1638,8 @@ void BKE_paint_material_composite_linear_to_byte(MutableSpan<float> linear,
  * \param eval_width, eval_height: evaluate at this grid rather than at the stack's own dimensions,
  *                                 exactly as #BKE_paint_material_composite_eval_images_linear does.
  *                                 \a composite_ibuf has to be of this size then.
+ * \param coverage_alpha: write the channel's coverage into the fourth component, exactly as
+ *                        #BKE_paint_material_composite_eval_images_linear reads it.
  *
  * \return false when the stack cannot be evaluated, which includes a \a composite_ibuf that is not
  *         a byte RGBA of the evaluated dimensions.
@@ -1644,7 +1651,8 @@ bool BKE_paint_material_composite_eval_images(
     PaintMaterialCompositeEvalStats *r_stats = nullptr,
     const float bottom_color[4] = nullptr,
     int eval_width = 0,
-    int eval_height = 0);
+    int eval_height = 0,
+    bool coverage_alpha = false);
 
 /**
  * Dimensions of the composite, taken from the bottom-most enabled layer.

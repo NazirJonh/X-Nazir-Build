@@ -1123,9 +1123,9 @@ float height_blend_step(const int height_blend,
  * place the choice is made, so the top-level stack and a folder's isolated accumulation cannot
  * pick differently for the same row.
  *
- * \param track_coverage: the row lays its factor as the channel's blend-independent coverage
- *   (`dst[3] = dst[3] + f * (1 - dst[3])`) whatever its blend does with the fourth component. The
- *   Normal channel sets it, so Replace and Combine produce the same coverage.
+ * \param coverage_alpha: overwrite the fourth component with the row's coverage `a + f * (1 - a)`
+ *                        whatever the blend wrote, so no mode accumulates it twice. The display
+ *                        passes set it; a bake reads the content alpha and leaves it false.
  */
 static void composite_row_blend(float dst[4],
                                 const float top[4],
@@ -1133,7 +1133,7 @@ static void composite_row_blend(float dst[4],
                                 const int16_t height_blend,
                                 const float height_scale,
                                 const float factor,
-                                const bool track_coverage)
+                                const bool coverage_alpha)
 {
   const float coverage_below = dst[3];
   if (height_blend != MA_PAINT_LAYER_HEIGHT_BLEND_INHERIT) {
@@ -1142,7 +1142,7 @@ static void composite_row_blend(float dst[4],
   else {
     blend_row_linear(dst, top, blend, factor);
   }
-  if (track_coverage) {
+  if (coverage_alpha) {
     const float fac = clamp_f(factor, 0.0f, 1.0f);
     dst[3] = coverage_below + fac * (1.0f - coverage_below);
   }
@@ -1855,7 +1855,7 @@ static void composite_folder_accumulate(const PaintMaterialCompositeLayer &folde
                           child.height_blend,
                           child.height_scale,
                           1.0f,
-                          /*track_coverage=*/false);
+                          /*coverage_alpha=*/false);
       const float *c = child_color.data() + i * 4;
       for (const int k : IndexRange(4)) {
         const float c_eff = c[k] + (blended[k] - c[k]) * a;
@@ -2168,7 +2168,7 @@ bool BKE_paint_material_composite_eval_linear(const PaintMaterialCompositeStack 
                               layer.height_blend,
                               layer.height_scale,
                               layer.opacity * factor_storage[i],
-                              layer.tracks_coverage);
+                              stack.coverage_alpha);
         }
         tile_layers_evaluated++;
       }
@@ -3672,12 +3672,14 @@ bool BKE_paint_material_composite_eval_images(Span<PaintMaterialCompositeImageLa
                                               PaintMaterialCompositeEvalStats *r_stats,
                                               const float bottom_color[4],
                                               const int eval_width,
-                                              const int eval_height)
+                                              const int eval_height,
+                                              const bool coverage_alpha)
 {
   Vector<CompositeImageLock> locks;
   PaintMaterialCompositeStack stack;
   bool ok = composite_stack_build_linear(image_layers, locks, stack, eval_width, eval_height) &&
             composite_ibuf_is_byte_rgba(composite_ibuf, stack.width, stack.height);
+  stack.coverage_alpha = coverage_alpha;
   /* The target is the caller's buffer and its size is part of the contract; a mismatch is caught
    * by the check above, so this only states which of the two the evaluation writes. */
   BLI_assert(!ok || (composite_ibuf != nullptr && composite_ibuf->x == stack.width &&
@@ -3747,7 +3749,8 @@ PaintMaterialCompositeLinearSession PaintMaterialCompositeLinearSession::session
     Span<PaintMaterialCompositeImageLayer> image_layers,
     const float bottom_color[4],
     const int eval_width,
-    const int eval_height)
+    const int eval_height,
+    const bool coverage_alpha)
 {
   PaintMaterialCompositeLinearSession session;
   session.gradient_items_ = composite_stack_generator_count(image_layers);
@@ -3757,6 +3760,7 @@ PaintMaterialCompositeLinearSession PaintMaterialCompositeLinearSession::session
     copy_v4_v4(session.stack_.bottom_color, bottom_color);
     session.stack_.has_bottom_color = true;
   }
+  session.stack_.coverage_alpha = coverage_alpha;
   return session;
 }
 
@@ -3836,10 +3840,11 @@ bool BKE_paint_material_composite_eval_images_linear(
     PaintMaterialCompositeEvalStats *r_stats,
     const float bottom_color[4],
     const int eval_width,
-    const int eval_height)
+    const int eval_height,
+    const bool coverage_alpha)
 {
   PaintMaterialCompositeLinearSession session = PaintMaterialCompositeLinearSession::session_open(
-      image_layers, bottom_color, eval_width, eval_height);
+      image_layers, bottom_color, eval_width, eval_height, coverage_alpha);
   return session.eval(target, region, r_stats);
 }
 
@@ -4027,9 +4032,10 @@ bool BKE_paint_material_channel_tracks_content_alpha(const eMaterialPaintChannel
 
 bool BKE_paint_material_channel_tracks_coverage(const eMaterialPaintChannel channel)
 {
-  /* Normal has no content alpha of its own; its coverage is the blend-independent amount the
-   * alpha checker needs, and the display composites carry it in the fourth component. */
-  return channel == PAINT_MATERIAL_CHANNEL_NORMAL;
+  /* Every channel publishes the blend-independent amount its rows laid: the display composites carry
+   * it in the fourth component, whatever the channel's own blend does with it, and the generated
+   * graph exposes it as `Result Coverage <channel>` for the alpha checker. */
+  return channel >= 0 && channel < PAINT_MATERIAL_CHANNEL_NUM;
 }
 
 bool BKE_paint_material_composite_stack_dimensions(
@@ -4228,8 +4234,7 @@ uint64_t BKE_paint_material_composite_stack_hash(
                             layer.constant_color[2],
                             layer.constant_color[3]);
     hash = get_default_hash(hash, layer.color_alpha_coverage, layer.is_folder);
-    hash = get_default_hash(
-        hash, layer.empty_base, layer.tracks_content_alpha, layer.tracks_coverage);
+    hash = get_default_hash(hash, layer.empty_base, layer.tracks_content_alpha);
     /* The read-time conversions are part of what the composite shows: a DirectX normal's green
      * flip and a map encoding that reads glossiness or an F0 colour into the channel both change
      * every texel, so either moving has to retire the cached composite. */
@@ -4863,7 +4868,8 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
             r_stats,
             has_bottom ? bottom_color : nullptr,
             out_width,
-            out_height);
+            out_height,
+            /*coverage_alpha=*/true);
       }
       else {
         eval_ok = BKE_paint_material_composite_eval_images(eval_layers,
@@ -4872,7 +4878,8 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
                                                            r_stats,
                                                            has_bottom ? bottom_color : nullptr,
                                                            out_width,
-                                                           out_height);
+                                                           out_height,
+                                                           /*coverage_alpha=*/true);
       }
       perf_eval.note("channel=%d region=%s gradient_items=%d gradient_samples=%lld",
                      channel,

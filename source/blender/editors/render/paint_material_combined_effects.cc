@@ -1801,9 +1801,6 @@ bool CombinedPasses::row_emit(CombinedTarget &t,
     if (layer.empty_base) {
       flags |= gpu_layer_empty_base;
     }
-    if (layer.tracks_coverage) {
-      flags |= gpu_layer_tracks_coverage;
-    }
     if (layer.adjustment_filter != 0) {
       flags |= gpu_layer_adjustment;
     }

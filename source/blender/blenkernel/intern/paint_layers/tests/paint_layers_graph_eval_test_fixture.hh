@@ -1423,8 +1423,13 @@ class PaintLayersGraphEvalTest : public bke::BlenderGTestBase {
     return interpreter.eval_result(result_name(channel));
   }
 
-  /** CPU composite of \a channel at (1, 1), in scene-linear float, as the shader sees it. */
-  RGBA cpu_pixel(const eMaterialPaintChannel channel)
+  /**
+   * CPU composite of \a channel at (1, 1), in scene-linear float, as the shader sees it.
+   *
+   * \param coverage_alpha: write the channel's coverage into the fourth component, as the display
+   *                        cache does; false keeps the content alpha a bake reads.
+   */
+  RGBA cpu_pixel(const eMaterialPaintChannel channel, const bool coverage_alpha = false)
   {
     Vector<PaintMaterialCompositeImageLayer> layers;
     EXPECT_TRUE(BKE_paint_layers_composite_image_layers(*ma, channel, layers));
@@ -1448,7 +1453,10 @@ class PaintLayersGraphEvalTest : public bke::BlenderGTestBase {
         PaintMaterialCompositeLinearTarget::frame(linear, width),
         nullptr,
         nullptr,
-        bottom));
+        bottom,
+        /*eval_width=*/0,
+        /*eval_height=*/0,
+        coverage_alpha));
     const float *p = linear.data() + (int64_t(1) * width + 1) * 4;
     RGBA out = {p[0], p[1], p[2], p[3]};
     if (channel == PAINT_MATERIAL_CHANNEL_NORMAL) {

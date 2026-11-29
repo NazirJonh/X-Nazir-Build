@@ -183,11 +183,10 @@ TEST(paint_material_channel, default_value_normal_is_flat_z)
   EXPECT_FLOAT_EQ(BKE_paint_material_channel_default_value(PAINT_MATERIAL_CHANNEL_NORMAL), 1.0f);
 }
 
-TEST(paint_material_channel, coverage_is_published_by_normal_alone)
+TEST(paint_material_channel, every_channel_publishes_coverage)
 {
   for (const int channel : IndexRange(PAINT_MATERIAL_CHANNEL_NUM)) {
-    EXPECT_EQ(BKE_paint_material_channel_tracks_coverage(eMaterialPaintChannel(channel)),
-              channel == PAINT_MATERIAL_CHANNEL_NORMAL)
+    EXPECT_TRUE(BKE_paint_material_channel_tracks_coverage(eMaterialPaintChannel(channel)))
         << "channel " << channel;
   }
   EXPECT_FALSE(BKE_paint_material_channel_tracks_coverage(eMaterialPaintChannel(-1)));

@@ -4979,4 +4979,129 @@ TEST_F(PaintLayersMaterialBakeTest, a_directx_normal_row_is_rendered_not_read_as
       << "an encoded map with a convention the reader cannot know must never be read raw";
 }
 
+TEST_F(PaintLayersMaterialBakeTest, atlas_row_bakes_at_its_logical_footprint_not_the_atlas_width)
+{
+  /* Two 256x128 logical islands packed into a 512x256 atlas: the footprint's longest edge is 768,
+   * still short of the 1024 logical side the planner's render must take. */
+  MaterialPaintLayer *row = make_atlas_region_row();
+  ASSERT_NE(row, nullptr);
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  ASSERT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  ASSERT_EQ(regions.atlas_size, int2(512, 256));
+  ASSERT_EQ(regions.logical_footprint, int2(768, 640));
+
+  int w = 0, h = 0;
+  ASSERT_TRUE(BKE_paint_layers_row_dimensions(*ma, *row, PAINT_MATERIAL_CHANNEL_BASE_COLOR, w, h));
+  EXPECT_EQ(w, regions.atlas_size.x) << "row dimensions stay the stored atlas size";
+  EXPECT_EQ(bake_size_from_content(*ma, *row), 768) << "the footprint, not the atlas width";
+  EXPECT_FALSE(bake_row_band_dimensions_match(*ma, *row, w, h));
+}
+
+/** The planner's C1 prep over a row whose footprint is below the logical side: the render is pinned
+ * to the logical side (not the stored atlas or footprint side), the entry islands survive the
+ * expand/apply round trip, and the row is ATLAS again afterwards. */
+TEST_F(PaintLayersMaterialBakeTest, atlas_row_planner_pins_the_logical_side_and_repacks)
+{
+  MaterialPaintLayer *row = make_atlas_region_row();
+  ASSERT_NE(row, nullptr);
+
+  PaintLayerContentRegions entry;
+  int size = 512; /* what bake_size_for could hand over: the stored atlas width */
+  ASSERT_EQ(bake_atlas_row_probe(bmain, *ma, *row, size, entry), BakeAtlasRowPlan::ExpandAndRepack)
+      << "the row enters with an ATLAS payload";
+  EXPECT_EQ(size, 1024) << "the render takes the logical side, not the atlas or the footprint";
+  EXPECT_EQ(entry.atlas_size, int2(512, 256));
+
+  ASSERT_TRUE(bake_atlas_row_expand(*ma, *row));
+  PaintLayerContentRegions expanded;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, expanded));
+  EXPECT_EQ(expanded.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(1024, 1024));
+
+  ASSERT_TRUE(BKE_paint_layers_content_regions_apply(*ma, *row, entry));
+  PaintLayerContentRegions applied;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, applied));
+  EXPECT_EQ(applied.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(applied.atlas_size, int2(512, 256));
+}
+
+/** A refused expansion must leave the ATLAS payload and the packed maps exactly as they were: the
+ * planner skips the row this pass (it stays stale) rather than clearing a layout the render has not
+ * replaced, or FULL readers would treat the packed maps as a full canvas. */
+TEST_F(PaintLayersMaterialBakeTest, a_refused_atlas_expand_keeps_the_atlas_and_skips)
+{
+  MaterialPaintLayer *row = make_atlas_region_row();
+  ASSERT_NE(row, nullptr);
+  Image *map = row_content_image(*row);
+  ASSERT_NE(map, nullptr);
+  /* The repack refuses a map that is not single-tile: a second tile makes the expand refuse
+   * before it can move any island. */
+  map->source = IMA_SRC_TILED;
+  ASSERT_NE(BKE_image_get_tile(map, 1001), nullptr);
+  ASSERT_NE(BKE_image_add_tile(map, 1002, nullptr), nullptr);
+
+  PaintLayerContentRegions entry;
+  int size = 512;
+  ASSERT_EQ(bake_atlas_row_probe(bmain, *ma, *row, size, entry),
+            BakeAtlasRowPlan::ExpandAndRepack);
+  EXPECT_EQ(size, 1024);
+  EXPECT_FALSE(bake_atlas_row_expand(*ma, *row)) << "the planner skips this pass";
+
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, after));
+  EXPECT_EQ(after.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS)
+      << "the refusal moved no map, so the payload still describes them";
+  EXPECT_EQ(after.atlas_size, int2(512, 256));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512, 256))
+      << "the stored maps are unchanged";
+}
+
+/** An explicit bake side the logical canvas cannot be packed at also skips untouched: the ATLAS
+ * payload and the packed maps must survive so a later full-size bake can migrate. */
+TEST_F(PaintLayersMaterialBakeTest, an_explicit_atlas_bake_size_that_differs_skips_without_clearing)
+{
+  MaterialPaintLayer *row = make_atlas_region_row();
+  ASSERT_NE(row, nullptr);
+  MaterialPaintLayerBake *bake = BKE_paint_layers_bake_struct_ensure(*row);
+  bake->size = 512;
+  bake->flag |= MA_PAINT_LAYER_BAKE_SIZE_EXPLICIT;
+
+  PaintLayerContentRegions entry;
+  int size = bake->size;
+  EXPECT_EQ(bake_atlas_row_probe(bmain, *ma, *row, size, entry), BakeAtlasRowPlan::Skip);
+  EXPECT_EQ(size, 512) << "a skipped row keeps the explicit side it was handed";
+
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, after));
+  EXPECT_EQ(after.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(after.atlas_size, int2(512, 256));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512, 256));
+}
+
+/** A map another row also reads must not be repacked under it: the probe skips the row untouched,
+ * leaving its ATLAS payload describing the maps it still has. The row stays stale, so the next plan
+ * pass retries the (payload-only) probe until the share is gone. */
+TEST_F(PaintLayersMaterialBakeTest, an_atlas_row_with_a_shared_map_is_left_for_a_later_plan)
+{
+  MaterialPaintLayer *row = make_atlas_region_row();
+  ASSERT_NE(row, nullptr);
+  MaterialPaintLayer *owner = BKE_paint_layers_correction_owner(*ma, *row);
+  ASSERT_NE(owner, nullptr);
+  Image *map = row_content_image(*row);
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*ma, owner, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+  ASSERT_TRUE(BKE_paint_layers_content_maps_shared(bmain, *ma, *row));
+
+  PaintLayerContentRegions entry;
+  int size = 512;
+  EXPECT_EQ(bake_atlas_row_probe(bmain, *ma, *row, size, entry), BakeAtlasRowPlan::Skip);
+  EXPECT_EQ(size, 512) << "a skipped row keeps the side it was handed";
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, after));
+  EXPECT_EQ(after.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(after.atlas_size, int2(512, 256));
+}
+
 }  // namespace blender::bke::tests

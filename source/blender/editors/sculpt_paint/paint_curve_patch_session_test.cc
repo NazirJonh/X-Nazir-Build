@@ -1191,14 +1191,18 @@ TEST_F(paint_curve_patch_content_lifecycle, two_d_commit_epilogue_crops_after_it
   session->layer_material = ma;
   session->layer_row_marker = row->marker;
   session->layer_content_was_cropped = was_cropped;
-  image_curve_patch_session_commit_epilogue(session, bounds);
+  /* Two far islands: the per-patch span the final re-stamp would also hand over. Their union is
+   * almost the whole map, so only an ATLAS can store them smaller -- the epilogue must take the
+   * span path, not the single-rect fallback. */
+  Vector<rcti> patch_px = {rcti{20, 84, 20, 84}, rcti{940, 1004, 940, 1004}};
+  image_curve_patch_session_commit_epilogue(session, bounds, nullptr, patch_px);
 
   EXPECT_FALSE(image_curve_patch_session_active()) << "the epilogue releases the session slot";
-  float rect[4];
-  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
-  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(320));
-  EXPECT_NEAR(rect[0], 290.0f / float(map_side), 1e-6f);
-  EXPECT_NEAR(rect[2], 610.0f / float(map_side), 1e-6f);
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(regions.region_num, 2);
+  EXPECT_LT(regions.atlas_size.x * regions.atlas_size.y, map_side * map_side);
 }
 
 TEST_F(paint_curve_patch_content_lifecycle, two_d_commit_keeps_the_row_full_on_a_swapped_map)
@@ -1335,6 +1339,171 @@ TEST_F(paint_curve_patch_content_lifecycle, two_d_cancel_restores_the_entry_crop
   EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512));
 }
 
+TEST_F(paint_curve_patch_content_lifecycle, two_d_commit_packs_per_patch_and_cancel_restores_entry)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDAtlasEntry");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDAtlasEntryMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  /* The entry captures the layout it opens with before the expand clears it, so a cancel can
+   * re-apply that exact layout instead of one freshly measured union rectangle. */
+  PaintLayerContentRegions entry;
+  bool was_cropped = false;
+  rcti entry_px{0, 0, 0, 0};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px, &entry));
+  EXPECT_TRUE(was_cropped);
+  EXPECT_EQ(entry.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE);
+
+  /* The commit stores the islands the final re-stamp wrote: two far patches only fit an atlas. */
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(
+      *ma, *row, {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}}));
+  PaintLayerContentRegions packed;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, packed));
+  EXPECT_EQ(packed.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+
+  /* Cancel: undo restores the full map, then the entry layout is applied exactly. */
+  ASSERT_TRUE(BKE_paint_layers_content_regions_expand(*ma, *row));
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(*ma, *row, {}, &entry));
+  PaintLayerContentRegions restored;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, restored));
+  EXPECT_EQ(restored.layout, entry.layout);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512));
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_entry_captures_an_atlas_and_expands_it)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDAtlasEntryCapture");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDAtlasEntryCaptureMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(
+      *ma, *row, {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}}));
+  PaintLayerContentRegions packed;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, packed));
+  ASSERT_EQ(packed.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  const int2 entry_atlas = packed.atlas_size;
+
+  /* An ATLAS row has no stage-A rectangle: was_cropped has to come from the regions, and the
+   * single entry rectangle stays empty while the regions carry the cancel's restore. */
+  PaintLayerContentRegions entry;
+  bool was_cropped = false;
+  rcti entry_px{1, 2, 3, 4};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px, &entry));
+  EXPECT_TRUE(was_cropped);
+  EXPECT_EQ(entry.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(entry.region_num, packed.region_num);
+  EXPECT_EQ(entry.atlas_size.x, entry_atlas.x);
+  EXPECT_EQ(entry.atlas_size.y, entry_atlas.y);
+  EXPECT_TRUE(BLI_rcti_is_empty(&entry_px));
+
+  /* The multi-region expand materialized the full logical map and cleared the payload. */
+  PaintLayerContentRegions expanded;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, expanded));
+  EXPECT_EQ(expanded.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_cancel_restores_the_entry_atlas)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDAtlasCancel");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDAtlasCancelMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(
+      *ma, *row, {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}}));
+  PaintLayerContentRegions packed;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, packed));
+  ASSERT_EQ(packed.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  const int2 entry_atlas = packed.atlas_size;
+
+  PaintLayerContentRegions entry;
+  bool was_cropped = false;
+  rcti entry_px{0, 0, 0, 0};
+  ASSERT_TRUE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px, &entry));
+  ASSERT_TRUE(was_cropped);
+  ASSERT_EQ(entry.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+
+  /* The cancel's exact re-apply (what #image_curve_patch_session_cancel calls with
+   * `layer_entry_regions`): the same atlas, not one freshly measured union rectangle. */
+  curve_patch_layer_content_crop_after_session_patches(
+      ma, row->marker, {}, &entry, nullptr, bmain);
+
+  PaintLayerContentRegions restored;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, restored));
+  EXPECT_EQ(restored.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(restored.region_num, entry.region_num);
+  EXPECT_EQ(restored.atlas_size.x, entry_atlas.x);
+  EXPECT_EQ(restored.atlas_size.y, entry_atlas.y);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), entry_atlas);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, two_d_entry_refuses_an_atlas_it_cannot_read)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "TwoDAtlasUnreadable");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "TwoDAtlasUnreadableMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  Image *roughness = add_lifecycle_image(*bmain, "TwoDAtlasUnreadableRoughness", map_side);
+  ASSERT_NE(roughness, nullptr);
+  ASSERT_NE(BKE_paint_layers_channel_add(*ma, row, PAINT_MATERIAL_CHANNEL_ROUGHNESS), nullptr);
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*ma, row, PAINT_MATERIAL_CHANNEL_ROUGHNESS, roughness));
+
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(
+      *ma, *row, {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}}));
+  PaintLayerContentRegions packed;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, packed));
+  ASSERT_EQ(packed.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  const int2 entry_atlas = packed.atlas_size;
+
+  /* A differently sized channel makes the CHECKED read fail, while the payload still claims
+   * ATLAS. Treating that as FULL would stamp full-UV into atlas storage, so the entry refuses. */
+  Image *swapped = add_lifecycle_image(*bmain, "TwoDAtlasUnreadableSwapped", 700);
+  ASSERT_NE(swapped, nullptr);
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*ma, row, PAINT_MATERIAL_CHANNEL_ROUGHNESS, swapped));
+  PaintLayerContentRegions checked;
+  EXPECT_FALSE(BKE_paint_layers_content_regions_get(*ma, *row, checked));
+  PaintLayerContentRegions claimed;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get_unchecked(*ma, *row, claimed));
+  ASSERT_EQ(claimed.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+
+  PaintLayerContentRegions entry;
+  bool was_cropped = true;
+  rcti entry_px{1, 2, 3, 4};
+  EXPECT_FALSE(image_curve_patch_content_entry(*ma, *row, was_cropped, entry_px, &entry));
+  EXPECT_FALSE(was_cropped);
+  EXPECT_TRUE(BLI_rcti_is_empty(&entry_px));
+  EXPECT_EQ(entry.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+
+  /* Nothing was expanded or rewritten: the payload still claims the atlas and the reference map
+   * keeps the atlas storage. */
+  PaintLayerContentRegions still;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get_unchecked(*ma, *row, still));
+  EXPECT_EQ(still.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), entry_atlas);
+}
+
 TEST_F(paint_curve_patch_content_lifecycle, two_d_full_row_commit_bootstraps_the_crop)
 {
   const int map_side = 1024;
@@ -1405,6 +1574,310 @@ TEST_F(paint_curve_patch_content_lifecycle, three_d_refused_entry_keeps_the_entr
   EXPECT_NEAR(entry_rect[1], 0.25f, 1e-6f);
   EXPECT_NEAR(entry_rect[2], 0.75f, 1e-6f);
   EXPECT_NEAR(entry_rect[3], 0.75f, 1e-6f);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, commit_packs_two_far_patches_into_atlas)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "AtlasFarPatches");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "AtlasFarPatchesMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  /* Two patches in opposite corners: their union is the whole map, so only an atlas can store
+   * them smaller than the stage-A crop. */
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(
+      *ma, *row, {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}}));
+
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(regions.region_num, 2);
+  EXPECT_LT(regions.atlas_size.x * regions.atlas_size.y, map_side * map_side);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, five_far_curves_shrink_the_maps)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "AtlasFiveFar");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "AtlasFiveFarMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  int maps = 0;
+  int2 side;
+  const int64_t full = BKE_paint_layers_content_maps_memory(*ma, *row, &maps, &side);
+  Vector<rcti> patches;
+  for (int i = 0; i < 5; i++) {
+    const int o = i * 200;
+    patches.append(rcti{o, o + 64, o, o + 64});
+  }
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(*ma, *row, patches));
+  const int64_t packed = BKE_paint_layers_content_maps_memory(*ma, *row, &maps, &side);
+  EXPECT_LT(packed, full / 4);
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_LE(regions.region_num, 8);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, oversized_atlas_is_refused)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "AtlasOversized");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "AtlasOversizedMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  /* Two valid, non-intersecting regions inside an atlas that is wider than the logical canvas.
+   * No legal packer can produce it, so recording it would describe maps nothing can hold. */
+  PaintLayerContentRegions regions = {};
+  regions.layout = MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS;
+  regions.region_num = 2;
+  regions.logical_side = map_side;
+  regions.atlas_size = int2(map_side * 2, map_side);
+  regions.regions[0].logical_rect[0] = 0.0f;
+  regions.regions[0].logical_rect[1] = 0.0f;
+  regions.regions[0].logical_rect[2] = 0.25f;
+  regions.regions[0].logical_rect[3] = 0.25f;
+  regions.regions[0].storage_rect[0] = 0.0f;
+  regions.regions[0].storage_rect[1] = 0.0f;
+  regions.regions[0].storage_rect[2] = 0.125f;
+  regions.regions[0].storage_rect[3] = 0.25f;
+  regions.regions[1].logical_rect[0] = 0.5f;
+  regions.regions[1].logical_rect[1] = 0.5f;
+  regions.regions[1].logical_rect[2] = 0.75f;
+  regions.regions[1].logical_rect[3] = 0.75f;
+  regions.regions[1].storage_rect[0] = 0.125f;
+  regions.regions[1].storage_rect[1] = 0.5f;
+  regions.regions[1].storage_rect[2] = 0.25f;
+  regions.regions[1].storage_rect[3] = 0.75f;
+
+  BKE_paint_layers_content_regions_set(*ma, *row, regions);
+
+  EXPECT_EQ(row->curve_patch->content_layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL)
+      << "an atlas larger than the logical canvas is not a legal layout";
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, after));
+  EXPECT_EQ(after.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, cancel_reapplies_the_entry_regions_exactly)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "AtlasCancel");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "AtlasCancelMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(crop_lifecycle_row(*ma, *row, map_side, 256, 256, 512));
+
+  PaintLayerContentRegions entry;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, entry));
+  ASSERT_EQ(entry.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE);
+
+  /* The session entry materializes the full map; the cancel restores it by re-applying exactly
+   * the entry layout, not one freshly measured rectangle. */
+  ASSERT_TRUE(BKE_paint_layers_content_regions_expand(*ma, *row));
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(*ma, *row, {}, &entry));
+
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, after));
+  EXPECT_EQ(after.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(512));
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, cancel_restores_the_entry_atlas_exactly)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "AtlasEntryRoundTrip");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "AtlasEntryRoundTripMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  rcti far_patches[2] = {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}};
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(*ma, *row, Span<rcti>(far_patches, 2)));
+  PaintLayerContentRegions entry;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, entry));
+  ASSERT_EQ(entry.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  ASSERT_EQ(entry.region_num, 2);
+  const int2 entry_atlas = entry.atlas_size;
+  float entry_logical[2][4];
+  float entry_storage[2][4];
+  for (int i = 0; i < 2; i++) {
+    for (int j = 0; j < 4; j++) {
+      entry_logical[i][j] = entry.regions[i].logical_rect[j];
+      entry_storage[i][j] = entry.regions[i].storage_rect[j];
+    }
+  }
+
+  /* The expanded full map is restored by the ENTRY atlas, not by a fresh union rectangle. */
+  ASSERT_TRUE(BKE_paint_layers_content_regions_expand(*ma, *row));
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(*ma, *row, {}, &entry));
+
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, after));
+  EXPECT_EQ(after.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(after.region_num, 2);
+  EXPECT_EQ(after.atlas_size.x, entry_atlas.x);
+  EXPECT_EQ(after.atlas_size.y, entry_atlas.y);
+  for (int i = 0; i < 2; i++) {
+    for (int j = 0; j < 4; j++) {
+      EXPECT_FLOAT_EQ(after.regions[i].logical_rect[j], entry_logical[i][j]);
+      EXPECT_FLOAT_EQ(after.regions[i].storage_rect[j], entry_storage[i][j]);
+    }
+  }
+  EXPECT_NE(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, full_entry_exact_cancel_keeps_the_row_full)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "FullEntryCancel");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "FullEntryCancelMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  PaintLayerContentRegions full_entry;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, full_entry));
+  ASSERT_EQ(full_entry.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+
+  /* A FULL entry is already the state a cancel wants: the exact path reports success and writes
+   * no layout, leaving the full map untouched. */
+  EXPECT_TRUE(curve_patch_layer_content_crop_patches(*ma, *row, {}, &full_entry));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, after));
+  EXPECT_EQ(after.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, session_captures_entry_regions_for_the_cancel)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "SessionEntryRegions");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "SessionEntryRegionsMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(
+      *ma, *row, {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}}));
+
+  /* The entry capture and the cancel guard from `curve_patch_layer_activate` /
+   * `curve_patch_edit_session_finish`, without the interactive context. */
+  CurvePatchSession session;
+  session.layer_material = ma;
+  session.layer_row_marker = row->marker;
+  session.layer_content_was_cropped = true;
+  session.layer_entry_regions_known =
+      BKE_paint_layers_content_regions_get(*ma, *row, session.layer_entry_regions);
+  ASSERT_TRUE(session.layer_entry_regions_known);
+  ASSERT_EQ(session.layer_entry_regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  const int2 entry_atlas = session.layer_entry_regions.atlas_size;
+
+  ASSERT_TRUE(BKE_paint_layers_content_regions_expand(*ma, *row));
+  if (session.layer_entry_regions_known) {
+    curve_patch_layer_content_crop_after_session_patches(session.layer_material,
+                                                         session.layer_row_marker,
+                                                         {},
+                                                         &session.layer_entry_regions,
+                                                         nullptr,
+                                                         bmain);
+  }
+
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, after));
+  EXPECT_EQ(after.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(after.atlas_size.x, entry_atlas.x);
+  EXPECT_EQ(after.atlas_size.y, entry_atlas.y);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, shared_maps_refuse_the_pack)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "AtlasShared");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "AtlasSharedMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  /* Link Controller shape: a second row of the same material reads the same channel image. An
+   * atlas would overwrite pixels that row reads too, so the packer must refuse and stay FULL. */
+  MaterialPaintLayer *sharing_row =
+      BKE_paint_layers_add(*ma, "SharedMapRow", nullptr, PaintLayerPlace::Below);
+  ASSERT_NE(sharing_row, nullptr);
+  ASSERT_NE(
+      BKE_paint_layers_channel_add(*ma, sharing_row, PAINT_MATERIAL_CHANNEL_BASE_COLOR), nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, sharing_row, PAINT_MATERIAL_CHANNEL_BASE_COLOR, image));
+  ASSERT_TRUE(BKE_paint_layers_content_maps_shared(bmain, *ma, *row));
+
+  EXPECT_FALSE(curve_patch_layer_content_crop_patches(
+      *ma, *row, {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}}));
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+}
+
+TEST_F(paint_curve_patch_content_lifecycle, cancel_refuses_to_repack_shared_maps)
+{
+  const int map_side = 1024;
+  Material *ma = BKE_material_add(bmain, "AtlasCancelShared");
+  ma->paint_layers_flag |= MA_PAINT_LAYERED;
+  ma->paint_layers_image_size = map_side;
+  Image *image = add_lifecycle_image(*bmain, "AtlasCancelSharedMap", map_side);
+  ASSERT_NE(image, nullptr);
+  MaterialPaintLayer *row = add_lifecycle_row(*bmain, *ma, *image);
+  ASSERT_NE(row, nullptr);
+
+  ASSERT_TRUE(curve_patch_layer_content_crop_patches(
+      *ma, *row, {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}}));
+  PaintLayerContentRegions entry;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, entry));
+  ASSERT_EQ(entry.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+
+  /* The session expands the entry layout before it starts, so the maps are full when it ends. A row
+   * added during the session then reads the same channel image: the cancel's exact re-apply would
+   * repack a map another row now reads, so the exact path must refuse exactly like the ordinary
+   * crop, leaving the row full instead of moving shared pixels. */
+  ASSERT_TRUE(BKE_paint_layers_content_regions_expand(*ma, *row));
+  MaterialPaintLayer *sharing_row =
+      BKE_paint_layers_add(*ma, "CancelSharedRow", nullptr, PaintLayerPlace::Below);
+  ASSERT_NE(sharing_row, nullptr);
+  ASSERT_NE(
+      BKE_paint_layers_channel_add(*ma, sharing_row, PAINT_MATERIAL_CHANNEL_BASE_COLOR), nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, sharing_row, PAINT_MATERIAL_CHANNEL_BASE_COLOR, image));
+  ASSERT_TRUE(BKE_paint_layers_content_maps_shared(bmain, *ma, *row));
+
+  EXPECT_FALSE(curve_patch_layer_content_crop_patches(*ma, *row, {}, &entry));
+
+  /* No copy moved: the maps are the expanded full canvas the session left, and the payload says
+   * so. The entry atlas must not have been re-applied. */
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(map_side));
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, after));
+  EXPECT_EQ(after.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
 }
 
 TEST_F(paint_curve_patch_content_lifecycle, passive_wrap_matches_the_full_row_result)

@@ -174,6 +174,15 @@ inline constexpr int PAINT_MATERIAL_COMBINED_INPUT_STEP_MAX = 2;
 struct PaintMaterialCompositeConstant {
   float constant_color[4] = {};
   bool has_constant_color = false;
+  /**
+   * The side of the logical canvas the row's stored map is a crop of (#PaintLayerContentRegions::
+   * logical_side). Zero means the stored map is the logical canvas itself, which is every row that
+   * is not a Curve Patch crop or ATLAS. A positive side says the map's own size is a crop (a SINGLE
+   * region) or an atlas, and the composite canvas has to be the logical one instead: the crop's
+   * Mapping then places the stored pixels on it, where reading the stored size as the canvas would
+   * stretch them to fill it.
+   */
+  int content_logical_side = 0;
 };
 
 /**
@@ -366,6 +375,20 @@ struct PaintMaterialCompositeMapping {
   {
     return (mirror_axes & axis) != 0;
   }
+};
+
+/**
+ * One independent content island of a Curve Patch row in the CPU composite: where it lies in the
+ * row's content UV and how a texel of it reads the row's stored atlas. #logical_rect is both the
+ * island's place on the canvas and the mask that keeps it from spilling outside itself; #mapping
+ * is the `Point` Mapping the generated graph inserts for the same region (logical UV -> storage
+ * UV, Clip). Islands of one row never intersect, so a canvas texel reads at most one of them.
+ */
+struct PaintMaterialCompositeIsland {
+  /** `min_u, min_v, max_u, max_v` in the row's content UV. */
+  float logical_rect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  /** The region's `uv' = uv * S.size / R.size + (S.min - R.min * S.size / R.size)`, Clip. */
+  PaintMaterialCompositeMapping mapping;
 };
 
 /**
@@ -868,6 +891,12 @@ struct PaintMaterialCompositeCorrection : PaintMaterialCompositeConstant {
   /** The correction's UV mapping, applied to its map while the buffers are acquired. */
   PaintMaterialCompositeMapping mapping;
   /**
+   * The independent islands the correction's map is stored as, when it is a Curve Patch ATLAS
+   * (#eMaterialPaintLayerContentLayout ATLAS): one entry per region, each with its own storage
+   * Mapping, read instead of #mapping. Empty for every map stored whole.
+   */
+  Vector<PaintMaterialCompositeIsland> content_islands;
+  /**
    * An Anchor Point slice read as a correction: straight colour and content alpha, with the
    * coverage it lays in #anchor_point_coverage. Owned by this description (see
    * #PaintMaterialCompositeImageLayer::anchor_point_color); empty otherwise. A CPU mask effect's
@@ -1078,6 +1107,14 @@ struct PaintMaterialCompositeImageLayer : PaintMaterialCompositeRowParams {
    * what the row itself lays, not what is stamped over it.
    */
   Vector<PaintMaterialCompositeMapping> input_transforms;
+  /**
+   * The independent islands the row's own map is stored as, when it is a Curve Patch ATLAS: one
+   * entry per region, each with its own storage Mapping, read instead of #mapping. The evaluator
+   * reads exactly the island whose #logical_rect holds a texel and leaves the texels outside every
+   * island transparent; the row's opacity, blend and masks are laid once, over the whole map.
+   * Empty for every map stored whole.
+   */
+  Vector<PaintMaterialCompositeIsland> content_islands;
   /**
    * A MESH_MAP row: #color_image is the material's shared atlas, read with Extend and no Mapping,
    * and #color_alpha_coverage stays false (the atlas alpha is data, not painted coverage).
@@ -1598,10 +1635,21 @@ bool BKE_paint_material_composite_eval_images(
  * evaluator rather than resampled, since a resample would silently change the pixels a stroke is
  * about to be compared against.
  *
+ * \param use_logical_canvas: when true (the default), a cropped or ATLAS map sizes the stack by
+ *                            the logical canvas its Mapping places it on
+ *                            (#PaintMaterialCompositeImageLayer::content_logical_side), which is
+ *                            the grid the composite evaluates on: a 512-side crop of a 4096 canvas
+ *                            is a 4096 canvas the crop covers part of. A caller that asks for the
+ *                            stored buffer size instead -- the row's own bake side, the scale a
+ *                            bake band is carried through, a sampler that reads the stored map --
+ *                            passes false and gets the map's, or the atlas', own dimensions.
  * \return false when no enabled layer has a readable buffer.
  */
 bool BKE_paint_material_composite_stack_dimensions(
-    Span<PaintMaterialCompositeImageLayer> image_layers, int &r_width, int &r_height);
+    Span<PaintMaterialCompositeImageLayer> image_layers,
+    int &r_width,
+    int &r_height,
+    bool use_logical_canvas = true);
 
 /**
  * The layer stack \a channel of \a ma is built from, or false when it is not a layer stack.

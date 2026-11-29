@@ -10,7 +10,6 @@
 
 #include "BKE_attribute.hh"
 #include "BKE_colorband.hh"
-#include "BKE_cpatch_perf.hh"
 #include "BKE_customdata.hh"
 #include "BKE_idprop.hh"
 #include "BKE_image.hh"
@@ -2626,6 +2625,113 @@ static void composite_mesh_map_remap(ImBuf *&r_ibuf,
 }
 
 /**
+ * Resample a Curve Patch ATLAS through its islands onto a \a ref_width x \a ref_height grid, as a
+ * float RGBA premultiplied scene-linear ImBuf the caller owns: the CPU twin of the generated
+ * graph's one branch per region (#PaintLayersTreeBuilder::content_crop_apply_atlas).
+ *
+ * The cost is one destination buffer plus one island-sized resample per island: each island is
+ * resampled onto its own destination rectangle through its storage Mapping rebased to that grid,
+ * and its texels are copied only inside #logical_rect. Every island walks only its rectangle, not
+ * the whole reference grid; the result is still the graph's, because the regions are disjoint, so
+ * exactly one island writes any texel and no neighbour's storage spills into the gap.
+ * A texel outside every island stays transparent black, the graph's Mix to black; an alpha of zero
+ * inside a region stays transparent too, the map's own coverage. A read that cannot be made leaves
+ * the buffer transparent rather than falling back to the raw atlas, which the generated graph
+ * never lays unmasked.
+ */
+ImBuf *composite_content_islands_resample(const ImBuf *src,
+                                          const int ref_width,
+                                          const int ref_height,
+                                          const Span<PaintMaterialCompositeIsland> islands)
+{
+  if (src == nullptr || ref_width <= 0 || ref_height <= 0 || src->x <= 0 || src->y <= 0) {
+    return nullptr;
+  }
+  ImBuf *dst = IMB_allocImBuf(uint(ref_width), uint(ref_height), ImBufFlags::FloatData);
+  if (dst == nullptr || dst->float_data() == nullptr) {
+    if (dst != nullptr) {
+      IMB_freeImBuf(dst);
+    }
+    return nullptr;
+  }
+  dst->channels = 4;
+  float *out = dst->float_data_for_write();
+  for (const PaintMaterialCompositeIsland &island : islands) {
+    const float *rect = island.logical_rect;
+    if (!(rect[2] > rect[0]) || !(rect[3] > rect[1])) {
+      continue;
+    }
+    /* The texels whose centres fall in `[rect.min, rect.max)` along each axis, clamped to the
+     * grid: `x >= rect.min * W - 0.5` and `x < rect.max * W - 0.5`. Only this rectangle is walked,
+     * instead of the whole grid, and the half-open test below keeps the boundary rule explicit. */
+    const int x0 = max_ii(0, int(std::ceil(rect[0] * float(ref_width) - 0.5f)));
+    const int x1 = min_ii(ref_width, int(std::ceil(rect[2] * float(ref_width) - 0.5f)));
+    const int y0 = max_ii(0, int(std::ceil(rect[1] * float(ref_height) - 0.5f)));
+    const int y1 = min_ii(ref_height, int(std::ceil(rect[3] * float(ref_height) - 0.5f)));
+    if (x0 >= x1 || y0 >= y1) {
+      continue;
+    }
+    /* One destination buffer for the whole pass: the intermediate read is island-sized (this is
+     * the only allocation per island), never the reference grid. */
+    const int island_width = x1 - x0;
+    const int island_height = y1 - y0;
+    /* Rebase the island's logical->storage Mapping onto the island-sized grid. Sampling local
+     * `u = (lx + 0.5) / island_width` through `scale' = scale * island_width / W_ref` and
+     * `offset' = offset + x0 * scale / W_ref` reads the same storage point the full-grid sample
+     * at `x0 + lx` did (up to float rounding), so the texel centres stay aligned. The projection is
+     * already refused for an island row (see #composite_mapped_remap) and the fold is the row's
+     * own, never an island's. */
+    PaintMaterialCompositeMapping local = island.mapping;
+    local.scale[0] = island.mapping.scale[0] * float(island_width) / float(ref_width);
+    local.scale[1] = island.mapping.scale[1] * float(island_height) / float(ref_height);
+    local.offset[0] = island.mapping.offset[0] +
+                      float(x0) * island.mapping.scale[0] / float(ref_width);
+    local.offset[1] = island.mapping.offset[1] +
+                      float(y0) * island.mapping.scale[1] / float(ref_height);
+    local.rotation = 0.0f;
+    local.wrap = MA_PAINT_LAYER_MAPPING_WRAP_CLIP;
+    local.mirror_axes = 0;
+    local.tangent_normal = false;
+    local.projection.present = false;
+    const CompositeMappingChain chain = composite_mapping_chain_build(local, {});
+    ImBuf *mapped = composite_resample_mapped(src, island_width, island_height, chain);
+    if (mapped == nullptr || mapped->float_data() == nullptr) {
+      if (mapped != nullptr) {
+        IMB_freeImBuf(mapped);
+      }
+      continue;
+    }
+    const float *in = mapped->float_data();
+    for (const int ly : IndexRange(island_height)) {
+      const int y = y0 + ly;
+      const float v = (float(y) + 0.5f) / float(ref_height);
+      if (v < rect[1] || v >= rect[3]) {
+        continue;
+      }
+      const float *source_row = in + int64_t(ly) * island_width * 4;
+      float *target_row = out + (int64_t(y) * ref_width + x0) * 4;
+      for (const int lx : IndexRange(island_width)) {
+        const float u = (float(x0 + lx) + 0.5f) / float(ref_width);
+        if (u < rect[0] || u >= rect[2]) {
+          continue;
+        }
+        const float *source = source_row + int64_t(lx) * 4;
+        /* A region texel the map leaves transparent shows what is below, like any clipped map. */
+        if (!(source[3] > 0.0f)) {
+          continue;
+        }
+        copy_v4_v4(target_row + int64_t(lx) * 4, source);
+      }
+    }
+    IMB_freeImBuf(mapped);
+  }
+  /* Premultiplied scene linear, like every float map the evaluator straightens on read. */
+  IMB_colormanagement_assign_float_colorspace(
+      dst, IMB_colormanagement_role_colorspace_name_get(COLOR_ROLE_SCENE_LINEAR));
+  return dst;
+}
+
+/**
  * Replace an acquired map buffer by its UV-mapped resample when the row remaps it: the transform
  * effects' steps first (\a input_steps, in the effects list's order), the row's own mapping last.
  * A null resample keeps the acquired buffer, so a mapping never fails the stack, it just reads
@@ -2633,15 +2739,36 @@ static void composite_mesh_map_remap(ImBuf *&r_ibuf,
  * nothing is allocated per pixel. A projected read applies the effects' steps to the projected
  * map coordinate inside #composite_resample_projected, Cube inside its atlas cell. The generated
  * graph and the GPU pass lay the same steps (the GPU leaves a projected Normal row to this path).
+ *
+ * A non-empty \a islands means the map is a Curve Patch ATLAS: the regions are read instead of
+ * \a mapping (which an atlas row never enables), and the result is transparent outside them. The
+ * islands imply no transform steps too: the same row guards in the description refuse islands for
+ * a row with an active UV transform effect, since a step addresses the map through coordinates the
+ * regions cannot describe.
  */
 static void composite_mapped_remap(ImBuf *&r_ibuf,
                                    const PaintMaterialCompositeMapping &mapping,
                                    const Span<PaintMaterialCompositeMapping> input_steps,
                                    const int ref_width,
                                    const int ref_height,
-                                   Vector<CompositeImageLock> &r_locks)
+                                   Vector<CompositeImageLock> &r_locks,
+                                   const Span<PaintMaterialCompositeIsland> islands = {})
 {
   if (r_ibuf == nullptr) {
+    return;
+  }
+  if (!islands.is_empty()) {
+    /* Islands are plain UV regions: a projection would move their read point out of row UV. */
+    BLI_assert(!mapping.projection.present);
+    ImBuf *islanded = composite_content_islands_resample(r_ibuf, ref_width, ref_height, islands);
+    if (islanded == nullptr) {
+      /* Nothing readable: transparent, never the raw atlas, which the graph never lays. */
+      islanded = composite_alloc_transparent(ref_width, ref_height);
+    }
+    if (islanded != nullptr) {
+      composite_image_own(islanded, r_locks);
+      r_ibuf = islanded;
+    }
     return;
   }
   if (mapping.projection.present) {
@@ -3106,7 +3233,8 @@ static bool composite_layers_acquire(Span<PaintMaterialCompositeImageLayer> imag
                              image_layer.input_transforms,
                              ref_width,
                              ref_height,
-                             r_locks);
+                             r_locks,
+                             image_layer.content_islands);
       color_mapped = layer.color_ibuf;
       if (image_layer.is_mesh_map) {
         composite_mesh_map_remap(layer.color_ibuf,
@@ -3359,8 +3487,13 @@ static bool composite_layers_acquire(Span<PaintMaterialCompositeImageLayer> imag
                                    r_locks);
         }
         else {
-          composite_mapped_remap(
-              buffer.ibuf, correction.mapping, {}, ref_width, ref_height, r_locks);
+          composite_mapped_remap(buffer.ibuf,
+                                 correction.mapping,
+                                 {},
+                                 ref_width,
+                                 ref_height,
+                                 r_locks,
+                                 correction.content_islands);
         }
         buffer.ibuf = composite_buffer_to_eval_grid(buffer.ibuf, ref_width, ref_height, r_locks);
         buffer.colorspace_name = composite_buffer_colorspace_name(buffer.ibuf);
@@ -3377,8 +3510,13 @@ static bool composite_layers_acquire(Span<PaintMaterialCompositeImageLayer> imag
         if (buffer.coverage_ibuf == nullptr) {
           return false;
         }
-        composite_mapped_remap(
-            buffer.coverage_ibuf, correction.mapping, {}, ref_width, ref_height, r_locks);
+        composite_mapped_remap(buffer.coverage_ibuf,
+                               correction.mapping,
+                               {},
+                               ref_width,
+                               ref_height,
+                               r_locks,
+                               correction.content_islands);
         buffer.coverage_ibuf = composite_buffer_to_eval_grid(
             buffer.coverage_ibuf, ref_width, ref_height, r_locks);
         buffer.coverage_colorspace_name = composite_buffer_colorspace_name(buffer.coverage_ibuf);
@@ -3713,11 +3851,17 @@ bool BKE_paint_material_composite_eval_row_content(const PaintMaterialCompositeI
  * \param r_byte_colorspace: name owned by the colour management configuration, so it outlives the
  *                           acquisition it is read from. Null when the layer has no byte buffer,
  *                           which the evaluator rejects anyway.
+ * \param use_logical_canvas: when true, a cropped or ATLAS map sizes the stack by the logical
+ *                            canvas it is a crop of (#PaintMaterialCompositeImageLayer::
+ *                            content_logical_side) -- the grid the composite evaluates on. When
+ *                            false, the map's own stored dimensions size it, which is the row's
+ *                            bake side and the scale a bake band is carried through.
  */
 static bool composite_stack_bottom_layer_info(Span<PaintMaterialCompositeImageLayer> image_layers,
                                               int &r_width,
                                               int &r_height,
-                                              const char **r_byte_colorspace)
+                                              const char **r_byte_colorspace,
+                                              const bool use_logical_canvas)
 {
   r_width = 0;
   r_height = 0;
@@ -3754,7 +3898,8 @@ static bool composite_stack_bottom_layer_info(Span<PaintMaterialCompositeImageLa
                                                      int64_t(layer.children.size())),
               r_width,
               r_height,
-              r_byte_colorspace))
+              r_byte_colorspace,
+              use_logical_canvas))
       {
         return true;
       }
@@ -3772,12 +3917,16 @@ static bool composite_stack_bottom_layer_info(Span<PaintMaterialCompositeImageLa
     /* A row kept only for its corrections is as big as the first map it has. */
     Image *size_image = layer.color_image;
     const ImageUser *size_iuser = layer.color_iuser;
+    /* The logical canvas of the map that sizes the row: a cropped or ATLAS Curve Patch map is a
+     * crop of the canvas the row's Mapping places it on, so the stored size is not the canvas. */
+    int logical_side = layer.content_logical_side;
     if (size_image == nullptr) {
       for (const PaintMaterialCompositeCorrection &correction : layer.content_corrections) {
         Image *own_map = correction.image != nullptr ? correction.image : correction.coverage_image;
         if (own_map != nullptr) {
           size_image = own_map;
           size_iuser = correction.iuser;
+          logical_side = correction.content_logical_side;
           break;
         }
       }
@@ -3813,10 +3962,20 @@ static bool composite_stack_bottom_layer_info(Span<PaintMaterialCompositeImageLa
     Vector<CompositeImageLock> locks;
     const ImBuf *ibuf = composite_image_acquire(size_image, size_iuser, locks);
     if (ibuf != nullptr) {
-      r_width = ibuf->x;
-      r_height = ibuf->y;
+      /* The map is still acquired for its colourspace even when the canvas is the logical one: the
+       * composite inherits the encoding of the map it is composited from. */
       if (r_byte_colorspace != nullptr) {
         *r_byte_colorspace = IMB_colormanagement_get_byte_colorspace(ibuf);
+      }
+      if (logical_side > 0 && use_logical_canvas) {
+        r_width = logical_side;
+        r_height = logical_side;
+      }
+      else {
+        /* The stored map's own size: a crop or an ATLAS is measured as the buffer it is, which is
+         * what a bake band's scale and a sampler of the stored map read. */
+        r_width = ibuf->x;
+        r_height = ibuf->y;
       }
     }
     composite_images_release(locks);
@@ -3850,9 +4009,13 @@ bool BKE_paint_material_channel_tracks_content_alpha(const eMaterialPaintChannel
 }
 
 bool BKE_paint_material_composite_stack_dimensions(
-    Span<PaintMaterialCompositeImageLayer> image_layers, int &r_width, int &r_height)
+    Span<PaintMaterialCompositeImageLayer> image_layers,
+    int &r_width,
+    int &r_height,
+    const bool use_logical_canvas)
 {
-  return composite_stack_bottom_layer_info(image_layers, r_width, r_height, nullptr);
+  return composite_stack_bottom_layer_info(
+      image_layers, r_width, r_height, nullptr, use_logical_canvas);
 }
 
 /**
@@ -3989,6 +4152,24 @@ uint64_t composite_mapping_hash(uint64_t hash, const PaintMaterialCompositeMappi
 uint64_t BKE_paint_material_composite_stack_hash(
     Span<PaintMaterialCompositeImageLayer> image_layers)
 {
+  const auto hash_islands = [](uint64_t hash,
+                               const Vector<PaintMaterialCompositeIsland> &islands) {
+    /* An island layout moves every texel of a Curve Patch ATLAS, so its count, rectangles and
+     * storage mappings move the hash like a row mapping does. */
+    hash = get_default_hash(hash, islands.size());
+    for (const PaintMaterialCompositeIsland &island : islands) {
+      hash *= 0x100000001b3ULL;
+      hash = get_default_hash(hash,
+                              island.logical_rect[0],
+                              island.logical_rect[1],
+                              island.logical_rect[2],
+                              island.logical_rect[3]);
+      hash = composite_mapping_hash(get_default_hash(hash, island.mapping.enabled),
+                                    island.mapping);
+    }
+    return hash;
+  };
+
   uint64_t hash = get_default_hash(image_layers.size());
   for (const PaintMaterialCompositeImageLayer &layer : image_layers) {
     /* Mix the running hash multiplicatively before each layer: #get_default_hash folds its
@@ -4044,6 +4225,10 @@ uint64_t BKE_paint_material_composite_stack_hash(
       hash = get_default_hash(hash, paint_layer_curves_hash(*layer.adjustment_curves));
     }
     hash = composite_mapping_hash(get_default_hash(hash, layer.mapping.enabled), layer.mapping);
+    /* The logical canvas a cropped map is placed on moves which texel a read lands on, so a crop
+     * whose canvas was re-described must retire the cached composite. */
+    hash = get_default_hash(hash, layer.content_logical_side);
+    hash = hash_islands(hash, layer.content_islands);
     /* The transform effects' steps move which texel the row's own maps read, so they move the hash
      * the same way the row's own mapping does: a slider on a Transform Mapping or a Mirror is a
      * pixel edit no image uid sees. */
@@ -4087,6 +4272,8 @@ uint64_t BKE_paint_material_composite_stack_hash(
       hash = get_default_hash(hash, correction.anchor_point_hash);
       hash = composite_mapping_hash(get_default_hash(hash, correction.mapping.enabled),
                                     correction.mapping);
+      hash = get_default_hash(hash, correction.content_logical_side);
+      hash = hash_islands(hash, correction.content_islands);
       hash = composite_generator_hash(hash, correction.gradient);
       /* A flat colour is not backed by an image, so its value is hashed like a row's. */
       hash = get_default_hash(hash,
@@ -4140,10 +4327,6 @@ uint64_t BKE_paint_material_composite_stack_hash(
       hash = composite_mapping_hash(get_default_hash(hash, item.coverage_mapping.enabled),
                                     item.coverage_mapping);
     }
-  }
-  if (bke::cpatch_perf::enabled()) {
-    bke::cpatch_perf::count(bke::cpatch_perf::stats().stack_hash_calls);
-    bke::cpatch_perf::maybe_log("stack_hash");
   }
   return hash;
 }
@@ -4488,13 +4671,8 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
   int width = 0;
   int height = 0;
   const char *byte_colorspace = nullptr;
-  if (!composite_stack_bottom_layer_info(image_layers, width, height, &byte_colorspace)) {
+  if (!composite_stack_bottom_layer_info(image_layers, width, height, &byte_colorspace, true)) {
     return nullptr;
-  }
-  /* Past the early null return: `cache_calls` counts calls that actually ensure an entry, so its
-   * total lines up with the rebuild/none counts below. */
-  if (bke::cpatch_perf::enabled()) {
-    bke::cpatch_perf::count(bke::cpatch_perf::stats().cache_calls);
   }
   if (byte_colorspace == nullptr) {
     /* A Gradient-only stack has no image to take the encoding from: use the channel's role, the
@@ -4577,25 +4755,6 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
 
   const bool rebuild_all = size_changed || entry.stack_hash != stack_hash || entry.dirty_full;
   const bool rebuild_region = !rebuild_all && !BLI_rcti_is_empty(&entry.dirty_region);
-  if (bke::cpatch_perf::enabled()) {
-    using namespace bke::cpatch_perf;
-    if (rebuild_all) {
-      count(stats().cache_rebuild_all);
-    }
-    else if (rebuild_region) {
-      count(stats().cache_region);
-    }
-    else {
-      count(stats().cache_none);
-    }
-    if (entry.stack_hash != stack_hash) {
-      count(stats().cache_hash_mismatch);
-    }
-    if (entry.dirty_full) {
-      count(stats().cache_dirty_full);
-    }
-    maybe_log("composite_cache_ensure");
-  }
   perf_timer.note("channel=%d %dx%d out=%dx%d layers=%d rebuild=%s (size=%d hash=%d dirty_full=%d) "
                   "region=%dx%d existed=%d pass=%016llx entry=%016llx",
                   channel,

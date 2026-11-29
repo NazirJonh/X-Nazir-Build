@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "BLI_map.hh"
 #include "BLI_math_vector_types.hh"
 
 #include "BKE_curve_patch.hh"
@@ -71,19 +72,30 @@ bke::CurvePatchParams image_curve_patch_params_resolve(ImageCurvePatchSession &s
  * image are merged into it, in that image's own pixel space. That is the rectangle the commit
  * crops a cropped Stack Layers row down to (#image_curve_patch_target_is_crop_space names the
  * images whose bounds are in the row's crop space).
+ *
+ * \a r_patch_written, when not null, is CLEARED at entry and then receives the same rectangles
+ * split per patch: keyed by #CurvePatchItem::curve_id when assigned, else by the patch's index in
+ * `session.doc.patches`. Clearing makes a reused map behave exactly like a fresh local one, so a
+ * caller cannot fold a previous draw's islands into this one. The overall union stays the union of
+ * these islands plus nothing else -- the crop lifecycle uses the split to build islands instead of
+ * one bounding box.
  */
 void image_curve_patch_raster_draw(bContext *C,
                                    ImageCurvePatchSession &session,
-                                   WrittenBounds *r_written = nullptr);
+                                   WrittenBounds *r_written = nullptr,
+                                   Map<int, WrittenBounds> *r_patch_written = nullptr);
 
 /**
  * Commit-time draw: rebuild with `final_quality = true`, then draw. The caller is responsible for
  * restoring tiles to the anchor state before calling this and for closing the undo step after
  * (spec §10). \a r_written receives the written bounds exactly as in #image_curve_patch_raster_draw.
+ * \a r_patch_written is cleared at entry and receives the per-patch split, exactly as in
+ * #image_curve_patch_raster_draw.
  */
 void image_curve_patch_raster_draw_final(bContext *C,
                                          ImageCurvePatchSession &session,
-                                         WrittenBounds *r_written = nullptr);
+                                         WrittenBounds *r_written = nullptr,
+                                         Map<int, WrittenBounds> *r_patch_written = nullptr);
 
 /* \} */
 

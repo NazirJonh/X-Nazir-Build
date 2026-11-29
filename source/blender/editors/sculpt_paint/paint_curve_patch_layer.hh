@@ -28,6 +28,7 @@
 #include "DNA_material_types.h"
 
 #include "BKE_curves.hh"
+#include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_edit.hh"
 
 namespace blender {
@@ -545,6 +546,40 @@ bool curve_patch_layer_row_map_reset(Material &ma, MaterialPaintLayer &row, int 
 void curve_patch_layer_content_expand(Material &ma, MaterialPaintLayer &row);
 
 /**
+ * Capture the content layout a session entry opens with, BEFORE any expand clears it, shared by
+ * the 3D and 2D entries so the ATLAS special case exists once. Fills \a r_content_rect (stage-A
+ * rectangle, zeroed when unreadable), \a r_entry_regions (checked layout, zeroed to FULL on
+ * failure), \a r_entry_regions_known, \a r_rect_cropped and \a r_was_cropped.
+ *
+ * Refuses (returns false) a payload that CLAIMS ATLAS while the checked read fails -- an
+ * unreadable or differently sized channel map, a remap. Falling back to stage-A would read the row
+ * as full and let the session stamp full-UV into atlas storage, which the commit cannot then
+ * measure and refuses to crop. \a reports may be null; the caller reports its own message then.
+ */
+bool curve_patch_layer_content_entry_capture(Material &ma,
+                                             MaterialPaintLayer &row,
+                                             float r_content_rect[4],
+                                             PaintLayerContentRegions &r_entry_regions,
+                                             bool &r_entry_regions_known,
+                                             bool &r_rect_cropped,
+                                             bool &r_was_cropped,
+                                             ReportList *reports = nullptr);
+
+/**
+ * Expand the layout \a entry_regions_known / \a entry_layout captured at a session entry to the
+ * full logical map, then verify the row reads as full. An ATLAS goes through
+ * #BKE_paint_layers_content_regions_expand; any other layout through
+ * #curve_patch_layer_content_expand. Returns false when the expand failed or the row still reads
+ * cropped: the caller must refuse the entry, because a full-UV stamp into remaining cropped
+ * storage would land in the wrong place. \a reports may be null.
+ */
+bool curve_patch_layer_content_entry_expand(Material &ma,
+                                            MaterialPaintLayer &row,
+                                            bool entry_regions_known,
+                                            int entry_layout,
+                                            ReportList *reports = nullptr);
+
+/**
  * Crop \a row's full maps to \a written_px (the exclusive pixel rectangle the re-stamp wrote, in
  * the map's coordinates): expanded by the image's seam margin and two texels, rounded up to a
  * multiple of 64 with a minimum side of 64, and clamped to the map. Records the matching UV
@@ -572,17 +607,80 @@ bool curve_patch_layer_content_crop(Material &ma,
                                     bool exact = false);
 
 /**
+ * Store the pixels a re-stamp wrote as the row's content layout: one independent region per
+ * connected group of \a patch_px (their per-patch written bounds, in the map's pixels), packed into
+ * one atlas per channel when that is smaller than both the stage-A union rectangle and the full
+ * map.
+ *
+ * The caller passes the raw written rectangles; the seam margin (`image->seam_margin + 2`) and the
+ * rounding are applied here, exactly like a stage-A crop. Nothing is stored when the row is already
+ * cropped (the lifecycle always expands first), the list is empty, the row remaps, is projected,
+ * has an active UV-transform effect, its maps are not the single-tile shape, or a channel map is
+ * shared with another row (#BKE_paint_layers_content_maps_shared) -- the row then stays FULL with
+ * a truthful layout. A layout that would not be smaller than the full map also keeps the row
+ * FULL.
+ *
+ * With \a exact_entry the given layout is re-applied as it is -- no margin, no rounding, no
+ * re-packing: the cancel counterpart of the entry expand. A single rectangle cannot describe an
+ * ATLAS entry, which is why the exact path takes the regions rather than
+ * #curve_patch_layer_content_crop's one rectangle.
+ *
+ * \a bmain is the database #BKE_paint_layers_content_maps_shared scans for a map another layered
+ * material reads; null falls back to the global main (and an absent global checks only \a ma).
+ *
+ * \return whether the requested layout was stored. The ordinary path returns false whenever it
+ * refused or kept the row FULL. The `exact_entry` path returns the layout-apply verdict, so a FULL
+ * entry returns true while the row stays FULL (that is the layout the entry already had, and there
+ * is nothing to write).
+ */
+bool curve_patch_layer_content_crop_patches(
+    Material &ma,
+    MaterialPaintLayer &row,
+    Span<rcti> patch_px,
+    const PaintLayerContentRegions *exact_entry = nullptr,
+    Main *bmain = nullptr);
+
+/**
  * The written-pixel rectangle of a live layer session's final re-stamp, or false when the session
  * has no image effect or wrote no pixels.
+ *
+ * Reserved for the headless/union-copy paths (#SCULPT_OT_curve_patch_apply) and the tests: the 3D
+ * commit and the passive re-stamp read the per-patch rectangles through
+ * #curve_patch_layer_session_patch_rects instead.
  */
 bool curve_patch_layer_session_written_rect(const CurvePatchSession &session, rcti &r_rect);
+
+/**
+ * The non-empty per-patch written rectangles of a live session's primary effect (see
+ * #CurvePatchEffect::patch_bounds), or an empty vector when the effect tracks none (or wrote no
+ * pixel). Read before the session is freed: the effect owns the bounds until its next re-stamp.
+ * These are the raw rectangles #curve_patch_layer_content_crop_patches expects, so the commit and
+ * the passive re-stamp keep the islands they actually wrote instead of one bounding box.
+ */
+Vector<rcti> curve_patch_layer_session_patch_rects(const CurvePatchSession &session);
+
+/**
+ * The per-patch counterpart of #curve_patch_layer_content_crop_after_session, used by the 3D commit
+ * and the cancel paths: records \a patch_px as the row's layout (or, with \a exact_entry, restores
+ * the entry layout exactly), then brings the generated tree and the editors up to date when the
+ * stored layout actually changed. Safe with a material freed in the meantime; \a C may be null (a
+ * test or a headless caller), which only tags the material. \a bmain is forwarded to the shared-map
+ * check; null falls back to the context's main, then to the global one.
+ */
+void curve_patch_layer_content_crop_after_session_patches(
+    Material *ma,
+    const bUUID &row_marker,
+    Span<rcti> patch_px,
+    const PaintLayerContentRegions *exact_entry,
+    bContext *C,
+    Main *bmain = nullptr);
 
 /**
  * Crop (or, with \a written_px null/empty, leave full and clear the flag) the row \a row_marker of
  * \a ma after its session ended. A commit crops whatever it wrote, including the FIRST commit of a
  * row that entered full -- that is the bootstrap of the optimization. The cancel/restore paths
- * instead pass the stored entry rectangle and only for a row that entered cropped. \a was_cropped
- * only names the state for the diagnostics of the empty-rectangle case. \a exact is forwarded to
+ * instead pass the stored entry rectangle and only for a row that entered cropped. \a exact is
+ * forwarded to
  * #curve_patch_layer_content_crop -- the cancel passes true to reproduce the entry rectangle
  * exactly. Safe with a material that has been freed in the meantime (the pointer is looked up by
  * database identity): a dead material or missing row does nothing.

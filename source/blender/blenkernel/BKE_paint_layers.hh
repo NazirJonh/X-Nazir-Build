@@ -26,6 +26,7 @@
 #include "BLI_function_ref.hh"
 #include "BLI_math_base.h"
 #include "BLI_math_vector_types.hh"
+#include "BLI_rect.h"
 #include "BLI_set.hh"
 #include "BLI_span.hh"
 #include "BLI_string.h"
@@ -991,10 +992,14 @@ MaterialPaintLayer *BKE_paint_layers_curve_patch_effect_add(Material &ma,
 
 /**
  * Record \a rect (min_u, min_v, max_u, max_v in the raw content UV of the base tile) as the stored
- * content rectangle of \a row, and mark the row cropped. The logical map side is taken from
- * \a ma's current map size (4096 when it names none). Refused (the payload is left as it was) when
- * \a row is not a Curve Patch row with a payload, \a rect has no positive area, or the row's
- * mapping remaps the content.
+ * content rectangle of \a row, and mark the row cropped. This is the stage-A view of a SINGLE
+ * layout: the same call also records region 0, `[0,1]²` as its storage rect, the atlas size and the
+ * logical side, so #BKE_paint_layers_content_regions_get reads the same layout and never a stale
+ * side. The logical map side is taken from \a ma's current map size (4096 when it names none).
+ * Refused (the payload is left as it was) when \a row is not a Curve Patch row with a payload,
+ * \a rect has no positive area or is not inside the unit square (the rule the region reader
+ * applies, so an A write can never store a SINGLE no reader accepts), or the row's mapping remaps
+ * the content.
  */
 void BKE_paint_layers_content_rect_set(Material &ma,
                                        MaterialPaintLayer &row,
@@ -1031,7 +1036,12 @@ bool BKE_paint_layers_content_rect_get_unchecked(const Material &ma,
                                                  const MaterialPaintLayer &row,
                                                  float r_rect[4]);
 
-/** Drop the stored rectangle and the cropped flag of \a row: its maps are full-size again. */
+/**
+ * Drop the stored rectangle and the cropped flag of \a row: its maps are full-size again. Every
+ * field of the one layout is returned to FULL -- the layout number, the region count and arrays,
+ * the atlas size and the logical side too -- so an A clear cannot leave a payload still claiming a
+ * SINGLE or ATLAS layout.
+ */
 void BKE_paint_layers_content_rect_clear(Material &ma, MaterialPaintLayer &row);
 
 /**
@@ -1051,8 +1061,15 @@ void BKE_paint_layers_content_rect_clear(Material &ma, MaterialPaintLayer &row);
  * resize existing maps, so the stored crop remains valid for them until they are actually replaced.
  * A remapping row keeps its stored crop (its maps still match; the crop simply does not apply while
  * the mapping exists). Call on the main thread; it walks the stack and may tag \a ma.
+ *
+ * \a content_regions_prevalidated says #BKE_paint_layers_content_regions_sync has just run on \a ma
+ * (the order #BKE_paint_layers_regenerate_tagged uses). That sync judges every SINGLE/ATLAS layout
+ * against the stored maps and clears a stale one to FULL, so those layouts need no second
+ * validation -- and paying it would acquire every channel map again for each cropped row. Only the
+ * FULL layout (a stage-A file whose CROPPED bit predates the layout field) is still checked here.
  */
-void BKE_paint_layers_content_rect_sync(Material &ma);
+void BKE_paint_layers_content_rect_sync(Material &ma,
+                                        bool content_regions_prevalidated = false);
 
 /**
  * The pixel size of the map stored in \a row's first channel record that carries one (whatever its
@@ -1073,6 +1090,17 @@ int64_t BKE_paint_layers_content_maps_memory(const Material &ma,
                                              const MaterialPaintLayer &row,
                                              int *r_maps_num,
                                              int2 *r_side);
+
+/**
+ * One rectangle copy of a content repack: take \a size pixels at \a src_pos of the old buffer and
+ * put them at \a dst_pos of the new one. Positions may be negative and are clipped against both
+ * buffers, so a copy that hangs over an edge contributes only the part inside.
+ */
+struct PaintLayerContentCopy {
+  int2 src_pos;
+  int2 dst_pos;
+  int2 size;
+};
 
 /**
  * Whether \a image stores its content in one buffer that a crop can resize: a non-tiled image, or a
@@ -1109,6 +1137,23 @@ bool BKE_paint_layers_content_image_resize(Image &image,
                                            const float4 &fill);
 
 /**
+ * The multi-copy form of #BKE_paint_layers_content_image_resize: give \a image a buffer of
+ * \a new_size, fill it with \a fill, then apply every entry of \a copies to the new buffer. Each
+ * copy is clipped against both the old and the new buffer, so negative or overhanging positions
+ * copy only what lies inside. This is how a full logical map is packed into an atlas (one copy per
+ * island) or an atlas is expanded back (one copy per island into its logical place).
+ *
+ * Buffer kind, byte / float nature, tiled single-tile handling and the partial update are exactly
+ * those of #BKE_paint_layers_content_image_resize. \return false when \a new_size is not positive,
+ * any copy has a negative size, the image has no buffer, or the image is not single-buffer or a
+ * tiled single-tile map. A single-buffer image is left as it was on failure.
+ */
+bool BKE_paint_layers_content_image_repack(Image &image,
+                                           int2 new_size,
+                                           Span<PaintLayerContentCopy> copies,
+                                           const float4 &fill);
+
+/**
  * Apply #BKE_paint_layers_content_image_resize to every map of \a row: every channel record that
  * carries an image, whether its channel is enabled or disabled (a disabled record keeps its map
  * and may be switched back on). A map shared by two records is resized once.
@@ -1129,6 +1174,206 @@ bool BKE_paint_layers_content_maps_resize(Material &ma,
                                           int2 dst_pos,
                                           int2 copy_size,
                                           const float4 &fill);
+
+/**
+ * The multi-copy form of #BKE_paint_layers_content_maps_resize: apply
+ * #BKE_paint_layers_content_image_repack to every unique map of \a row (enabled or disabled
+ * channels alike), so all channels keep one storage rule. Every target is validated before any of
+ * them is touched; a row with no maps reports true. The material is not tagged.
+ *
+ * \return false when the arguments are invalid or any target map cannot be repacked.
+ */
+bool BKE_paint_layers_content_maps_repack(Material &ma,
+                                          MaterialPaintLayer &row,
+                                          int2 new_size,
+                                          Span<PaintLayerContentCopy> copies,
+                                          const float4 &fill);
+
+/**
+ * One independent content region of a Curve Patch row: where it lies in the content UV and where
+ * its pixels are stored. For #MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE the two are the same rectangle
+ * (the map is the region); for #MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS \a storage_rect points into
+ * the shared atlas.
+ */
+struct PaintLayerContentRegion {
+  float logical_rect[4];
+  float storage_rect[4];
+};
+
+/**
+ * The content layout of a Curve Patch row, as read from its payload:
+ * - \a layout is #eMaterialPaintLayerContentLayout;
+ * - \a region_num entries of \a regions are valid;
+ * - \a atlas_size is the stored map size (the atlas for ATLAS, the region for SINGLE, the full
+ *   logical map for FULL);
+ * - \a logical_side is the logical canvas side the logical rects are measured against;
+ * - \a logical_footprint is the union of the logical rects in pixels at #logical_side, i.e. the
+ *   density of the content, which is *not* the size of the stored atlas.
+ */
+struct PaintLayerContentRegions {
+  int layout;
+  int region_num;
+  int2 atlas_size;
+  int logical_side;
+  int2 logical_footprint;
+  /** #MA_CURVE_PATCH_CONTENT_REGION_MAX entries (the DNA array size is 8). */
+  PaintLayerContentRegion regions[8];
+};
+
+/**
+ * What #BKE_paint_layers_content_regions_build did with the written pixels: how many islands they
+ * formed after rounding and merging, and whether the 8-region cap had to merge any. Diagnostics
+ * only; the layout itself is in #PaintLayerContentRegions.
+ */
+struct PaintLayerContentBuildInfo {
+  int island_num = 0;
+  bool capped = false;
+};
+
+/**
+ * Read the content layout of \a row into \a r_regions and return true only when the payload
+ * describes the maps actually stored. A row that is not a Curve Patch row is false: it has no
+ * content layout at all. A payload with no layout of its own reads as FULL, or as SINGLE when the
+ * stage-A #MA_CURVE_PATCH_CONTENT_CROPPED flag is set (the rectangle then comes from
+ * #MaterialPaintLayerCurvePatch::content_rect).
+ *
+ * FULL needs no validation beyond the row shape. SINGLE validates exactly like
+ * #BKE_paint_layers_content_rect_get: one region, the stage-A rectangle still matches every stored
+ * map, and the mapping does not remap. ATLAS requires 2..8 regions with positive area inside
+ * [0,1], pairwise non-intersecting logical rects after rounding to pixels at \a logical_side,
+ * pairwise non-intersecting storage rects after rounding to atlas pixels, logical and storage
+ * pixel sizes within one texel of each other, and every stored map equal to \a atlas_size within
+ * one texel. \a logical_side comes from #MaterialPaintLayerCurvePatch::content_logical_side; only
+ * a stage-A payload has none and falls back to its recorded `content_map_size`. A remapping row is
+ * never cropped. A map whose buffer cannot be read yields false, as in the stage-A reader: nothing
+ * can be validated then.
+ */
+bool BKE_paint_layers_content_regions_get(const Material &ma,
+                                          const MaterialPaintLayer &row,
+                                          PaintLayerContentRegions &r_regions);
+
+/**
+ * The layout of \a row without reading any image buffer: the same payload, shape and geometry
+ * validation as #BKE_paint_layers_content_regions_get, but no map is acquired. Use it only where
+ * the cost of a buffer read per redraw is not acceptable (a description-only path); every real
+ * sampling/composite path must use the checked reader, or a stale payload could crop the CPU side
+ * while the generated graph still reads the full map.
+ */
+bool BKE_paint_layers_content_regions_get_unchecked(const Material &ma,
+                                                    const MaterialPaintLayer &row,
+                                                    PaintLayerContentRegions &r_regions);
+
+/**
+ * Decide which content layout a row that just wrote \a patch_px should store, without touching the
+ * payload or any map: the pure geometry of the atlas packer, exposed so the lifecycle does not
+ * have to duplicate the packing rules.
+ *
+ * \a patch_px are the raw written bounds in the pixels of a map of side \a map_side; \a margin is
+ * the seam reach the lifecycle wants added (stage A grows its crop by `seam_margin + 2`), so the
+ * caller must not pre-expand them. The result is SINGLE when one island (or the stage-A union
+ * rectangle) is the better store, ATLAS when the packed atlas is strictly smaller than both the
+ * union rectangle and the full map, and FULL when nothing usable was written. A non-positive
+ * \a map_side is the only false answer; otherwise \a r_regions always holds a usable layout.
+ * \a r_info, when given, receives how many islands the patches formed before the cap merged any.
+ */
+bool BKE_paint_layers_content_regions_build(int map_side,
+                                            Span<rcti> patch_px,
+                                            int margin,
+                                            PaintLayerContentRegions &r_regions,
+                                            PaintLayerContentBuildInfo *r_info = nullptr);
+
+/**
+ * Record \a regions as the content layout of \a row. Only the shape is validated (region counts,
+ * rectangles with positive area inside [0,1], non-intersecting pixel rects); the stored maps are
+ * not read, so the caller records a layout it has just made. FULL clears the layout. SINGLE also
+ * writes the stage-A #MaterialPaintLayerCurvePatch::content_rect fields and stores `[0,1]²` as the
+ * region's storage rect, so every stage-A reader keeps working. ATLAS writes its arrays, atlas
+ * size and #MaterialPaintLayerCurvePatch::content_logical_side, but deliberately leaves the
+ * stage-A `CROPPED` flag, rectangle and map size zero: an ATLAS is not a stage-A crop, so an old
+ * reader reads the stored atlas as a full map instead of sampling it through a crop mapping, and
+ * the stage-A sync has nothing to erase. The logical side is \a regions.logical_side, or the
+ * material's current map side when it names none. Refused (the payload is left as it was) when the
+ * row is not a Curve Patch row with a payload, the layout is unknown, or the shape is invalid.
+ */
+void BKE_paint_layers_content_regions_set(Material &ma,
+                                          MaterialPaintLayer &row,
+                                          const PaintLayerContentRegions &regions);
+
+/** Drop the layout of \a row: the row is FULL again. The stored maps are not touched. */
+void BKE_paint_layers_content_regions_clear(Material &ma, MaterialPaintLayer &row);
+
+/**
+ * Crop the stored maps of \a row to \a regions and record it: the storage side of
+ * #BKE_paint_layers_content_regions_set, which only writes the description.
+ *
+ * The layout is used as given and never re-decided. FULL does nothing and reports true. SINGLE
+ * copies the one region's pixels from its logical place to `(0, 0)` and resizes the maps to
+ * \a regions.atlas_size. ATLAS copies every region from its logical pixel rectangle to its storage
+ * pixel rectangle (each copy clipped against both buffers) and resizes the maps to
+ * \a regions.atlas_size. Everything outside the copies becomes transparent black.
+ *
+ * The layout and every target map are validated before any map is touched, so an invalid layout or
+ * an unreadable map leaves both the maps and the payload as they were. A remapping row is refused.
+ * The caller is responsible for the shared-map rule (#BKE_paint_layers_content_maps_shared): this
+ * helper does not check it and would overwrite a map another row reads.
+ *
+ * The copies are expressed in logical pixels, so \a row must currently be FULL: its maps must hold
+ * the whole logical canvas at \a regions.logical_side (within one texel, every map matching). A row
+ * that already stores a SINGLE or ATLAS layout is refused rather than sampled through the atlas;
+ * call #BKE_paint_layers_content_regions_expand first.
+ *
+ * \return false when \a row has no Curve Patch payload, is not currently FULL, its maps do not
+ * match the full logical side, the layout is unknown or invalid, or the maps cannot be repacked.
+ */
+bool BKE_paint_layers_content_regions_apply(Material &ma,
+                                            MaterialPaintLayer &row,
+                                            const PaintLayerContentRegions &regions);
+
+/**
+ * Undo #BKE_paint_layers_content_regions_apply: expand the stored maps of \a row back to the full
+ * logical canvas and clear the layout.
+ *
+ * FULL does nothing and reports true. Otherwise every region is copied from its storage pixel
+ * rectangle to its logical pixel rectangle (each copy clipped against both buffers), the maps are
+ * resized to `logical_side x logical_side`, everything else becomes transparent black, and the
+ * layout is cleared so the row reads as FULL.
+ *
+ * Every target map is validated before any is written, but the repack itself installs the maps one
+ * by one: a later allocation failure can leave earlier maps expanded while the payload still reads
+ * ATLAS. \return false then, and the caller must treat the row as mixed storage (re-read the layout
+ * and re-expand, or self-heal) rather than assuming the maps were untouched.
+ *
+ * \return false when \a row has no Curve Patch payload, its layout cannot be read, or the maps
+ * cannot be repacked.
+ */
+bool BKE_paint_layers_content_regions_expand(Material &ma, MaterialPaintLayer &row);
+
+/**
+ * Re-validate every stored content layout of \a ma against the row's stored maps and clear the
+ * layout of a row whose maps no longer match it: the self-heal after a load or an undo, run next
+ * to #BKE_paint_layers_content_rect_sync so the file stops claiming a layout its maps were
+ * replaced under. Only a row that claims something is inspected: a FULL row (no stage-A crop and
+ * no layout) is never touched, and the size queries happen only for a row that claims a SINGLE
+ * region, a stage-A crop or an ATLAS. A `Valid` layout is kept as it is; an `Unreadable` map (the
+ * buffer could not be read) also keeps it, so a temporary I/O failure cannot make the loss
+ * permanent, and a layout number this code does not know is left alone for a future reader to
+ * judge. No map is written, resized or replaced. The mapping-remap rule is *not* applied: a
+ * remapping row keeps its stored layout, which simply does not apply while the mapping exists.
+ * Only a material that actually lost a layout is tagged.
+ */
+void BKE_paint_layers_content_regions_sync(Material &ma);
+
+/**
+ * Whether any channel map of \a row (enabled or not) is also a channel map of another row: of
+ * \a ma itself, or -- when \a bmain is not null -- of any other layered material in it. Every row
+ * is visited, its effects and mask items included, because packing an atlas would overwrite pixels
+ * those rows read too; the packer must refuse while this is true (see the design's shared-map rule
+ * for the Link Controller). A row with no maps shares nothing. \a bmain null checks \a ma only,
+ * for a caller that has no database. Read-only; never tags the material.
+ */
+bool BKE_paint_layers_content_maps_shared(Main *bmain,
+                                          const Material &ma,
+                                          const MaterialPaintLayer &row);
 
 /** \} */
 
@@ -4111,9 +4356,15 @@ bool BKE_paint_layers_bake_render_node(
     int out_height = 0);
 
 /**
- * The pixel dimensions of \a layer's content in \a channel, the size a bake defaults to. For a
- * tiled stack this is the canvas of the context's tile: every tile of one image shares the
- * resolution, and the row's maps are read on that tile.
+ * The stored pixel dimensions of \a layer's content in \a channel, the size a bake defaults to and
+ * the scale a bake band's rectangle is carried through. For a tiled stack this is the canvas of the
+ * context's tile: every tile of one image shares the resolution, and the row's maps are read on
+ * that tile.
+ *
+ * A cropped or ATLAS row answers with its stored map's, or atlas', own size rather than with the
+ * logical canvas the crop is part of: it is the map's buffers this is about. The bake render's
+ * canvas is the logical one and is chosen from the content regions instead
+ * (#BKE_paint_layers_content_regions_get).
  */
 bool BKE_paint_layers_row_dimensions(const Material &ma,
                                      const MaterialPaintLayer &layer,

@@ -36,6 +36,7 @@
 
 #include "BKE_curve_patch.hh"
 #include "BKE_curves.hh"
+#include "BKE_paint_layers.hh"
 
 #include "ED_view3d.hh"
 
@@ -490,6 +491,17 @@ struct CurvePatchSession {
    * Only a row that started cropped is cropped again on commit; a full row keeps its full storage,
    * so entering a session on an ordinary effect changes nothing about it. */
   bool layer_content_was_cropped = false;
+  /** The row's content layout when the session entered, captured before the entry expand clears
+   * it. A cancel re-applies exactly this set (#curve_patch_layer_content_crop_patches with
+   * `exact_entry`), so a session on an ATLAS row comes back as the same atlas instead of one
+   * freshly measured union rectangle. Only #layer_entry_regions_known says whether the payload
+   * could actually be read: the source leaves the struct untouched on failure, and its zero bytes
+   * must never reach `regions_apply`. */
+  PaintLayerContentRegions layer_entry_regions = {};
+  /** Whether #layer_entry_regions holds a layout read from the row at entry. False for a row whose
+   * payload could not be read; the cancel then leaves the expanded map FULL rather than restore
+   * indeterminate regions. */
+  bool layer_entry_regions_known = false;
   /** Set while the source refresh re-publishes the document from the external curve objects: the
    * restamp that follows must not write the freshly read curves straight back into them. */
   bool layer_object_sync_suspended = false;

@@ -1024,6 +1024,25 @@ enum eMaterialPaintLayerCurvePatchContentFlag {
   MA_CURVE_PATCH_CONTENT_CROPPED = 1 << 0,
 };
 
+
+/** The maximum number of independent content regions one Curve Patch row may store. */
+#define MA_CURVE_PATCH_CONTENT_REGION_MAX 8
+
+/**
+ * #MaterialPaintLayerCurvePatch::content_layout: how the row's content is laid out inside its
+ * channel maps. Zero reads as #MA_CURVE_PATCH_CONTENT_LAYOUT_FULL, the state every file written
+ * before the layout existed has; a file with only #MA_CURVE_PATCH_CONTENT_CROPPED reads as
+ * #MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE, the stage-A crop.
+ */
+enum eMaterialPaintLayerContentLayout {
+  /** The maps cover the full logical canvas. */
+  MA_CURVE_PATCH_CONTENT_LAYOUT_FULL = 0,
+  /** One region; each map is the region at 1:1 resolution (the stage-A crop). */
+  MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE = 1,
+  /** Two or more regions packed into one rectangular atlas per channel. */
+  MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS = 2,
+};
+
 /**
  * The owned payload of a #MA_PAINT_LAYER_SOURCE_CURVE_PATCH row: the curve container and the
  * brush snapshot assigned to the row (null until a Paint Brush is assigned; the row is added
@@ -1061,6 +1080,32 @@ struct MaterialPaintLayerCurvePatch {
    * rectangle to pixels. Zero falls back to the material's current map size.
    */
   int content_map_size = 0;
+  /** #eMaterialPaintLayerContentLayout. Zero is FULL, so older files read as full-size maps. */
+  int content_layout = MA_CURVE_PATCH_CONTENT_LAYOUT_FULL;
+  /** Number of valid entries in #content_logical_rect / #content_storage_rect, 0..8. */
+  int content_region_num = 0;
+  /**
+   * The content regions in the UV space of the base tile (1001): min_u, min_v, max_u, max_v per
+   * region. The first #content_region_num entries are valid for
+   * #MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE and #MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS, and ignored
+   * for #MA_CURVE_PATCH_CONTENT_LAYOUT_FULL (a full map covers the whole canvas).
+   */
+  float content_logical_rect[8][4] = {};
+  /**
+   * The same regions inside the stored atlas (for SINGLE, inside the map itself): min_u, min_v,
+   * max_u, max_v per region.
+   */
+  float content_storage_rect[8][4] = {};
+  /** The stored atlas size in pixels; for SINGLE the size of the one map. */
+  int content_atlas_size[2] = {};
+  /**
+   * The logical (material) side the region rects are measured against. Written with the layout so
+   * an ATLAS row keeps its density without borrowing the stage-A #content_map_size. Zero in files
+   * written before the layout existed, which then fall back to #content_map_size.
+   */
+  int content_logical_side = 0;
+  /* Pads the layout fields to the 8-byte payload multiple the file format expects. */
+  char _pad2[4] = {};
 };
 
 /** #MaterialPaintLayer::kind_subtype of a #MA_PAINT_LAYER_SOURCE_ANCHOR_POINT row. */

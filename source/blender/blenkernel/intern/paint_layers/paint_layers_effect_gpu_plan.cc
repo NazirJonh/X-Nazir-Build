@@ -63,15 +63,17 @@ namespace blender {
  */
 bool anchor_slice_layer_is_texel_exact(const PaintMaterialCompositeImageLayer &layer)
 {
-  /* A projection moves texels as well: it bakes the map through the object's UV layout. */
+  /* A projection moves texels as well: it bakes the map through the object's UV layout. A Curve
+   * Patch ATLAS does too: its islands place a map by region, so a rectangle of the slice is not a
+   * rectangle of the stored map. */
   if (layer.mapping.enabled || layer.mapping.projection.present ||
-      !BLI_uuid_is_nil(layer.anchor_point_reader))
+      !layer.content_islands.is_empty() || !BLI_uuid_is_nil(layer.anchor_point_reader))
   {
     return false;
   }
   for (const PaintMaterialCompositeCorrection &correction : layer.content_corrections) {
     if (correction.mapping.enabled || correction.mapping.projection.present ||
-        !BLI_uuid_is_nil(correction.anchor_point_reader))
+        !correction.content_islands.is_empty() || !BLI_uuid_is_nil(correction.anchor_point_reader))
     {
       return false;
     }

@@ -260,6 +260,15 @@ bool row_source_region(const Material &ma,
   if (!row.children.is_empty()) {
     return false;
   }
+  /* An ATLAS row stores packed islands whose logical places the described mapping does not carry:
+   * a rectangle of the packed map is no bound of where the row's content lands. The bake keeps its
+   * whole or footprint path. The payload alone decides, without acquiring the maps. */
+  PaintLayerContentRegions regions;
+  if (BKE_paint_layers_content_regions_get_unchecked(ma, row, regions) &&
+      regions.layout == MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS)
+  {
+    return false;
+  }
   /* A row the planner keeps live is never baked: its own mapping is applied by the graph when the
    * map is read, not laid into the map, so the described chain would bound the live read rather
    * than the map's content. The same blocked test the planner's candidate check reads. */

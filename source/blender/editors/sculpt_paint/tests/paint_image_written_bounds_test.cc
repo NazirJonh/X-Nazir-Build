@@ -8,6 +8,11 @@
  */
 
 #include "../paint_image_written_bounds.hh"
+#include "../paint_curve_patch_effect.hh"
+
+#include <memory>
+
+#include "BLI_map.hh"
 
 #include "testing/testing.h"
 
@@ -117,6 +122,40 @@ TEST(paint_image_written_bounds, a_copy_group_run_starts_one_texel_past_its_dest
   WrittenBounds empty;
   add_copy_group_run(empty, 10, 0, 6);
   EXPECT_TRUE(empty.is_empty());
+}
+
+TEST(paint_image_written_bounds, per_patch_runs_stay_in_their_patch)
+{
+  WrittenBounds all;
+  Map<int, WrittenBounds> per_patch;
+  add_accepted_run_to_patch(all, per_patch, 7, 100, 10, 2, 5);
+  add_accepted_run_to_patch(all, per_patch, 7, 100, 11, 0, 1);
+  add_accepted_run_to_patch(all, per_patch, 9, 500, 600, 4, 5);
+  ASSERT_EQ(per_patch.size(), 2);
+  EXPECT_EQ(per_patch.lookup(7).as_exclusive_rcti(), rcti(100, 106, 10, 12));
+  EXPECT_EQ(per_patch.lookup(9).as_exclusive_rcti(), rcti(504, 506, 600, 601));
+  EXPECT_EQ(all.as_exclusive_rcti(), rcti(100, 506, 10, 601));
+}
+
+TEST(paint_image_written_bounds, an_inverted_per_patch_run_creates_no_entry)
+{
+  /* "Nothing accepted" must not leave an empty island behind: the map stays untouched and the
+   * overall union stays empty. */
+  WrittenBounds all;
+  Map<int, WrittenBounds> per_patch;
+  add_accepted_run_to_patch(all, per_patch, 3, 10, 20, 5, 4);
+  EXPECT_TRUE(per_patch.is_empty());
+  EXPECT_TRUE(all.is_empty());
+}
+
+TEST(paint_image_written_bounds, a_non_image_effect_has_no_per_patch_bounds)
+{
+  /* Through the BASE interface, which is all Task 6 can see: the default says "no per-patch data"
+   * with a null pointer, distinct from an empty map. */
+  const std::unique_ptr<CurvePatchEffect> effect = curve_patch_effect_mask_create();
+  ASSERT_TRUE(effect);
+  const CurvePatchEffect &base = *effect;
+  EXPECT_EQ(base.patch_bounds(), nullptr);
 }
 
 TEST(paint_image_written_bounds, merging_two_unions_keeps_the_far_corners)

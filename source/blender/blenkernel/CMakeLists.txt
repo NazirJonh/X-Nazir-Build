@@ -287,6 +287,10 @@ set(SRC
   intern/paint_layers/paint_layers_copy.cc
   intern/paint_layers/paint_layers_convert.cc
   intern/paint_layers/paint_layers_content_rect.cc
+  intern/paint_layers/paint_layers_content_rect.hh
+  intern/paint_layers/paint_layers_content_regions.cc
+  intern/paint_layers/paint_layers_content_pack.cc
+  intern/paint_layers/paint_layers_content_pack.hh
   intern/paint_layers/paint_layers_content_image.cc
   intern/paint_layers/paint_layers_blend_tier.cc
   intern/paint_layers/paint_layers_kind.cc
@@ -490,7 +494,6 @@ set(SRC
   BKE_constraint.h
   BKE_context.hh
   BKE_cpp_types.hh
-  BKE_cpatch_perf.hh
   BKE_crazyspace.hh
   BKE_cryptomatte.h
   BKE_cryptomatte.hh
@@ -961,6 +964,7 @@ if(WITH_GTESTS)
     intern/paint_layers/tests/paint_layers_chain_test.cc
     intern/paint_layers/tests/paint_layers_blend_tier_test.cc
     intern/paint_layers/tests/paint_layers_correction_bake_test.cc
+    intern/paint_layers/tests/paint_layers_content_pack_test.cc
     intern/paint_layers/tests/paint_layers_curve_patch_test.cc
     intern/paint_layers/tests/paint_layers_composite_mesh_map_test.cc
     intern/paint_layers/tests/paint_layers_description_test.cc

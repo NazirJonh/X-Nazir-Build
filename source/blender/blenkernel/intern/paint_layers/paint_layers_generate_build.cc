@@ -567,24 +567,15 @@ bool PaintLayersTreeBuilder::mapping_apply(bNodeTree &tree,
   return true;
 }
 
-bNode *PaintLayersTreeBuilder::content_crop_mapping_add(bNodeTree &tree,
-                                                       const MaterialPaintLayer &row,
-                                                       bNode &map,
-                                                       Vector<bNode *> &r_nodes)
+/** A Math node of \a operation placed on the grid; null when it cannot be made. */
+static bNode *clip_math_add(bNodeTree &tree, layout::LayoutGrid &grid, const int operation);
+
+bNode *PaintLayersTreeBuilder::content_crop_rect_mapping_add(bNodeTree &tree,
+                                                            const float location[2],
+                                                            const float scale[2],
+                                                            bNode &map,
+                                                            Vector<bNode *> &r_nodes)
 {
-  /* The crop composes the raw content UV with the rectangle the map was stored for. A projection
-   * or a transform effect addresses the map through coordinates of its own, so the rectangle no
-   * longer says where its pixels sit; those rows read their maps uncropped. */
-  if (BKE_paint_layers_projection_applies(ma_, row)) {
-    return nullptr;
-  }
-  if (!BKE_paint_layers_active_uv_transform_effects(ma_, row).is_empty()) {
-    return nullptr;
-  }
-  float rect[4];
-  if (!BKE_paint_layers_content_rect_get(ma_, row, rect)) {
-    return nullptr;
-  }
   bNodeSocket *vector = socket_in(map, "Vector");
   if (vector == nullptr) {
     return nullptr;
@@ -598,28 +589,23 @@ bNode *PaintLayersTreeBuilder::content_crop_mapping_add(bNodeTree &tree,
     return nullptr;
   };
   bNodeSocket *mapping_vector = socket_in(*mapping, "Vector");
-  bNodeSocket *location = socket_in(*mapping, "Location");
-  bNodeSocket *scale = socket_in(*mapping, "Scale");
+  bNodeSocket *location_socket = socket_in(*mapping, "Location");
+  bNodeSocket *scale_socket = socket_in(*mapping, "Scale");
   bNodeSocket *mapping_out = socket_out(*mapping, "Vector");
-  if (mapping_vector == nullptr || location == nullptr || scale == nullptr ||
-      mapping_out == nullptr || location->default_value == nullptr ||
-      scale->default_value == nullptr)
+  if (mapping_vector == nullptr || location_socket == nullptr || scale_socket == nullptr ||
+      mapping_out == nullptr || location_socket->default_value == nullptr ||
+      scale_socket->default_value == nullptr)
   {
     return fail();
   }
-  const float size_x = rect[2] - rect[0];
-  const float size_y = rect[3] - rect[1];
-  if (!(size_x > 0.0f) || !(size_y > 0.0f)) {
-    return fail();
-  }
   mapping->custom1 = NODE_MAPPING_TYPE_POINT;
-  auto *location_value = static_cast<bNodeSocketValueVector *>(location->default_value);
-  location_value->value[0] = -rect[0] / size_x;
-  location_value->value[1] = -rect[1] / size_y;
+  auto *location_value = static_cast<bNodeSocketValueVector *>(location_socket->default_value);
+  location_value->value[0] = location[0];
+  location_value->value[1] = location[1];
   location_value->value[2] = 0.0f;
-  auto *scale_value = static_cast<bNodeSocketValueVector *>(scale->default_value);
-  scale_value->value[0] = 1.0f / size_x;
-  scale_value->value[1] = 1.0f / size_y;
+  auto *scale_value = static_cast<bNodeSocketValueVector *>(scale_socket->default_value);
+  scale_value->value[0] = scale[0];
+  scale_value->value[1] = scale[1];
   scale_value->value[2] = 1.0f;
   /* The crop composes the raw content UV. An unlinked Mapping Vector is not the UV but its
    * constant (0,0,0), which would make every cropped map sample one fixed point, so the Mapping
@@ -644,6 +630,251 @@ bNode *PaintLayersTreeBuilder::content_crop_mapping_add(bNodeTree &tree,
   return mapping;
 }
 
+bNode *PaintLayersTreeBuilder::content_crop_mapping_add(bNodeTree &tree,
+                                                       const MaterialPaintLayer &row,
+                                                       bNode &map,
+                                                       Vector<bNode *> &r_nodes)
+{
+  /* The crop composes the raw content UV with the rectangle the map was stored for. A projection
+   * or a transform effect addresses the map through coordinates of its own, so the rectangle no
+   * longer says where its pixels sit; those rows read their maps uncropped. */
+  if (BKE_paint_layers_projection_applies(ma_, row)) {
+    return nullptr;
+  }
+  if (!BKE_paint_layers_active_uv_transform_effects(ma_, row).is_empty()) {
+    return nullptr;
+  }
+  float rect[4];
+  if (!BKE_paint_layers_content_rect_get(ma_, row, rect)) {
+    return nullptr;
+  }
+  const float size_x = rect[2] - rect[0];
+  const float size_y = rect[3] - rect[1];
+  if (!(size_x > 0.0f) || !(size_y > 0.0f)) {
+    return nullptr;
+  }
+  const float location[2] = {-rect[0] / size_x, -rect[1] / size_y};
+  const float scale[2] = {1.0f / size_x, 1.0f / size_y};
+  return this->content_crop_rect_mapping_add(tree, location, scale, map, r_nodes);
+}
+
+NodeOutput PaintLayersTreeBuilder::content_crop_mask_mapping_add(
+    bNodeTree &tree, const float logical_rect[4], Vector<bNode *> &r_nodes)
+{
+  const float size_x = logical_rect[2] - logical_rect[0];
+  const float size_y = logical_rect[3] - logical_rect[1];
+  if (!(size_x > 0.0f) || !(size_y > 0.0f)) {
+    return {};
+  }
+  /* The atlas branch's storage Mapping leaves its output in atlas UV, so the region test cannot
+   * read it: this Mapping normalizes the *logical* rectangle to the unit square, fed by the same
+   * object UV, and the unit-square test over its output is the region's logical footprint. */
+  const float location[2] = {-logical_rect[0] / size_x, -logical_rect[1] / size_y};
+  const float scale[2] = {1.0f / size_x, 1.0f / size_y};
+  bNode *mapping = bke::node_add_static_node(nullptr, tree, SH_NODE_MAPPING);
+  if (mapping == nullptr) {
+    return {};
+  }
+  const auto fail = [&]() -> NodeOutput {
+    bke::node_remove_node(nullptr, tree, *mapping, true, false);
+    return {};
+  };
+  bNodeSocket *mapping_vector = socket_in(*mapping, "Vector");
+  bNodeSocket *location_socket = socket_in(*mapping, "Location");
+  bNodeSocket *scale_socket = socket_in(*mapping, "Scale");
+  bNodeSocket *mapping_out = socket_out(*mapping, "Vector");
+  if (mapping_vector == nullptr || location_socket == nullptr || scale_socket == nullptr ||
+      mapping_out == nullptr || location_socket->default_value == nullptr ||
+      scale_socket->default_value == nullptr)
+  {
+    return fail();
+  }
+  mapping->custom1 = NODE_MAPPING_TYPE_POINT;
+  auto *location_value = static_cast<bNodeSocketValueVector *>(location_socket->default_value);
+  location_value->value[0] = location[0];
+  location_value->value[1] = location[1];
+  location_value->value[2] = 0.0f;
+  auto *scale_value = static_cast<bNodeSocketValueVector *>(scale_socket->default_value);
+  scale_value->value[0] = scale[0];
+  scale_value->value[1] = scale[1];
+  scale_value->value[2] = 1.0f;
+  bNode *coord = this->uv_coordinate_ensure(tree);
+  bNodeSocket *uv = (coord != nullptr) ? socket_out(*coord, "UV") : nullptr;
+  if (uv == nullptr) {
+    return fail();
+  }
+  bke::node_add_link(tree, *coord, *uv, *mapping, *mapping_vector);
+  grid_.place_extra(*mapping);
+  r_nodes.append(mapping);
+  return {mapping, mapping_out};
+}
+
+MapRead PaintLayersTreeBuilder::content_crop_apply_atlas(bNodeTree &tree,
+                                                         const MaterialPaintLayer &row,
+                                                         MapRead read,
+                                                         Vector<bNode *> &r_nodes)
+{
+  /* Atlas branches place one atlas read per region and mask it by the region's logical footprint.
+   * A projection or a transform effect addresses the map through coordinates of its own, and only
+   * an Image Texture can be re-pointed region by region: the other map kinds read uncropped. */
+  if (BKE_paint_layers_projection_applies(ma_, row)) {
+    return read;
+  }
+  if (!BKE_paint_layers_active_uv_transform_effects(ma_, row).is_empty()) {
+    return read;
+  }
+  if (read.node == nullptr || read.node->type_legacy != SH_NODE_TEX_IMAGE) {
+    return read;
+  }
+  PaintLayerContentRegions regions;
+  if (!BKE_paint_layers_content_regions_get(ma_, row, regions) ||
+      regions.layout != MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS || regions.region_num < 1)
+  {
+    return read;
+  }
+
+  NodeOutput color_acc;
+  NodeOutput alpha_acc;
+  for (const int i : IndexRange(regions.region_num)) {
+    const PaintLayerContentRegion &region = regions.regions[i];
+    const float *logical = region.logical_rect;
+    const float *storage = region.storage_rect;
+    const float logical_size[2] = {logical[2] - logical[0], logical[3] - logical[1]};
+    const float storage_size[2] = {storage[2] - storage[0], storage[3] - storage[1]};
+    if (!(logical_size[0] > 0.0f) || !(logical_size[1] > 0.0f) ||
+        !(storage_size[0] > 0.0f) || !(storage_size[1] > 0.0f))
+    {
+      return read;
+    }
+
+    /* Every region reads the same stored atlas; the first branch re-points the row's own map
+     * node, the others get a copy of it. */
+    bNode *image = read.node;
+    if (i > 0) {
+      Map<const bNodeSocket *, bNodeSocket *> socket_map;
+      image = bke::node_copy_with_mapping(
+          &tree, *read.node, 0, std::nullopt, std::nullopt, socket_map);
+      if (image == nullptr) {
+        return read;
+      }
+      grid_.place_extra(*image);
+      r_nodes.append(image);
+    }
+
+    /* uv_storage = uv * S.size / R.size + (S.min - R.min * S.size / R.size): the logical
+     * rectangle lands on the region's storage rectangle inside the atlas. */
+    const float scale[2] = {storage_size[0] / logical_size[0],
+                            storage_size[1] / logical_size[1]};
+    const float location[2] = {storage[0] - logical[0] * scale[0],
+                               storage[1] - logical[1] * scale[1]};
+    if (this->content_crop_rect_mapping_add(tree, location, scale, *image, r_nodes) == nullptr) {
+      return read;
+    }
+    /* The mask is the region's logical footprint, what the storage Mapping consumed. */
+    const NodeOutput mask_mapped = this->content_crop_mask_mapping_add(tree, logical, r_nodes);
+    if (mask_mapped.node == nullptr) {
+      return read;
+    }
+    const NodeOutput inside = this->unit_inside_add(tree, mask_mapped, true, true, r_nodes);
+    if (inside.node == nullptr || inside.socket == nullptr) {
+      return read;
+    }
+
+    bNodeSocket *image_color = socket_out(*image, "Color");
+    bNodeSocket *image_alpha = socket_out(*image, "Alpha");
+    if (image_color == nullptr || image_alpha == nullptr) {
+      return read;
+    }
+
+    /* alpha_i = map alpha x inside_i. */
+    bNode *alpha_product = clip_math_add(tree, grid_, NODE_MATH_MULTIPLY);
+    bNodeSocket *alpha_a = (alpha_product != nullptr) ? socket_in(*alpha_product, "Value") :
+                                                        nullptr;
+    bNodeSocket *alpha_b = (alpha_product != nullptr) ? socket_in(*alpha_product, "Value_001") :
+                                                        nullptr;
+    bNodeSocket *alpha_out = (alpha_product != nullptr) ? socket_out(*alpha_product, "Value") :
+                                                          nullptr;
+    if (alpha_product == nullptr || alpha_a == nullptr || alpha_b == nullptr ||
+        alpha_out == nullptr)
+    {
+      return read;
+    }
+    bke::node_add_link(tree, *image, *image_alpha, *alpha_product, *alpha_a);
+    bke::node_add_link(tree, *inside.node, *inside.socket, *alpha_product, *alpha_b);
+    r_nodes.append(alpha_product);
+
+    /* color_i = mix(black, map color, inside_i), the CPU's zero outside the region. */
+    bNode *color_mix = mix_node_add(tree, MA_RAMP_BLEND, 0.0f, 0.0f);
+    if (color_mix == nullptr) {
+      return read;
+    }
+    grid_.place_extra(*color_mix);
+    r_nodes.append(color_mix);
+    bNodeSocket *color_factor = socket_in(*color_mix, "Factor_Float");
+    bNodeSocket *color_a = socket_in(*color_mix, "A_Color");
+    bNodeSocket *color_b = socket_in(*color_mix, "B_Color");
+    bNodeSocket *color_out = socket_out(*color_mix, "Result_Color");
+    if (color_factor == nullptr || color_a == nullptr || color_b == nullptr ||
+        color_out == nullptr)
+    {
+      return read;
+    }
+    if (color_a->default_value != nullptr) {
+      zero_v4(static_cast<bNodeSocketValueRGBA *>(color_a->default_value)->value);
+    }
+    bke::node_add_link(tree, *inside.node, *inside.socket, *color_mix, *color_factor);
+    bke::node_add_link(tree, *image, *image_color, *color_mix, *color_b);
+
+    if (color_acc.node == nullptr) {
+      color_acc = {color_mix, color_out};
+      alpha_acc = {alpha_product, alpha_out};
+      continue;
+    }
+
+    /* The regions do not intersect, so the factor picks the one branch that covers the texel. */
+    bNode *combined = mix_node_add(tree, MA_RAMP_BLEND, 0.0f, 0.0f);
+    if (combined == nullptr) {
+      return read;
+    }
+    grid_.place_extra(*combined);
+    r_nodes.append(combined);
+    bNodeSocket *combine_factor = socket_in(*combined, "Factor_Float");
+    bNodeSocket *combine_a = socket_in(*combined, "A_Color");
+    bNodeSocket *combine_b = socket_in(*combined, "B_Color");
+    bNodeSocket *combine_out = socket_out(*combined, "Result_Color");
+    if (combine_factor == nullptr || combine_a == nullptr || combine_b == nullptr ||
+        combine_out == nullptr)
+    {
+      return read;
+    }
+    bke::node_add_link(tree, *inside.node, *inside.socket, *combined, *combine_factor);
+    bke::node_add_link(tree, *color_acc.node, *color_acc.socket, *combined, *combine_a);
+    bke::node_add_link(tree, *color_mix, *color_out, *combined, *combine_b);
+    color_acc = {combined, combine_out};
+
+    bNode *alpha_add = clip_math_add(tree, grid_, NODE_MATH_ADD);
+    bNodeSocket *add_a = (alpha_add != nullptr) ? socket_in(*alpha_add, "Value") : nullptr;
+    bNodeSocket *add_b = (alpha_add != nullptr) ? socket_in(*alpha_add, "Value_001") : nullptr;
+    bNodeSocket *add_out = (alpha_add != nullptr) ? socket_out(*alpha_add, "Value") : nullptr;
+    if (alpha_add == nullptr || add_a == nullptr || add_b == nullptr || add_out == nullptr) {
+      return read;
+    }
+    bke::node_add_link(tree, *alpha_acc.node, *alpha_acc.socket, *alpha_add, *add_a);
+    bke::node_add_link(tree, *alpha_product, *alpha_out, *alpha_add, *add_b);
+    r_nodes.append(alpha_add);
+    alpha_acc = {alpha_add, add_out};
+  }
+
+  if (color_acc.node == nullptr || alpha_acc.node == nullptr) {
+    return read;
+  }
+  /* The combined colour Mix has no Alpha output; consumers must read read.alpha. */
+  read.node = color_acc.node;
+  read.color = color_acc;
+  read.alpha = alpha_acc;
+  return read;
+}
+
 /** A Math node of \a operation placed on the grid; null when it cannot be made. */
 static bNode *clip_math_add(bNodeTree &tree, layout::LayoutGrid &grid, const int operation)
 {
@@ -660,6 +891,16 @@ MapRead PaintLayersTreeBuilder::content_crop_apply(bNodeTree &tree,
                                                    MapRead read,
                                                    Vector<bNode *> &r_nodes)
 {
+  /* An atlas row reads one branch per region, not one crop of the whole map. The layout is
+   * checked against the stored maps inside #content_crop_apply_atlas; this unchecked read only
+   * decides which path to take, so a payload that no reader accepts falls back to the stage-A
+   * crop below. */
+  PaintLayerContentRegions regions;
+  if (BKE_paint_layers_content_regions_get_unchecked(ma_, row, regions) &&
+      regions.layout == MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS)
+  {
+    return this->content_crop_apply_atlas(tree, row, read, r_nodes);
+  }
   bNode *mapping = this->content_crop_mapping_add(tree, row, *read.node, r_nodes);
   if (mapping == nullptr) {
     return read;

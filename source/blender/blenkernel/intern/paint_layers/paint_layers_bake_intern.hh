@@ -496,6 +496,53 @@ bool bake_row_release_apply(Main &bmain,
                             Material &ma,
                             MaterialPaintLayer &layer,
                             BakeRowRelease release);
+/** The side \a row bakes at when it has none stored: the first map it has dimensions for. An ATLAS
+ * row stores packed islands but bakes the logical canvas, so its side is the footprint's longest
+ * edge (the stored atlas width only when the layout names no area). Defined in
+ * `paint_layers_bake.cc`; exposed for the tests. */
+int bake_size_from_content(const Material &ma, const MaterialPaintLayer &row);
+
+/** What the C1 probe decided an ATLAS row's bake must do. */
+enum class BakeAtlasRowPlan {
+  /** Not an ATLAS row: the ordinary size and render path stands. */
+  None,
+  /** The ATLAS row is ready: expand after the gates, render the full canvas, re-apply after. */
+  ExpandAndRepack,
+  /** C1 cannot bake this row this pass (a shared map, or an explicit side the logical canvas
+   *  cannot be packed at). The payload and maps are left exactly as they were; the row stays
+   *  stale and a later plan retries. */
+  Skip,
+};
+
+/**
+ * The C1 probe of an ATLAS row, run before its side reaches the targets or the surface build. An
+ * ATLAS row bakes the full logical canvas, so \a r_size is pinned to the layout's logical side;
+ * the stored atlas side is never the render's.
+ *
+ * Two refusals return #BakeAtlasRowPlan::Skip and touch nothing: a map shared with another row
+ * (#BKE_paint_layers_content_maps_shared), which the repack would move under its other reader, and
+ * an explicit user side that differs from the logical side. Neither may clear the layout here:
+ * clearing it without a full render would describe packed maps as a FULL canvas. The user can
+ * clear the layout or set the side back; a later full-size bake can migrate.
+ *
+ * \param r_regions: the entry islands, to be re-applied after a successful full-map render.
+ */
+BakeAtlasRowPlan bake_atlas_row_probe(Main *bmain,
+                                      Material &ma,
+                                      MaterialPaintLayer &layer,
+                                      int &r_size,
+                                      PaintLayerContentRegions &r_regions);
+
+/**
+ * Expand the entry islands of an ATLAS row to the full logical canvas before its render. A refusal
+ * (a multi-tile or unreadable map) happens before any map moves -- the repack validates every
+ * target first -- so this function leaves the payload and the stored maps exactly as they were and
+ * returns false. The caller skips the bake for this pass: the row stays stale, which is honest; a
+ * later plan retries. It must never clear the layout on refusal, or FULL readers would treat the
+ * packed maps as a full canvas.
+ */
+bool bake_atlas_row_expand(Material &ma, MaterialPaintLayer &layer);
+
 int bake_size_for(const Material &ma, const MaterialPaintLayer &row);
 /**
  * Whether every source image of \a layer with a known size is \a width by \a height. The planner

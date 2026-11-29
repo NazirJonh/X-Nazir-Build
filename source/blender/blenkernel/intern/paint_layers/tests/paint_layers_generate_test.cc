@@ -2651,6 +2651,41 @@ TEST_F(PaintLayersGenerateTest, projection_value_sync_orientation)
   }
 }
 
+TEST_F(PaintLayersGenerateTest, atlas_row_builds_one_image_branch_per_region)
+{
+  MaterialPaintLayer *row = make_atlas_region_row();
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(build_material_tree(*ma));
+  bNodeTree *group = layer_tree_find(*bmain, "AtlasBase");
+  ASSERT_NE(group, nullptr);
+
+  Vector<bNode *> images = row_image_nodes(*row);
+  EXPECT_EQ(images.size(), 2);
+  for (bNode *image : images) {
+    ASSERT_NE(image, nullptr);
+    EXPECT_EQ(static_cast<NodeTexImage *>(image->storage)->extension, SHD_IMAGE_EXTENSION_CLIP);
+    bNode *mapping = linked_node(*group, *image, "Vector");
+    ASSERT_NE(mapping, nullptr);
+    EXPECT_EQ(mapping->type_legacy, int(SH_NODE_MAPPING));
+  }
+  EXPECT_EQ(count_mapping_nodes(*row), 4); /* storage + mask per region */
+
+  const uint64_t before = material_topology_hash(*ma);
+  row->curve_patch->content_storage_rect[1][0] += 0.01f;
+  BKE_paint_layers_tag_edited(*ma);
+  EXPECT_NE(material_topology_hash(*ma), before);
+}
+
+TEST_F(PaintLayersGenerateTest, single_row_builds_no_atlas_branches)
+{
+  /* The stage-A crop: exactly one image node and one Mapping/mask pair. */
+  MaterialPaintLayer *row = make_single_crop_row();
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(build_material_tree(*ma));
+  EXPECT_EQ(row_image_nodes(*row).size(), 1);
+  EXPECT_EQ(count_mapping_nodes(*row), 1);
+}
+
 /** \} */
 
 }  // namespace blender::bke::tests

@@ -9,6 +9,7 @@
 
 #include "testing/testing.h"
 
+#include <cmath>
 #include <cstring>
 
 #include "MEM_guardedalloc.h"
@@ -31,11 +32,13 @@
 #include "BKE_scene.hh"
 #include "BKE_texture.h"
 
+#include "../paint_layers_content_pack.hh"
 #include "../paint_layers_intern.hh"
 
 #include "BLI_fileops.h"
 #include "BLI_index_range.hh"
 #include "BLI_listbase.h"
+#include "BLI_math_vector_types.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_string.h"
 #include "BLI_utildefines.h"
@@ -51,6 +54,8 @@
 #include "DNA_material_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_texture_types.h"
+
+#include "IMB_imbuf.hh"
 
 namespace blender::bke::tests {
 
@@ -122,7 +127,200 @@ class PaintLayersCurvePatch : public bke::BlenderGTestBase {
     return BKE_image_add_generated(
         bmain, side, side, name, 32, false, IMA_GENTYPE_BLANK, color, false, false, false);
   }
+
+  /** Paint a coordinate pattern into a byte map: texel `(x, y)` encodes its own coordinates, so a
+   * copy can be followed. Asserts before writing that the map has a writable byte buffer. */
+  static void write_pattern_map(Image &image)
+  {
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(&image, nullptr, &lock);
+    uchar *pixels = (ibuf != nullptr) ? ibuf->byte_data_for_write() : nullptr;
+    EXPECT_NE(pixels, nullptr) << "the pattern map must have a writable byte buffer";
+    if (pixels != nullptr) {
+      for (int y = 0; y < ibuf->y; y++) {
+        for (int x = 0; x < ibuf->x; x++) {
+          const int64_t i = (int64_t(y) * ibuf->x + x) * 4;
+          pixels[i + 0] = uchar(x & 0xFF);
+          pixels[i + 1] = uchar(y & 0xFF);
+          pixels[i + 2] = uchar(((x >> 8) & 0x0F) | (((y >> 8) & 0x0F) << 4));
+          pixels[i + 3] = 255;
+        }
+      }
+    }
+    if (ibuf != nullptr) {
+      BKE_image_release_ibuf(&image, ibuf, lock);
+    }
+  }
+
+  /** An 8-bit map painted with #write_pattern_map. */
+  Image *make_pattern_map(int width, int height)
+  {
+    const float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    Image *image = BKE_image_add_generated(bmain,
+                                           width,
+                                           height,
+                                           "CPPattern",
+                                           32,
+                                           false,
+                                           IMA_GENTYPE_BLANK,
+                                           color,
+                                           false,
+                                           false,
+                                           false);
+    if (image == nullptr) {
+      return nullptr;
+    }
+    write_pattern_map(*image);
+    return image;
+  }
+
+  /** One texel of a byte map. */
+  static uchar4 pixel_at_image(const Image &image, int x, int y)
+  {
+    Image &image_mutable = const_cast<Image &>(image);
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(&image_mutable, nullptr, &lock);
+    uchar4 value(0);
+    if (ibuf != nullptr) {
+      const uchar *pixels = ibuf->byte_data();
+      if (pixels != nullptr) {
+        const int64_t i = (int64_t(y) * ibuf->x + x) * 4;
+        value = uchar4(pixels[i + 0], pixels[i + 1], pixels[i + 2], pixels[i + 3]);
+      }
+      BKE_image_release_ibuf(&image_mutable, ibuf, lock);
+    }
+    return value;
+  }
+
+  /** The first stored map of \a row, or null. */
+  static Image *row_map(MaterialPaintLayer &row)
+  {
+    for (int i = 0; i < row.channels_num; i++) {
+      if (row.channels[i].image != nullptr) {
+        return row.channels[i].image;
+      }
+    }
+    return nullptr;
+  }
+
+  /** One texel of \a row's first stored map. */
+  static uchar4 pixel_at(const MaterialPaintLayer &row, int x, int y)
+  {
+    for (int i = 0; i < row.channels_num; i++) {
+      if (row.channels[i].image != nullptr) {
+        return pixel_at_image(*row.channels[i].image, x, y);
+      }
+    }
+    return uchar4(0);
+  }
+
+  /** The texel of \a row's map that holds logical texel `(x, y)` of \a region. */
+  static uchar4 pixel_at_storage(const MaterialPaintLayer &row,
+                                 const PaintLayerContentRegions &regions,
+                                 int region,
+                                 int x,
+                                 int y)
+  {
+    const float *logical_rect = regions.regions[region].logical_rect;
+    const float *storage_rect = regions.regions[region].storage_rect;
+    const int logical_x0 = int(std::lround(logical_rect[0] * float(regions.logical_side)));
+    const int logical_y0 = int(std::lround(logical_rect[1] * float(regions.logical_side)));
+    const int storage_x0 = int(std::lround(storage_rect[0] * float(regions.atlas_size.x)));
+    const int storage_y0 = int(std::lround(storage_rect[1] * float(regions.atlas_size.y)));
+    return pixel_at(row, storage_x0 + (x - logical_x0), storage_y0 + (y - logical_y0));
+  }
+
+  /** A material with the logical map side the crop and region helpers record. */
+  Material *make_test_material(const char *name, int map_size)
+  {
+    Material *ma = BKE_material_add(bmain, name);
+    ma->paint_layers_image_size = map_size;
+    return ma;
+  }
+
+  /** A Curve Patch effect on its own layer with one Base Color map of \a map_side. */
+  MaterialPaintLayer *add_effect_with_map(Material &ma, int map_side)
+  {
+    MaterialPaintLayer *layer = add_layer(ma);
+    if (layer == nullptr) {
+      return nullptr;
+    }
+    MaterialPaintLayer *effect = add_effect(ma, *layer);
+    if (effect == nullptr) {
+      return nullptr;
+    }
+    Image *map = add_map(map_side, effect->name);
+    if (map == nullptr) {
+      return nullptr;
+    }
+    if (!BKE_paint_layers_channel_set_image(ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map)) {
+      return nullptr;
+    }
+    return effect;
+  }
+
+  /** Resize every stored map of \a row to \a size, keeping the top-left corner. */
+  bool resize_row_maps(Material &ma, MaterialPaintLayer &row, int2 size)
+  {
+    const float4 clear{0.0f, 0.0f, 0.0f, 0.0f};
+    return BKE_paint_layers_content_maps_resize(ma, row, size, int2(0), int2(0), size, clear);
+  }
+
+  /** Make every map of \a row unreadable, the way a failed load leaves one: the buffer is gone and
+   * every size query answers with the 256 fallback. */
+  void record_unreadable_map(MaterialPaintLayer &row)
+  {
+    for (int i = 0; i < row.channels_num; i++) {
+      Image *image = row.channels[i].image;
+      if (image == nullptr) {
+        continue;
+      }
+      BKE_image_free_buffers(image);
+      image->source = IMA_SRC_VIEWER;
+      image->type = IMA_TYPE_R_RESULT;
+    }
+  }
+
+  /** The two-region atlas the helpers below record: 128x128 logical islands in a 512x256 atlas. */
+  static PaintLayerContentRegions make_two_region_atlas()
+  {
+    PaintLayerContentRegions atlas{};
+    atlas.layout = MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS;
+    atlas.region_num = 2;
+    atlas.logical_side = 1024;
+    atlas.atlas_size = int2(512, 256);
+    atlas.regions[0] = {{0.0f, 0.0f, 0.25f, 0.125f}, {0.0f, 0.0f, 0.5f, 0.5f}};
+    atlas.regions[1] = {{0.5f, 0.5f, 0.75f, 0.625f}, {0.5f, 0.5f, 1.0f, 1.0f}};
+    return atlas;
+  }
+
+  /** Compare every field two content layouts expose, so a rejected write is proven unchanged. */
+  static void expect_regions_equal(const PaintLayerContentRegions &expected,
+                                   const PaintLayerContentRegions &actual)
+  {
+    EXPECT_EQ(actual.layout, expected.layout);
+    EXPECT_EQ(actual.region_num, expected.region_num);
+    EXPECT_EQ(actual.atlas_size, expected.atlas_size);
+    EXPECT_EQ(actual.logical_side, expected.logical_side);
+    EXPECT_EQ(actual.logical_footprint, expected.logical_footprint);
+    for (int i = 0; i < expected.region_num; i++) {
+      for (int j = 0; j < 4; j++) {
+        EXPECT_FLOAT_EQ(actual.regions[i].logical_rect[j], expected.regions[i].logical_rect[j]);
+        EXPECT_FLOAT_EQ(actual.regions[i].storage_rect[j], expected.regions[i].storage_rect[j]);
+      }
+    }
+  }
 };
+
+/** The payload keeps its DNA shape: the region arrays are eight entries and the layout tail is
+ * padded to an 8 byte multiple, so a save writes the 328 bytes every reader of the struct expects.
+ * A field that silently grows the payload past its padding fails here instead of in the file
+ * format. */
+TEST_F(PaintLayersCurvePatch, PayloadKeepsItsDnaSize)
+{
+  EXPECT_EQ(sizeof(MaterialPaintLayerCurvePatch), 328);
+  EXPECT_EQ(sizeof(MaterialPaintLayerCurvePatch) % 8, 0);
+}
 
 TEST_F(PaintLayersCurvePatch, AddCreatesOwnedPayload)
 {
@@ -1066,6 +1264,757 @@ TEST_F(PaintLayersCurvePatch, ContentRectSurvivesSaveLoad)
 
   BLO_blendfiledata_free(bfd);
   BLI_delete(filepath, false, false);
+}
+
+/** The multi-rect content layout: an uncropped row is FULL, an A crop reads as SINGLE, an explicit
+ * atlas reads back its regions, and a map that no longer matches the atlas invalidates it. */
+TEST_F(PaintLayersCurvePatch, regions_read_full_single_and_atlas)
+{
+  Material *ma = make_test_material("CRegions", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  EXPECT_EQ(regions.region_num, 0);
+
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 512)));
+  const float single_rect[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *row, single_rect);
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE);
+  EXPECT_EQ(regions.region_num, 1);
+  EXPECT_FLOAT_EQ(regions.regions[0].logical_rect[0], 0.25f);
+  EXPECT_FLOAT_EQ(regions.regions[0].storage_rect[3], 1.0f);
+  EXPECT_EQ(regions.atlas_size, int2(512, 512));
+
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  PaintLayerContentRegions atlas;
+  atlas.layout = MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS;
+  atlas.region_num = 2;
+  atlas.logical_side = 1024;
+  atlas.atlas_size = int2(512, 256);
+  atlas.regions[0] = {{0.0f, 0.0f, 0.25f, 0.125f}, {0.0f, 0.0f, 0.5f, 0.5f}};
+  atlas.regions[1] = {{0.5f, 0.5f, 0.75f, 0.625f}, {0.5f, 0.5f, 1.0f, 1.0f}};
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(regions.region_num, 2);
+  EXPECT_EQ(regions.atlas_size, int2(512, 256));
+
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 512)));
+  EXPECT_FALSE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  BKE_paint_layers_content_regions_clear(*ma, *row);
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+}
+
+/** The layout and both rectangle arrays are DNA: a saved atlas must come back exactly, with the
+ * loaded row still validating its stored maps against the recorded atlas size. */
+TEST_F(PaintLayersCurvePatch, regions_survive_save_load)
+{
+  /* Fixture must set G_MAIN/tempdir for BLO_read_from_file (see the A fixture fix). */
+  Material *ma = make_test_material("CRegionsSave", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  PaintLayerContentRegions atlas;
+  atlas.layout = MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS;
+  atlas.region_num = 2;
+  atlas.logical_side = 1024;
+  atlas.atlas_size = int2(512, 256);
+  atlas.regions[0] = {{0.0f, 0.0f, 0.25f, 0.125f}, {0.0f, 0.0f, 0.5f, 0.5f}};
+  atlas.regions[1] = {{0.5f, 0.5f, 0.75f, 0.625f}, {0.5f, 0.5f, 1.0f, 1.0f}};
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  const bUUID marker = row->marker;
+
+  char filepath[FILE_MAX];
+  BLI_path_join(filepath, sizeof(filepath), BKE_tempdir_session(), "c_regions.blend");
+  BlendFileWriteParams write_params{};
+  ASSERT_TRUE(BLO_write_file(bmain, filepath, 0, &write_params, nullptr));
+  BlendFileReadReport read_report{};
+  BlendFileData *bfd = BLO_read_from_file(filepath, BLO_READ_SKIP_NONE, &read_report);
+  ASSERT_NE(bfd, nullptr);
+  Material *reloaded = nullptr;
+  for (Material &candidate : bfd->main->materials) {
+    if (STREQ(candidate.id.name + 2, "CRegionsSave")) {
+      reloaded = &candidate;
+      break;
+    }
+  }
+  ASSERT_NE(reloaded, nullptr);
+  MaterialPaintLayer *reloaded_row = BKE_paint_layers_find(*reloaded, marker);
+  ASSERT_NE(reloaded_row, nullptr);
+  PaintLayerContentRegions loaded;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*reloaded, *reloaded_row, loaded));
+  EXPECT_EQ(loaded.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(loaded.atlas_size, int2(512, 256));
+  EXPECT_EQ(loaded.logical_side, 1024) << "the persisted density must survive the round-trip";
+  EXPECT_EQ(loaded.logical_footprint, int2(768, 640));
+  EXPECT_FLOAT_EQ(loaded.regions[1].storage_rect[2], 1.0f);
+  BLO_blendfiledata_free(bfd);
+  BLI_delete(filepath, false, false);
+}
+
+/** The unchecked reader is the description-only twin of the checked one: same layout, regions,
+ * atlas size, logical side and footprint for all three states, without acquiring a map buffer. */
+TEST_F(PaintLayersCurvePatch, regions_unchecked_matches_checked)
+{
+  Material *ma = make_test_material("CRegionsUnchecked", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+
+  PaintLayerContentRegions checked;
+  PaintLayerContentRegions unchecked;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, checked));
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get_unchecked(*ma, *row, unchecked));
+  expect_regions_equal(checked, unchecked);
+  EXPECT_EQ(unchecked.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  EXPECT_EQ(unchecked.atlas_size, int2(1024, 1024));
+  EXPECT_EQ(unchecked.logical_footprint, int2(1024, 1024));
+
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 512)));
+  const float single_rect[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *row, single_rect);
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, checked));
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get_unchecked(*ma, *row, unchecked));
+  expect_regions_equal(checked, unchecked);
+  EXPECT_EQ(unchecked.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE);
+  EXPECT_EQ(unchecked.atlas_size, int2(512, 512));
+
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  const PaintLayerContentRegions atlas = make_two_region_atlas();
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, checked));
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get_unchecked(*ma, *row, unchecked));
+  expect_regions_equal(checked, unchecked);
+  EXPECT_EQ(unchecked.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(unchecked.logical_side, 1024);
+  EXPECT_EQ(unchecked.logical_footprint, int2(768, 640));
+}
+
+/** `set` refuses every malformed shape and leaves the payload exactly as it was. A plain Paint row
+ * has no content layout at all. */
+TEST_F(PaintLayersCurvePatch, regions_set_rejects_invalid_payload)
+{
+  Material *ma = make_test_material("CRegionsReject", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  const PaintLayerContentRegions atlas = make_two_region_atlas();
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+
+  PaintLayerContentRegions before;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get_unchecked(*ma, *row, before));
+  EXPECT_EQ(before.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+
+  /* A single region with no area is refused. */
+  PaintLayerContentRegions bad = atlas;
+  bad.layout = MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE;
+  bad.region_num = 1;
+  bad.regions[0].logical_rect[0] = 0.5f;
+  bad.regions[0].logical_rect[2] = 0.5f;
+  BKE_paint_layers_content_regions_set(*ma, *row, bad);
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get_unchecked(*ma, *row, after));
+  expect_regions_equal(before, after);
+
+  /* An atlas needs 2..8 regions. */
+  for (const int region_num : {0, 1, 9}) {
+    bad = atlas;
+    bad.region_num = region_num;
+    BKE_paint_layers_content_regions_set(*ma, *row, bad);
+    ASSERT_TRUE(BKE_paint_layers_content_regions_get_unchecked(*ma, *row, after))
+        << "region_num=" << region_num << " must not write";
+    expect_regions_equal(before, after);
+  }
+
+  /* An unknown layout is refused too. */
+  bad = atlas;
+  bad.layout = 3;
+  BKE_paint_layers_content_regions_set(*ma, *row, bad);
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get_unchecked(*ma, *row, after));
+  expect_regions_equal(before, after);
+
+  /* A plain Paint row owns no payload: both readers are false and `set` does nothing. */
+  Material *plain_ma = make_test_material("CRegionsPlain", 1024);
+  MaterialPaintLayer *plain = add_layer(*plain_ma);
+  ASSERT_NE(plain, nullptr);
+  Image *plain_map = add_map(512, "CRegionsPlainMap");
+  ASSERT_NE(plain_map, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *plain_ma, plain, PAINT_MATERIAL_CHANNEL_BASE_COLOR, plain_map));
+  PaintLayerContentRegions plain_regions;
+  EXPECT_FALSE(BKE_paint_layers_content_regions_get(*plain_ma, *plain, plain_regions));
+  EXPECT_FALSE(BKE_paint_layers_content_regions_get_unchecked(*plain_ma, *plain, plain_regions));
+  BKE_paint_layers_content_regions_set(*plain_ma, *plain, atlas);
+  EXPECT_EQ(plain->curve_patch, nullptr);
+}
+
+/** The remap guard in `set`/`get` cannot be exercised from a Curve Patch row today: the kind is a
+ * generator, so its mapping never remaps. This records that a mapped row still records and reads
+ * an atlas, and that the guard has to wait for a row kind that can remap. */
+TEST_F(PaintLayersCurvePatch, regions_set_is_unaffected_by_a_mapping_that_cannot_remap)
+{
+  Material *ma = make_test_material("CRegionsMapping", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  row->mapping.offset[0] = 0.5f;
+  ASSERT_TRUE(BKE_paint_layers_mapping_enabled_get(*row));
+  ASSERT_FALSE(BKE_paint_layers_mapping_remaps(*ma, *row))
+      << "a Curve Patch row cannot carry a remapping today";
+
+  const PaintLayerContentRegions atlas = make_two_region_atlas();
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+}
+
+/** Clearing a layout returns every new and legacy field to zero, not only the layout number. */
+TEST_F(PaintLayersCurvePatch, regions_clear_zeroes_every_field)
+{
+  Material *ma = make_test_material("CRegionsClear", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  const PaintLayerContentRegions atlas = make_two_region_atlas();
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+
+  BKE_paint_layers_content_regions_clear(*ma, *row);
+
+  MaterialPaintLayerCurvePatch &payload = *row->curve_patch;
+  EXPECT_EQ(payload.content_layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  EXPECT_EQ(payload.content_region_num, 0);
+  EXPECT_EQ(payload.content_logical_side, 0);
+  EXPECT_EQ(payload.content_atlas_size[0], 0);
+  EXPECT_EQ(payload.content_atlas_size[1], 0);
+  EXPECT_EQ(payload.content_map_size, 0);
+  EXPECT_EQ(payload.content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(payload.content_rect[i], 0.0f);
+  }
+  for (int i = 0; i < MA_CURVE_PATCH_CONTENT_REGION_MAX; i++) {
+    for (int j = 0; j < 4; j++) {
+      EXPECT_FLOAT_EQ(payload.content_logical_rect[i][j], 0.0f);
+      EXPECT_FLOAT_EQ(payload.content_storage_rect[i][j], 0.0f);
+    }
+  }
+
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  EXPECT_EQ(regions.region_num, 0);
+}
+
+/** Eight is the documented maximum and must be accepted; nine is refused by the shape check. */
+TEST_F(PaintLayersCurvePatch, regions_accepts_eight_regions)
+{
+  Material *ma = make_test_material("CRegionsEight", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+
+  PaintLayerContentRegions atlas{};
+  atlas.layout = MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS;
+  atlas.region_num = 8;
+  atlas.logical_side = 1024;
+  atlas.atlas_size = int2(512, 256);
+  for (int i = 0; i < 8; i++) {
+    const int col = i % 4;
+    const int row_index = i / 4;
+    atlas.regions[i] = {{0.125f * float(col),
+                         row_index == 0 ? 0.0f : 0.5f,
+                         0.125f * float(col + 1),
+                         (row_index == 0 ? 0.0f : 0.5f) + 0.125f},
+                        {0.25f * float(col),
+                         0.5f * float(row_index),
+                         0.25f * float(col + 1),
+                         0.5f * float(row_index + 1)}};
+  }
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(regions.region_num, 8);
+  EXPECT_EQ(regions.logical_footprint, int2(512, 640));
+}
+
+/** The stage-A sync runs on every regen/load and must not touch an ATLAS payload: it has no
+ * stage-A crop state, and the persisted logical side is the only density an ATLAS row has. */
+TEST_F(PaintLayersCurvePatch, regions_atlas_survives_content_rect_sync)
+{
+  Material *ma = make_test_material("CRegionsSync", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  const PaintLayerContentRegions atlas = make_two_region_atlas();
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+
+  MaterialPaintLayerCurvePatch &payload = *row->curve_patch;
+  EXPECT_EQ(payload.content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0)
+      << "an ATLAS is not a stage-A crop";
+  EXPECT_EQ(payload.content_map_size, 0);
+  EXPECT_EQ(payload.content_logical_side, 1024);
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(payload.content_rect[i], 0.0f);
+  }
+  float legacy_rect[4];
+  EXPECT_FALSE(BKE_paint_layers_content_rect_get(*ma, *row, legacy_rect))
+      << "a stage-A reader must read the stored atlas as a full map, never as a crop";
+
+  BKE_paint_layers_content_rect_sync(*ma);
+
+  EXPECT_EQ(payload.content_layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(payload.content_region_num, 2);
+  EXPECT_EQ(payload.content_logical_side, 1024);
+  EXPECT_EQ(payload.content_atlas_size[0], 512);
+  EXPECT_EQ(payload.content_atlas_size[1], 256);
+  EXPECT_EQ(payload.content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  EXPECT_EQ(payload.content_map_size, 0);
+
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(regions.region_num, 2);
+  EXPECT_EQ(regions.logical_side, 1024);
+}
+
+/** The A facade keeps the one layout in step: recording an A rectangle also records the SINGLE
+ * region (so a later regions_get cannot read a stale side), and an A clear returns the superset
+ * layout to FULL instead of leaving a payload that claims a SINGLE/ATLAS. */
+TEST_F(PaintLayersCurvePatch, content_rect_set_writes_the_single_layout)
+{
+  Material *ma = make_test_material("CRectLayout", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 512)));
+
+  const float rect[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *row, rect);
+
+  MaterialPaintLayerCurvePatch &payload = *row->curve_patch;
+  EXPECT_EQ(payload.content_layout, MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE);
+  EXPECT_EQ(payload.content_region_num, 1);
+  EXPECT_EQ(payload.content_logical_side, 1024)
+      << "a regions_get(SINGLE) must not fall back to a stale side";
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(payload.content_logical_rect[0][i], rect[i]);
+  }
+  EXPECT_FLOAT_EQ(payload.content_storage_rect[0][0], 0.0f);
+  EXPECT_FLOAT_EQ(payload.content_storage_rect[0][1], 0.0f);
+  EXPECT_FLOAT_EQ(payload.content_storage_rect[0][2], 1.0f);
+  EXPECT_FLOAT_EQ(payload.content_storage_rect[0][3], 1.0f);
+  EXPECT_EQ(payload.content_atlas_size[0], 512);
+  EXPECT_EQ(payload.content_atlas_size[1], 512);
+
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE);
+  EXPECT_EQ(regions.logical_side, 1024);
+
+  /* An ATLAS payload cleared through the A facade must not keep its layout fields. */
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  const PaintLayerContentRegions atlas = make_two_region_atlas();
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  BKE_paint_layers_content_rect_clear(*ma, *row);
+
+  EXPECT_EQ(payload.content_layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  EXPECT_EQ(payload.content_region_num, 0);
+  EXPECT_EQ(payload.content_logical_side, 0);
+  EXPECT_EQ(payload.content_atlas_size[0], 0);
+  EXPECT_EQ(payload.content_atlas_size[1], 0);
+  EXPECT_EQ(payload.content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  EXPECT_EQ(payload.content_map_size, 0);
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(payload.content_rect[i], 0.0f);
+  }
+  for (int i = 0; i < MA_CURVE_PATCH_CONTENT_REGION_MAX; i++) {
+    for (int j = 0; j < 4; j++) {
+      EXPECT_FLOAT_EQ(payload.content_logical_rect[i][j], 0.0f);
+      EXPECT_FLOAT_EQ(payload.content_storage_rect[i][j], 0.0f);
+    }
+  }
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+}
+
+/** The self-heal after a load or an undo: an atlas whose stored maps no longer have its size is
+ * dropped to FULL, while a valid SINGLE crop survives. */
+TEST_F(PaintLayersCurvePatch, regions_sync_drops_stale_atlas_and_keeps_a_crop)
+{
+  Material *ma = make_test_material("CSync", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  PaintLayerContentRegions atlas;
+  atlas.layout = MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS;
+  atlas.region_num = 2;
+  atlas.logical_side = 1024;
+  atlas.atlas_size = int2(512, 256);
+  atlas.regions[0] = {{0.0f, 0.0f, 0.25f, 0.125f}, {0.0f, 0.0f, 0.5f, 0.5f}};
+  atlas.regions[1] = {{0.5f, 0.5f, 0.75f, 0.625f}, {0.5f, 0.5f, 1.0f, 1.0f}};
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(1024, 1024)));
+  ma->paint_layers_flag &= ~MA_PAINT_LAYERS_REGEN;
+  BKE_paint_layers_content_regions_sync(*ma);
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  EXPECT_NE(ma->paint_layers_flag & MA_PAINT_LAYERS_REGEN, 0)
+      << "dropping a stale atlas schedules the rebuild";
+
+  const float crop[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+  BKE_paint_layers_content_rect_set(*ma, *row, crop);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 512)));
+  BKE_paint_layers_content_regions_sync(*ma);
+  float rect[4];
+  EXPECT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect))
+      << "a valid SINGLE crop must survive the sync";
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE);
+}
+
+/** Stored maps that differ from each other by more than one texel are stale even when each is
+ * within one texel of the rectangle: the regions sync must clear the SINGLE, matching stage A. */
+TEST_F(PaintLayersCurvePatch, regions_sync_drops_a_single_with_mismatched_maps)
+{
+  Material *ma = make_test_material("CSyncSingleMismatch", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 511);
+  ASSERT_NE(row, nullptr);
+  /* A half-canvas crop expects 512: 511 reads as valid, but the second map's 513 is two texels
+   * away from the first, so the pair no longer describes one stored rectangle. */
+  const float crop[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+  BKE_paint_layers_content_rect_set(*ma, *row, crop);
+  Image *second = add_map(513, "CSyncSingleMismatchRough");
+  ASSERT_NE(second, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_channel_set_image(
+      *ma, row, PAINT_MATERIAL_CHANNEL_ROUGHNESS, second));
+
+  PaintLayerContentRegions regions;
+  EXPECT_FALSE(BKE_paint_layers_content_regions_get(*ma, *row, regions))
+      << "maps two texels apart must not validate as one SINGLE";
+  ma->paint_layers_flag &= ~MA_PAINT_LAYERS_REGEN;
+  BKE_paint_layers_content_regions_sync(*ma);
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  EXPECT_NE(ma->paint_layers_flag & MA_PAINT_LAYERS_REGEN, 0)
+      << "clearing a mismatched SINGLE schedules the rebuild";
+}
+
+/** An unreadable map is not evidence of a stale layout: the sync keeps the ATLAS payload so a
+ * temporary load failure cannot make its loss permanent. The checked reader cannot validate an
+ * unreadable map by design, so the kept payload is read unchecked here. */
+TEST_F(PaintLayersCurvePatch, regions_sync_keeps_an_unreadable_map)
+{
+  Material *ma = make_test_material("CSyncUnreadable", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  PaintLayerContentRegions atlas;
+  atlas.layout = MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS;
+  atlas.region_num = 2;
+  atlas.logical_side = 1024;
+  atlas.atlas_size = int2(512, 256);
+  atlas.regions[0] = {{0.0f, 0.0f, 0.25f, 0.125f}, {0.0f, 0.0f, 0.5f, 0.5f}};
+  atlas.regions[1] = {{0.5f, 0.5f, 0.75f, 0.625f}, {0.5f, 0.5f, 1.0f, 1.0f}};
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  record_unreadable_map(*row);
+  PaintLayerContentRegions checked;
+  EXPECT_FALSE(BKE_paint_layers_content_regions_get(*ma, *row, checked))
+      << "the checked reader cannot validate an unreadable map by design";
+  BKE_paint_layers_content_regions_sync(*ma);
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get_unchecked(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+}
+
+/** A well-formed ATLAS whose maps still match is kept, and the keep raises no rebuild tag. */
+TEST_F(PaintLayersCurvePatch, regions_sync_keeps_a_valid_atlas)
+{
+  Material *ma = make_test_material("CSyncKeepAtlas", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  const PaintLayerContentRegions atlas = make_two_region_atlas();
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  /* The set itself tags; only a change made by the sync may tag again. */
+  ma->paint_layers_flag &= ~MA_PAINT_LAYERS_REGEN;
+
+  BKE_paint_layers_content_regions_sync(*ma);
+
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(regions.region_num, 2);
+  EXPECT_EQ(regions.atlas_size, int2(512, 256));
+  EXPECT_EQ(ma->paint_layers_flag & MA_PAINT_LAYERS_REGEN, 0)
+      << "a healthy atlas must not schedule a rebuild";
+}
+
+/** A layout number this code does not know (a future TILED) is left for a future reader: the sync
+ * neither validates nor clears it. */
+TEST_F(PaintLayersCurvePatch, regions_sync_keeps_an_unknown_layout)
+{
+  Material *ma = make_test_material("CSyncUnknown", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  const PaintLayerContentRegions atlas = make_two_region_atlas();
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  MaterialPaintLayerCurvePatch &payload = *row->curve_patch;
+  payload.content_layout = 99;
+  ma->paint_layers_flag &= ~MA_PAINT_LAYERS_REGEN;
+
+  BKE_paint_layers_content_regions_sync(*ma);
+
+  EXPECT_EQ(payload.content_layout, 99) << "an unknown layout must not be cleared";
+  EXPECT_EQ(payload.content_region_num, 2);
+  EXPECT_EQ(payload.content_atlas_size[0], 512);
+  EXPECT_EQ(payload.content_atlas_size[1], 256);
+  EXPECT_EQ(payload.content_flag & MA_CURVE_PATCH_CONTENT_CROPPED, 0);
+  EXPECT_EQ(ma->paint_layers_flag & MA_PAINT_LAYERS_REGEN, 0);
+}
+
+/** A FULL row claims nothing, so the sync skips it without validating maps or tagging. */
+TEST_F(PaintLayersCurvePatch, regions_sync_skips_a_full_row_without_a_tag)
+{
+  Material *ma = make_test_material("CSyncFull", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  ASSERT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  ma->paint_layers_flag &= ~MA_PAINT_LAYERS_REGEN;
+
+  BKE_paint_layers_content_regions_sync(*ma);
+
+  MaterialPaintLayerCurvePatch &payload = *row->curve_patch;
+  EXPECT_EQ(payload.content_layout, MA_CURVE_PATCH_CONTENT_LAYOUT_FULL);
+  EXPECT_EQ(payload.content_region_num, 0);
+  EXPECT_EQ(ma->paint_layers_flag & MA_PAINT_LAYERS_REGEN, 0)
+      << "a full row must not be touched or tagged";
+}
+
+/** An off-canvas rectangle is refused by the A setter: the region reader would refuse the SINGLE
+ * it used to stamp, so the payload must stay exactly as it was. */
+TEST_F(PaintLayersCurvePatch, content_rect_set_rejects_an_off_unit_rect)
+{
+  Material *ma = make_test_material("CRectOffUnit", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 512)));
+  const float inside[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  BKE_paint_layers_content_rect_set(*ma, *row, inside);
+
+  MaterialPaintLayerCurvePatch &payload = *row->curve_patch;
+  float rect_before[4];
+  float logical_before[4];
+  float storage_before[4];
+  for (int i = 0; i < 4; i++) {
+    rect_before[i] = payload.content_rect[i];
+    logical_before[i] = payload.content_logical_rect[0][i];
+    storage_before[i] = payload.content_storage_rect[0][i];
+  }
+
+  const float outside[4] = {0.25f, 0.25f, 0.75f, 1.5f};
+  BKE_paint_layers_content_rect_set(*ma, *row, outside);
+
+  EXPECT_EQ(payload.content_layout, MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE);
+  EXPECT_EQ(payload.content_region_num, 1);
+  EXPECT_EQ(payload.content_logical_side, 1024);
+  EXPECT_EQ(payload.content_atlas_size[0], 512);
+  EXPECT_EQ(payload.content_atlas_size[1], 512);
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(payload.content_rect[i], rect_before[i]);
+    EXPECT_FLOAT_EQ(payload.content_logical_rect[0][i], logical_before[i]);
+    EXPECT_FLOAT_EQ(payload.content_storage_rect[0][i], storage_before[i]);
+  }
+
+  float rect[4];
+  ASSERT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, rect));
+  for (int i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(rect[i], inside[i]);
+  }
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE);
+}
+
+/** The stage-A sync deliberately does not own an ATLAS payload: a stale CROPPED bit on one must
+ * not wipe the regions through the A path (the region sync judges it). */
+TEST_F(PaintLayersCurvePatch, content_rect_sync_keeps_an_atlas_payload)
+{
+  Material *ma = make_test_material("CSyncAtlasRect", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(resize_row_maps(*ma, *row, int2(512, 256)));
+  const PaintLayerContentRegions atlas = make_two_region_atlas();
+  BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+  MaterialPaintLayerCurvePatch &payload = *row->curve_patch;
+  payload.content_flag |= MA_CURVE_PATCH_CONTENT_CROPPED;
+
+  BKE_paint_layers_content_rect_sync(*ma);
+
+  EXPECT_EQ(payload.content_layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(payload.content_region_num, 2);
+  EXPECT_EQ(payload.content_logical_side, 1024);
+  EXPECT_EQ(payload.content_atlas_size[0], 512);
+  EXPECT_EQ(payload.content_atlas_size[1], 256);
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, regions));
+  EXPECT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(regions.region_num, 2);
+}
+
+/** A packer must refuse while a channel map of the row is also read by another row: sharing is
+ * reported for both sides of the copy, across materials, and the bmain-less form checks only the
+ * material it is given. */
+TEST_F(PaintLayersCurvePatch, shared_maps_are_reported)
+{
+  Material *ma = make_test_material("CShared", 512);
+  MaterialPaintLayer *row = add_layer(*ma);
+  ASSERT_NE(row, nullptr);
+  Image *map = add_map(512, "CSharedMap");
+  ASSERT_NE(map, nullptr);
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*ma, row, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+  EXPECT_FALSE(BKE_paint_layers_content_maps_shared(bmain, *ma, *row));
+
+  MaterialPaintLayer *copy = BKE_paint_layers_copy_to_material(
+      *bmain, *ma, *row, nullptr, PaintLayerPlace::Below, /*share_images=*/true);
+  ASSERT_NE(copy, nullptr);
+  EXPECT_TRUE(BKE_paint_layers_content_maps_shared(bmain, *ma, *row));
+  EXPECT_TRUE(BKE_paint_layers_content_maps_shared(bmain, *ma, *copy));
+
+  /* Another material's copy reads the same image, so the global form still reports it while the
+   * bmain-less form sees no second row of that material. */
+  Material *other = make_test_material("CSharedOther", 512);
+  MaterialPaintLayer *imported = BKE_paint_layers_copy_to_material(
+      *bmain, *other, *row, nullptr, PaintLayerPlace::Below, /*share_images=*/true);
+  ASSERT_NE(imported, nullptr);
+  EXPECT_TRUE(BKE_paint_layers_content_maps_shared(bmain, *other, *imported));
+  EXPECT_FALSE(BKE_paint_layers_content_maps_shared(nullptr, *other, *imported));
+}
+
+TEST_F(PaintLayersCurvePatch, image_repack_copies_every_island)
+{
+  Image *image = make_pattern_map(8, 8);
+  ASSERT_NE(image, nullptr);
+  const PaintLayerContentCopy copies[2] = {{{0, 0}, {0, 0}, {8, 8}},
+                                           {{0, 0}, {8, 0}, {8, 8}}};
+  ASSERT_TRUE(BKE_paint_layers_content_image_repack(
+      *image, int2(16, 8), Span<PaintLayerContentCopy>(copies, 2), float4(0.0f)));
+  EXPECT_EQ(pixel_at_image(*image, 0, 0).x, pixel_at_image(*image, 8, 0).x);
+  EXPECT_EQ(pixel_at_image(*image, 0, 0).y, pixel_at_image(*image, 8, 0).y);
+  /* Both entries of the list were applied, the second into the right half. */
+  EXPECT_EQ(pixel_at_image(*image, 8, 3).x, 0);
+  EXPECT_EQ(pixel_at_image(*image, 8, 3).y, 3);
+}
+
+TEST_F(PaintLayersCurvePatch, regions_apply_and_expand_round_trip)
+{
+  Material *ma = make_test_material("CApply", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  Image *map = row_map(*row);
+  ASSERT_NE(map, nullptr);
+  write_pattern_map(*map);
+
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(paint_layers::content_atlas::layout_build(
+      {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}}, 1024, regions));
+  ASSERT_EQ(regions.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  ASSERT_EQ(regions.region_num, 2);
+
+  const uchar4 near_expected = pixel_at(*row, 10, 10);
+  const uchar4 far_expected = pixel_at(*row, 960, 960);
+  const uchar4 outside_expected = pixel_at(*row, 500, 500);
+  /* The pattern must be visible before the apply, or the equality checks below prove nothing. */
+  EXPECT_NE(far_expected.x, 0) << "the far island carries the coordinate pattern";
+  EXPECT_NE(outside_expected.w, 0) << "a texel outside every region is written before apply";
+
+  ASSERT_TRUE(BKE_paint_layers_content_regions_apply(*ma, *row, regions));
+  PaintLayerContentRegions stored;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, stored));
+  EXPECT_EQ(stored.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(stored.atlas_size, regions.atlas_size);
+
+  const uchar4 near_stored = pixel_at_storage(*row, stored, 0, 10, 10);
+  EXPECT_EQ(near_stored.x, near_expected.x);
+  EXPECT_EQ(near_stored.y, near_expected.y);
+
+  /* The far island moved from logical (960, 960) to its own storage place. */
+  const uchar4 far_stored = pixel_at_storage(*row, stored, 1, 960, 960);
+  EXPECT_EQ(far_stored.x, far_expected.x);
+  EXPECT_EQ(far_stored.y, far_expected.y);
+  EXPECT_EQ(far_stored.z, far_expected.z);
+
+  /* The atlas gutter holds nothing: a texel outside both storage rects is transparent. */
+  const uchar4 atlas_outside = pixel_at(*row, stored.atlas_size.x - 1, 5);
+  EXPECT_EQ(atlas_outside.x, 0);
+  EXPECT_EQ(atlas_outside.y, 0);
+  EXPECT_EQ(atlas_outside.z, 0);
+  EXPECT_EQ(atlas_outside.w, 0);
+
+  ASSERT_TRUE(BKE_paint_layers_content_regions_expand(*ma, *row));
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), int2(1024));
+
+  const uchar4 near_back = pixel_at(*row, 10, 10);
+  EXPECT_EQ(near_back.x, near_expected.x);
+  EXPECT_EQ(near_back.y, near_expected.y);
+  /* The far island is back at its logical place... */
+  const uchar4 far_back = pixel_at(*row, 960, 960);
+  EXPECT_EQ(far_back.x, far_expected.x);
+  EXPECT_EQ(far_back.y, far_expected.y);
+  EXPECT_EQ(far_back.z, far_expected.z);
+  /* ...and everything outside every region is transparent again. */
+  const uchar4 outside_back = pixel_at(*row, 500, 500);
+  EXPECT_EQ(outside_back.x, 0);
+  EXPECT_EQ(outside_back.y, 0);
+  EXPECT_EQ(outside_back.z, 0);
+  EXPECT_EQ(outside_back.w, 0);
+
+  EXPECT_FALSE(BKE_paint_layers_content_regions_get(*ma, *row, stored) &&
+               stored.layout == MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+}
+
+TEST_F(PaintLayersCurvePatch, regions_apply_refuses_an_already_cropped_row)
+{
+  Material *ma = make_test_material("CApplyRefuse", 1024);
+  MaterialPaintLayer *row = add_effect_with_map(*ma, 1024);
+  ASSERT_NE(row, nullptr);
+  Image *map = row_map(*row);
+  ASSERT_NE(map, nullptr);
+  write_pattern_map(*map);
+
+  PaintLayerContentRegions regions;
+  ASSERT_TRUE(paint_layers::content_atlas::layout_build(
+      {rcti{0, 64, 0, 64}, rcti{960, 1024, 960, 1024}}, 1024, regions));
+  ASSERT_TRUE(BKE_paint_layers_content_regions_apply(*ma, *row, regions));
+
+  PaintLayerContentRegions before;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, before));
+  ASSERT_EQ(before.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  const int2 atlas_size = BKE_paint_layers_content_pixel_size(*ma, *row);
+  ASSERT_EQ(atlas_size, before.atlas_size);
+  const uchar4 before_px = pixel_at_storage(*row, before, 1, 960, 960);
+
+  /* The source is no longer the full logical canvas, so the second apply is refused. */
+  EXPECT_FALSE(BKE_paint_layers_content_regions_apply(*ma, *row, regions));
+
+  PaintLayerContentRegions after;
+  ASSERT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, after));
+  EXPECT_EQ(after.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+  EXPECT_EQ(after.atlas_size, before.atlas_size);
+  EXPECT_EQ(BKE_paint_layers_content_pixel_size(*ma, *row), atlas_size);
+  const uchar4 after_px = pixel_at_storage(*row, after, 1, 960, 960);
+  EXPECT_EQ(after_px.x, before_px.x);
+  EXPECT_EQ(after_px.y, before_px.y);
+  EXPECT_EQ(after_px.z, before_px.z);
+  EXPECT_EQ(after_px.w, before_px.w);
 }
 
 }  // namespace blender::bke::tests

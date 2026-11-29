@@ -30,7 +30,6 @@
 #include "BLI_uuid.h"
 #include "BLI_vector.hh"
 
-#include "BKE_cpatch_perf.hh"
 #include "BKE_idprop.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -1566,14 +1565,6 @@ bool BKE_paint_layers_regenerate(Main &bmain,
 
 void BKE_paint_layers_regenerate_tagged(Main &bmain)
 {
-  using namespace bke::cpatch_perf;
-  const bool perf_enabled = enabled();
-  const double regen_start = perf_enabled ? BLI_time_now_seconds() : 0.0;
-  if (perf_enabled) {
-    /* Counted before the guard on purpose: a worker reaching this is exactly the call worth
-     * seeing, and the counter is atomic. */
-    count(stats().regen_calls);
-  }
   /* Regeneration creates IDs and writes node trees, so it may only run on the main thread.
    * #BKE_scene_graph_update_tagged and #BKE_scene_graph_update_for_newframe_ex are also reached from
    * render and preview worker threads, so the guard belongs here rather than at each call site. */
@@ -1590,21 +1581,23 @@ void BKE_paint_layers_regenerate_tagged(Main &bmain)
     {
       continue;
     }
-    /* A load, an undo or a structural edit can leave a row's stored content rectangle describing
-     * maps that no longer have its size. Re-validate it here, on the main thread and before the
-     * trees below are brought current, so the rebuild that a dropped crop tags sees the cleared
-     * payload. Only a validation event may pay for the size queries, which acquire every channel
-     * map: those are a rebuild already scheduled (an edit, a load's missing tree) or a blend sync.
-     * A plain redraw -- pan/zoom of the Image Editor included -- leaves the flags clear and must
-     * not touch the image buffers of every cropped row. */
+    /* A load, an undo or a structural edit can leave a row's stored content rectangle or its
+     * multi-region layout describing maps that no longer have its size. Re-validate both here, on
+     * the main thread and before the trees below are brought current, so the rebuild that a dropped
+     * layout tags sees the cleared payload. The region sync runs first: it reads the whole layout
+     * (an ATLAS included) and also clears a legacy stage-A crop, so the stage-A sync that follows
+     * has nothing left to erase. Only a validation event may pay for the size queries, which acquire
+     * every channel map: those are a rebuild already scheduled (an edit, a load's missing tree) or a
+     * blend sync. A plain redraw -- pan/zoom of the Image Editor included -- leaves the flags clear
+     * and must not touch the image buffers of every cropped row. */
     const bool validate_content_rect =
         (ma.paint_layers_flag & (MA_PAINT_LAYERS_REGEN | MA_PAINT_LAYERS_BLEND_SYNC)) != 0 ||
         ma.paint_layers_tree == nullptr;
     if (validate_content_rect) {
-      if (perf_enabled) {
-        count(stats().regen_validate);
-      }
-      BKE_paint_layers_content_rect_sync(ma);
+      BKE_paint_layers_content_regions_sync(ma);
+      /* The regions sync above already judged every SINGLE/ATLAS layout: this one only has the
+       * FULL (stage-A) payloads left, so it does not acquire the cropped rows' maps twice. */
+      BKE_paint_layers_content_rect_sync(ma, /*content_regions_prevalidated=*/true);
     }
     /* Drain the bake subscriptions: a pixel edit to a source map shows up here and marks the
      * material for the planner, the same point the tree is brought current. Then the planner
@@ -1627,9 +1620,6 @@ void BKE_paint_layers_regenerate_tagged(Main &bmain)
         (ma.paint_layers_flag & (MA_PAINT_LAYERS_REGEN | MA_PAINT_LAYERS_BLEND_SYNC)) != 0 ||
         ma.paint_layers_tree == nullptr;
     if (needs_regen) {
-      if (perf_enabled) {
-        count(stats().regen_rebuilt);
-      }
       PBR_LAYERS_LOG(
           "[PBR-Layers regen] tagged material=\"%s\" flag_regen=%d flag_blend_sync=%d "
           "bake_stale=%d no_tree=%d\n",
@@ -1644,10 +1634,6 @@ void BKE_paint_layers_regenerate_tagged(Main &bmain)
       /* A source edit that moved no structure: the groups copying its graph follow it in place. */
       source_groups_refresh(bmain, ma);
     }
-  }
-  if (perf_enabled) {
-    add(stats().regen_ms, (BLI_time_now_seconds() - regen_start) * 1000.0);
-    maybe_log("regenerate_tagged");
   }
 }
 

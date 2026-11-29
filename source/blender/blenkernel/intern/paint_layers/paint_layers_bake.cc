@@ -2479,6 +2479,16 @@ static bool bake_subtree_has_node_group_filter(const MaterialPaintLayer &layer)
 
 bool BKE_paint_layers_bake_is_heavy(const Material &ma, const MaterialPaintLayer &layer)
 {
+  PaintLayerContentRegions regions;
+  if (BKE_paint_layers_content_regions_get_unchecked(ma, layer, regions) &&
+      regions.layout == MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS)
+  {
+    /* C1: an ATLAS row's bake expands its packed maps to the logical canvas before the render and
+     * repacks the entry islands after it, both on the main thread. A worker job would render into
+     * maps it must not repack, leaving an ATLAS payload over replaced maps. The cost of keeping it
+     * inline is one logical-canvas render per bake; a per-island/worker ATLAS bake stays later. */
+    return false;
+  }
   if (bake_subtree_has_node_group_filter(layer)) {
     /* A node-group filter's kernel renders on the main thread: the bake job's worker ask is
      * refused by the backend, and a heavy row would then bake without the filter and without a
@@ -2781,8 +2791,10 @@ static int bake_dropped_size(const Material &ma, const MaterialPaintLayer &layer
   return runtime->dropped_size.lookup_default(UUID(layer.marker), 0);
 }
 
-/** The side \a row bakes at when it has none stored: the first map it has dimensions for. */
-static int bake_size_from_content(const Material &ma, const MaterialPaintLayer &row)
+/** The side \a row bakes at when it has none stored: the first map it has dimensions for. An ATLAS
+ * row stores packed islands but the bake lays the full logical canvas, so its side is the
+ * footprint's longest edge, not the packed map's width. */
+int bake_size_from_content(const Material &ma, const MaterialPaintLayer &row)
 {
   int width = 0;
   int height = 0;
@@ -2790,10 +2802,71 @@ static int bake_size_from_content(const Material &ma, const MaterialPaintLayer &
     if (BKE_paint_layers_row_dimensions(ma, row, int(info.channel), width, height) && width > 0 &&
         height > 0)
     {
+      /* An ATLAS row stores packed islands but the bake lays the full logical canvas: the packed
+       * map's width is not the side the render works at. The footprint's longest edge is. A layout
+       * that names no area falls back to the stored map, the same as a row without a layout. */
+      PaintLayerContentRegions regions;
+      if (BKE_paint_layers_content_regions_get_unchecked(ma, row, regions) &&
+          regions.layout == MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS)
+      {
+        const int footprint_side = std::max(regions.logical_footprint.x,
+                                            regions.logical_footprint.y);
+        if (footprint_side > 0) {
+          return footprint_side;
+        }
+      }
       return width;
     }
   }
   return 0;
+}
+
+BakeAtlasRowPlan bake_atlas_row_probe(Main *bmain,
+                                      Material &ma,
+                                      MaterialPaintLayer &layer,
+                                      int &r_size,
+                                      PaintLayerContentRegions &r_regions)
+{
+  if (!BKE_paint_layers_content_regions_get_unchecked(ma, layer, r_regions) ||
+      r_regions.layout != MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS)
+  {
+    return BakeAtlasRowPlan::None;
+  }
+  if (BKE_paint_layers_content_maps_shared(bmain, ma, layer)) {
+    /* Repacking a shared map moves the pixels another row reads as its own storage. The packer
+     * refuses such a row, and C1 must too. Nothing is touched, so the ATLAS payload still
+     * describes its packed maps; the row stays stale and the next plan retries (the probe is
+     * payload-only and cheap). */
+    return BakeAtlasRowPlan::Skip;
+  }
+  const bool explicit_size = layer.bake != nullptr &&
+                             (layer.bake->flag & MA_PAINT_LAYER_BAKE_SIZE_EXPLICIT) != 0 &&
+                             layer.bake->size > 0;
+  if (explicit_size && layer.bake->size != r_regions.logical_side) {
+    /* The user asked for a side the logical canvas cannot be packed at. Clearing the layout here
+     * would make FULL readers treat the packed maps as a full canvas before any render replaced
+     * them. Leave the ATLAS and the maps untouched and skip; clearing the layout or setting the
+     * side back lets a later full-size bake migrate. */
+    return BakeAtlasRowPlan::Skip;
+  }
+  if (r_regions.logical_side > 0) {
+    r_size = r_regions.logical_side;
+  }
+  return BakeAtlasRowPlan::ExpandAndRepack;
+}
+
+bool bake_atlas_row_expand(Material &ma, MaterialPaintLayer &layer)
+{
+  /* Same contract as #BKE_paint_layers_content_regions_expand, including its non-atomic caveat:
+   * every target is validated before the first map moves, but the install is one map at a time,
+   * so an allocation failure part way through can leave earlier maps expanded while the payload
+   * still reads ATLAS. A refusal before the install moves nothing, and the layout is cleared only
+   * after the install succeeded; leaving the payload as it was is therefore consistent while the
+   * stored maps are still the packed islands it describes. The caller skips this pass, the row
+   * stays stale, and a later plan retries; the failure path must treat the row as mixed storage
+   * rather than assume untouched maps. Clearing the layout here would describe those packed maps
+   * as a FULL canvas. */
+  return BKE_paint_layers_content_regions_expand(ma, layer);
 }
 
 /**
@@ -2847,6 +2920,16 @@ bool bake_row_band_dimensions_match(const Material &ma,
                                     const int width,
                                     const int height)
 {
+  /* An ATLAS row's stored maps are packed islands, and the band's scale is the bake's, not the
+   * packed map's: no single channel size describes the edit's move through the layout. The row
+   * keeps its whole/footprint path. The payload alone decides, so a map that cannot be read yet
+   * does not quietly allow a band in packed coordinates. */
+  PaintLayerContentRegions regions;
+  if (BKE_paint_layers_content_regions_get_unchecked(ma, layer, regions) &&
+      regions.layout == MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS)
+  {
+    return false;
+  }
   Vector<Image *> sources;
   BKE_paint_layers_bake_collect_source_images(
       ma, layer, sources, paint_layer_bake_scope(layer, false));
@@ -4015,10 +4098,24 @@ bool BKE_paint_layers_bake_plan_run(Main &bmain,
         /* No map has known dimensions yet: nothing to allocate a bake structure for. */
         continue;
       }
+      /* An ATLAS row keeps its maps packed between bakes: the bake lays the full logical canvas
+       * and repacks the exact entry islands after it (C1). The probe pins the render's side to the
+       * logical side before the targets and the first surface take it. A row C1 cannot bake this
+       * pass (a shared map, an explicit side the layout cannot pack at) is skipped untouched: the
+       * payload and the maps stay exactly as they were, and the row stays stale for a later plan. */
+      PaintLayerContentRegions atlas_regions;
+      const BakeAtlasRowPlan atlas_plan = bake_atlas_row_probe(
+          &bmain, ma, layer, size, atlas_regions);
+      if (atlas_plan == BakeAtlasRowPlan::Skip) {
+        continue;
+      }
+      const bool atlas_entry = atlas_plan == BakeAtlasRowPlan::ExpandAndRepack;
+      /* The side the row is baked at once the probe pinned an ATLAS row: a drag-reduced bake is
+       * still forgotten against it below. */
       const int full_size = size;
       const bool mask_effect = paint_layer_mask_item_bakes_effect(layer);
       /* A grey that reads the surface follows a dragged projection frame like a projected row. */
-      if (size > BAKE_DRAG_SIZE_MAX && bake_drag_active(ma) &&
+      if (!atlas_entry && size > BAKE_DRAG_SIZE_MAX && bake_drag_active(ma) &&
           (bake_subtree_has_decal_effect(layer) ||
            (mask_effect && paint_layers_bake_node_reads_surface(ma, layer))))
       {
@@ -4089,7 +4186,18 @@ bool BKE_paint_layers_bake_plan_run(Main &bmain,
       }
 
       /* Every gate has passed and this row renders right now: only here is it safe to allocate the
-       * bake structure, so a row nothing ever bakes never carries a permanently invalid one. */
+       * bake structure, so a row nothing ever bakes never carries a permanently invalid one. The
+       * render works on the full logical canvas: unpack the entry islands now and pack them back
+       * below. A refused expansion leaves the payload and the stored maps untouched (the repack
+       * validates before it moves anything): skip this pass rather than clear a layout the render
+       * has not replaced, or FULL readers would treat the packed maps as a full canvas. */
+      bool atlas_expanded = false;
+      if (atlas_entry) {
+        if (!bake_atlas_row_expand(ma, layer)) {
+          continue;
+        }
+        atlas_expanded = true;
+      }
       MaterialPaintLayerBake *bake = BKE_paint_layers_bake_struct_ensure(layer);
       bake->size = size;
       if (needs_surface) {
@@ -4143,7 +4251,7 @@ bool BKE_paint_layers_bake_plan_run(Main &bmain,
       int src_width = 0;
       int src_height = 0;
       bool have_source_dims = false;
-      if (has_region && reuse_cache) {
+      if (!atlas_entry && has_region && reuse_cache) {
         for (const MaterialPaintChannelInfo &info : BKE_paint_material_channels()) {
           if (BKE_paint_layers_row_dimensions(ma, layer, int(info.channel), src_width, src_height) &&
               src_width > 0 && src_height > 0)
@@ -4284,6 +4392,15 @@ bool BKE_paint_layers_bake_plan_run(Main &bmain,
           tile->hash[0] = uint32_t(identity & 0xFFFFFFFFu);
           tile->hash[1] = uint32_t(identity >> 32);
         }
+      }
+      /* The bake landed on the full logical canvas: pack the entry islands back exactly as the row
+       * had them. A refused apply leaves the row FULL -- the expansion cleared the payload and the
+       * render just wrote every channel at the full logical side -- so the hash stamped below
+       * describes that FULL canvas, never an atlas over maps it does not describe. */
+      if (atlas_expanded) {
+        const bool repacked = BKE_paint_layers_content_regions_apply(ma, layer, atlas_regions);
+        /* On a refusal the FULL maps the render wrote stay and the layout is already FULL. */
+        UNUSED_VARS(repacked);
       }
       if (!any_channel || !all_objects) {
         continue;

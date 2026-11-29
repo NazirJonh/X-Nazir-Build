@@ -352,21 +352,32 @@ ImageCurvePatchSession *image_curve_patch_session_begin_layer(bContext *C,
 bool image_curve_patch_content_entry(Material &ma,
                                      MaterialPaintLayer &row,
                                      bool &r_was_cropped,
-                                     rcti &r_entry_px)
+                                     rcti &r_entry_px,
+                                     PaintLayerContentRegions *r_entry_regions)
 {
-  float entry_rect[4];
-  r_was_cropped = BKE_paint_layers_content_rect_get(ma, row, entry_rect);
+  /* Capture the authoritative layout BEFORE the expand clears it; the helper is shared with the
+   * 3D entry and also refuses a payload that claims ATLAS while its checked read fails. The stage-A
+   * rectangle stays the fallback for a payload whose layout cannot be read and describes the
+   * cancel's rectangle for a SINGLE entry. */
+  float entry_rect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  PaintLayerContentRegions entry_regions = {};
+  bool regions_known = false;
+  bool rect_cropped = false;
+  bool was_cropped = false;
+  const bool captured = curve_patch_layer_content_entry_capture(
+      ma, row, entry_rect, entry_regions, regions_known, rect_cropped, was_cropped);
+  r_was_cropped = was_cropped;
   r_entry_px = rcti{0, 0, 0, 0};
-
-  curve_patch_layer_content_expand(ma, row);
+  if (r_entry_regions != nullptr) {
+    *r_entry_regions = entry_regions;
+  }
+  if (!captured) {
+    return false;
+  }
+  if (!curve_patch_layer_content_entry_expand(
+          ma, row, regions_known, entry_regions.layout))
   {
-    /* The expand either clears the stored rectangle or leaves the maps cropped because it could
-     * not run. The latter means the maps are still the cropped ones: stamping through full UV
-     * would land in the wrong place, so the entry has to refuse. */
-    float still_cropped[4];
-    if (BKE_paint_layers_content_rect_get(ma, row, still_cropped)) {
-      return false;
-    }
+    return false;
   }
   if (!r_was_cropped) {
     return true;
@@ -374,17 +385,20 @@ bool image_curve_patch_content_entry(Material &ma,
 
   /* After a successful expand the maps are the full logical map the stored rectangle's UV was
    * measured against, so its pixel size turns that rectangle into the exact crop a cancel
-   * re-applies. */
+   * re-applies when the regions could not be read. An ATLAS entry has no stage-A rectangle (the
+   * region layout above is the cancel's source), so only a stage-A entry fills this. */
   const int2 map_size = BKE_paint_layers_content_pixel_size(ma, row);
   if (map_size.x <= 0 || map_size.y <= 0) {
     /* No readable map: leave the entry rectangle empty. A cancel then takes the crop helper's
      * "nothing written" branch, which keeps the row full and the flag truthful. */
     return true;
   }
-  r_entry_px = rcti{int(std::lround(entry_rect[0] * float(map_size.x))),
-                    int(std::lround(entry_rect[2] * float(map_size.x))),
-                    int(std::lround(entry_rect[1] * float(map_size.y))),
-                    int(std::lround(entry_rect[3] * float(map_size.y)))};
+  if (rect_cropped) {
+    r_entry_px = rcti{int(std::lround(entry_rect[0] * float(map_size.x))),
+                      int(std::lround(entry_rect[2] * float(map_size.x))),
+                      int(std::lround(entry_rect[1] * float(map_size.y))),
+                      int(std::lround(entry_rect[3] * float(map_size.y)))};
+  }
   return true;
 }
 
@@ -451,13 +465,16 @@ void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *sessi
   /* The pixels the final re-stamp stored in the row's reference map. A row that entered cropped is
    * shrunk back to them after the session is gone -- see the crop in the epilogue below. */
   WrittenBounds written;
+  /* The same pixels split per patch: the islands a two-patch row actually wrote, which is what an
+   * atlas packs instead of their shared bounding box. */
+  Map<int, WrittenBounds> patch_written;
   if (session->tiles != nullptr && !session->is_bend_curve_only) {
     /* Restore first, then re-stamp at final quality, and only then hand the captured tiles to the
      * undo system: the restore invalidates every tile, the final stamp re-validates exactly the
      * ones it touches, and the history entry ends up describing precisely what the canvas keeps.
      */
     curve_patch_restore_to_anchor(*session);
-    image_curve_patch_raster_draw_final(C, *session, &written);
+    image_curve_patch_raster_draw_final(C, *session, &written, &patch_written);
     ED_image_undo_push_from_tile_map("Curve Patch", PaintMode::Texture2D, session->tiles);
   }
   if (session->is_layer && C != nullptr) {
@@ -467,12 +484,15 @@ void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *sessi
      * user's own brush back either way. */
     curve_patch_layer_commit_session_2d(*C, *session);
   }
-  image_curve_patch_session_commit_epilogue(session, written, C);
+  Vector<rcti> patch_px;
+  written_bounds_rects_append(patch_written, patch_px);
+  image_curve_patch_session_commit_epilogue(session, written, C, patch_px);
 }
 
 void image_curve_patch_session_commit_epilogue(ImageCurvePatchSession *session,
                                                const WrittenBounds &written,
-                                               bContext *C)
+                                               bContext *C,
+                                               const Span<rcti> patch_px)
 {
   /* The row is addressed by marker after the free below, never by the session's own pointer: the
    * Outliner may have deleted or re-created the row mid-session, and the session itself is gone.
@@ -495,11 +515,11 @@ void image_curve_patch_session_commit_epilogue(ImageCurvePatchSession *session,
   if (layer_material != nullptr) {
     /* The raster's bounds are pixels of the REFERENCE image, while the crop measures the row's
      * maps. The entry expand resized every channel map to one side, so the two agree unless a map
-     * was swapped from the UI mid-session -- and then the rectangle would be read in the wrong
-     * scale. Hand it over only when every map of the row has the reference size; otherwise the row
-     * stays full, which is truthful about the storage. */
+     * was swapped from the UI mid-session -- and then the rectangles would be read in the wrong
+     * scale. Hand them over only when every map of the row has the reference size; otherwise the
+     * row stays full, which is truthful about the storage. */
     bool written_in_map_space = false;
-    if (!written.is_empty() && reference_image != nullptr &&
+    if ((!written.is_empty() || !patch_px.is_empty()) && reference_image != nullptr &&
         curve_patch_layer_material_alive(layer_material))
     {
       MaterialPaintLayer *row = BKE_paint_layers_find(*layer_material, layer_row_marker);
@@ -508,14 +528,22 @@ void image_curve_patch_session_commit_epilogue(ImageCurvePatchSession *session,
       written_in_map_space = row != nullptr &&
                              curve_patch_row_maps_have_size(*row, int2(ref_size[0], ref_size[1]));
     }
-    const rcti written_px = written_in_map_space ? written.as_exclusive_rcti() :
-                                                   rcti{0, 0, 0, 0};
-    curve_patch_layer_content_crop_after_session(layer_material,
-                                                 layer_row_marker,
-                                                 written_in_map_space ? &written_px : nullptr,
-                                                 content_was_cropped,
-                                                 /*exact=*/false,
-                                                 C);
+    if (written_in_map_space && !patch_px.is_empty()) {
+      /* The per-patch islands the final re-stamp stored: an atlas packs exactly these instead of
+       * their union, which for two far patches would be the whole map. */
+      curve_patch_layer_content_crop_after_session_patches(
+          layer_material, layer_row_marker, patch_px, nullptr, C);
+    }
+    else {
+      const rcti written_px = written_in_map_space ? written.as_exclusive_rcti() :
+                                                     rcti{0, 0, 0, 0};
+      curve_patch_layer_content_crop_after_session(layer_material,
+                                                   layer_row_marker,
+                                                   written_in_map_space ? &written_px : nullptr,
+                                                   content_was_cropped,
+                                                   /*exact=*/false,
+                                                   C);
+    }
   }
 }
 
@@ -546,6 +574,11 @@ void image_curve_patch_session_cancel(bContext *C, ImageCurvePatchSession *sessi
   const bUUID layer_row_marker = session->layer_row_marker;
   const bool content_was_cropped = session->layer_content_was_cropped;
   const rcti entry_px = session->layer_entry_content_px;
+  /* The exact layout the session opened with, when it could be read. This is the only way to put
+   * an ATLAS entry back: #layer_entry_content_px describes one stage-A rectangle and is empty for
+   * an atlas even though the row entered cropped. */
+  const bool entry_regions_known = session->layer_entry_regions_known;
+  const PaintLayerContentRegions entry_regions = session->layer_entry_regions;
   g_active_session = nullptr;
   curve_patch_point_texture_pick_reset();
   /* #layer_brush_restore (a layer session) puts the user's previous brush back through its
@@ -553,12 +586,20 @@ void image_curve_patch_session_cancel(bContext *C, ImageCurvePatchSession *sessi
   MEM_delete(session);
 
   /* The entry expanded a cropped row to its full logical map; putting the pristine pixels back
-   * therefore leaves a full map where a cropped one belongs. Re-crop to the rectangle the session
+   * therefore leaves a full map where a cropped one belongs. Re-crop to the layout the session
    * opened with in EXACT mode -- no seam margin, no rounding, the storage already existed -- so a
    * cancel changes no storage at all. A row that entered full is left full. */
   if (content_was_cropped && layer_material != nullptr) {
-    curve_patch_layer_content_crop_after_session(
-        layer_material, layer_row_marker, &entry_px, true, /*exact=*/true, C);
+    if (entry_regions_known) {
+      /* `exact_entry` re-applies the entry regions verbatim: an ATLAS comes back as the same
+       * atlas, a SINGLE as the same single region. */
+      curve_patch_layer_content_crop_after_session_patches(
+          layer_material, layer_row_marker, {}, &entry_regions, C);
+    }
+    else {
+      curve_patch_layer_content_crop_after_session(
+          layer_material, layer_row_marker, &entry_px, true, /*exact=*/true, C);
+    }
   }
 }
 

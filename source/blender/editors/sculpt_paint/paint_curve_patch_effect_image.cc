@@ -222,6 +222,17 @@ class ImageColorEffect : public CurvePatchEffect {
   /** The union of the pixels the last re-stamp wrote, exclusive as #WrittenBounds reports it; an
    * empty `{0, 0, 0, 0}` when nothing was written. */
   const rcti &written_rect() const;
+  /**
+   * Per-patch written-pixel unions of the last re-stamp, keyed by a stable source identity: a
+   * patch's #CurvePatchItem::curve_id when assigned, else `-1 - source_curve_index`. Mirrors of one
+   * source fold into the SAME key, so a mirror pass never splits an island. Empty when nothing was
+   * written; never null (see the base class contract).
+   *
+   * The seam-bleed copy groups are deliberately absent here: they write next to a patch, and the
+   * `seam_margin + 2` expansion each island gets already covers them. They live only in
+   * #written_bounds_ / #written_rect.
+   */
+  const Map<int, WrittenBounds> *patch_bounds() const override;
 
  private:
   /** True when the resolved canvas (Single Image or Texture Slots, including which `Image *` it
@@ -297,6 +308,9 @@ class ImageColorEffect : public CurvePatchEffect {
    * Reset in #begin_restamp, so a commit reads only the final-quality pass. The cropped row
    * lifecycle turns this into the stored content rectangle. */
   WrittenBounds written_bounds_;
+  /** Per-patch unions of the same re-stamp, keyed as #patch_bounds documents. Reset with
+   * #written_bounds_ in #begin_restamp. */
+  Map<int, WrittenBounds> patch_bounds_;
   /** Materialized form returned by #written_rect; kept beside the union so the accessor can return
    * a reference without dangling. */
   mutable rcti written_rect_cache_ = {0, 0, 0, 0};
@@ -379,6 +393,11 @@ const rcti &ImageColorEffect::written_rect() const
   written_rect_cache_ = written_bounds_.is_empty() ? rcti{0, 0, 0, 0} :
                                                      written_bounds_.as_exclusive_rcti();
   return written_rect_cache_;
+}
+
+const Map<int, WrittenBounds> *ImageColorEffect::patch_bounds() const
+{
+  return &patch_bounds_;
 }
 
 void ImageColorEffect::session_undo_begin()
@@ -1158,6 +1177,7 @@ void ImageColorEffect::begin_restamp(const Depsgraph &depsgraph, CurvePatchTarge
   painted_slots_ = 0;
   /* A commit crops to the pixels of its OWN final-quality pass, never to an earlier preview's. */
   written_bounds_ = WrittenBounds();
+  patch_bounds_.clear();
 
   /* Curve Patch bypasses `do_brush_action()` entirely for its anchor dab, so the ordinary per-dab
    * call site that builds `PixelNode` pixel data (`sculpt_pbvh_update_pixels()`) never runs for a
@@ -2334,6 +2354,12 @@ void ImageColorEffect::apply_pass(const Depsgraph &depsgraph,
   BitVector<> touched(pbvh.nodes_num(), false);
   Set<ImBuf *> dirty_buffers;
 
+  /* Stable source identity of this pass's patch: the assigned `curve_id` when there is one, else a
+   * negative key derived from the item index (`curve_id` is 0 until assigned). Mirrors carry the
+   * same source item, hence the same key, so their passes fold into one island -- the crop's
+   * per-patch bounds must not split a source across its mirror images. */
+  const int patch_key = item.curve_id > 0 ? item.curve_id : -1 - item.source_curve_index;
+
   for (LocalData &local : all_tls) {
     for (ChunkWrite &chunk : local.chunks) {
       touched[chunk.node_index].set();
@@ -2361,13 +2387,16 @@ void ImageColorEffect::apply_pass(const Depsgraph &depsgraph,
       TileSnapshot *cached_snapshot = nullptr;
 
       /* The accepted pixels of a chunk are produced in ascending `local` order; the span between
-       * the first and the last is the union of every texel this chunk wrote. */
+       * the first and the last is the union of every texel this chunk wrote. Recorded in the
+       * overall union AND in this patch's own, so the crop can build islands; see #patch_bounds. */
       if (!chunk.accepted.is_empty()) {
-        add_accepted_run(written_bounds_,
-                         row_start_x,
-                         abs_y,
-                         chunk.accepted.first().local,
-                         chunk.accepted.last().local);
+        add_accepted_run_to_patch(written_bounds_,
+                                  patch_bounds_,
+                                  patch_key,
+                                  row_start_x,
+                                  abs_y,
+                                  chunk.accepted.first().local,
+                                  chunk.accepted.last().local);
       }
 
       for (const AcceptedPixel &pixel : chunk.accepted) {

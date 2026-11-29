@@ -17,8 +17,10 @@
 
 #include <algorithm>
 
+#include "BLI_map.hh"
 #include "BLI_rect.h"
 #include "BLI_utildefines.h"
+#include "BLI_vector.hh"
 
 namespace blender::ed::sculpt_paint {
 
@@ -85,6 +87,21 @@ struct WrittenBounds {
 };
 
 /**
+ * Append every non-empty bound of \a bounds to \a r_rects as an exclusive pixel rectangle: the
+ * shape the content-layout lifecycle consumes (one island source per patch). Empty bounds carry no
+ * pixel and are skipped, so a map with a tracked-but-empty patch yields no rectangle.
+ */
+inline void written_bounds_rects_append(const Map<int, WrittenBounds> &bounds,
+                                        Vector<rcti> &r_rects)
+{
+  for (const WrittenBounds &written : bounds.values()) {
+    if (!written.is_empty()) {
+      r_rects.append(written.as_exclusive_rcti());
+    }
+  }
+}
+
+/**
  * Add the run of accepted pixels `[first_local, last_local]` of one image row to \a bounds.
  *
  * \a row_start_x is the image x of local 0 and \a abs_y the row's image y. The accepted pixels of
@@ -103,6 +120,30 @@ inline void add_accepted_run(WrittenBounds &bounds,
     return;
   }
   bounds.add_span(row_start_x + first_local, row_start_x + last_local + 1, abs_y);
+}
+
+/**
+ * Add the run of accepted pixels `[first_local, last_local]` of one image row to both the overall
+ * union \a all and the union of patch \a patch_key, creating that patch's entry on first write.
+ *
+ * The crop lifecycle needs the islands of written pixels, not only their union: a row belongs to
+ * exactly one patch, so it is written to that patch's accumulator beside the overall one. Keying is
+ * the caller's decision (a stable source identity), because the accumulators only fold rectangles.
+ */
+inline void add_accepted_run_to_patch(WrittenBounds &all,
+                                      Map<int, WrittenBounds> &per_patch,
+                                      const int patch_key,
+                                      const int row_start_x,
+                                      const int abs_y,
+                                      const int first_local,
+                                      const int last_local)
+{
+  if (last_local < first_local) {
+    return;
+  }
+  add_accepted_run(all, row_start_x, abs_y, first_local, last_local);
+  add_accepted_run(
+      per_patch.lookup_or_add_default(patch_key), row_start_x, abs_y, first_local, last_local);
 }
 
 /**

@@ -19,6 +19,7 @@
 #include "BLI_math_vector_types.hh"
 #include "BLI_rect.h"
 #include "BLI_span.hh"
+#include "BLI_vector.hh"
 
 #include "paint_curve_patch_effect.hh"
 
@@ -133,7 +134,12 @@ enum class CurvePatchApplyStatus {
  *
  * \param r_written_px: when non-null, receives the exclusive pixel rectangle the final re-stamp
  * wrote on the canvas (empty `{0, 0, 0, 0}` when it wrote none or the effect writes no pixels).
- * The passive re-stamp uses it to crop the row's expanded maps back down.
+ * Reserved for the headless/union-copy paths and the tests; the passive re-stamp below reads
+ * \a r_patch_px instead.
+ * \param r_patch_px: when non-null, receives the per-patch written rectangles of the final
+ * re-stamp (see #CurvePatchEffect::patch_bounds), empty when the effect tracks none or wrote no
+ * pixel. The passive re-stamp uses these to store the row's content as independent islands instead
+ * of one union rectangle; \a r_written_px and it describe the same re-stamp.
  */
 CurvePatchApplyStatus curve_patch_apply_with_status(const Scene &scene,
                                                     const Depsgraph &depsgraph,
@@ -146,7 +152,8 @@ CurvePatchApplyStatus curve_patch_apply_with_status(const Scene &scene,
                                                     const CurvePatchApplyInput &input,
                                                     ReportList *reports,
                                                     bool record_undo = true,
-                                                    rcti *r_written_px = nullptr);
+                                                    rcti *r_written_px = nullptr,
+                                                    Vector<rcti> *r_patch_px = nullptr);
 
 /**
  * Apply a Curve Patch to an object, without a modal editor and without a stroke.
@@ -194,11 +201,5 @@ bool curve_patch_apply(const Scene &scene,
  * resolves the control curve from a `PaintCurve`, freezes the brush's parameters and fills
  * #CurvePatchApplyInput with defaults derived from the curve itself. */
 void SCULPT_OT_curve_patch_apply(wmOperatorType *ot);
-
-/** Diagnostic: create a Curve Patch effect row on the active material, ensure its production
- * (tiled) maps at the material canvas size, then crop them to a synthetic written rectangle and
- * print the `[DEBUG-cpatch-mem]` lines. Used by the memory test script; no UI beyond the operator
- * itself. Defined in `paint_curve_patch_apply.cc`. */
-void SCULPT_OT_curve_patch_mem_probe(wmOperatorType *ot);
 
 }  // namespace blender::ed::sculpt_paint

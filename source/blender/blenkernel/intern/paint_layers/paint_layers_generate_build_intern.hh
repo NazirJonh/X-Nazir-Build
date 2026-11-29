@@ -809,6 +809,49 @@ class PaintLayersTreeBuilder {
                                   Vector<bNode *> &r_nodes);
 
   /**
+   * Place the stage-A crop Mapping of one rectangle: a `Point` Mapping with
+   * `location = -rect.min / rect.size` and `scale = 1 / rect.size`, fed by the object's UV
+   * (#uv_coordinate_ensure) and read by \a map, which is then set to Clip. The caller passes the
+   * location and scale it computed, so the atlas branch can place a storage rectangle the same
+   * way. \a map's Vector is re-pointed; its previous links are removed.
+   *
+   * \return the Mapping node, or null when a node cannot be made. \a map is left untouched on
+   * failure, and a Mapping this call made joins \a r_nodes so the caller's rollback removes it.
+   */
+  bNode *content_crop_rect_mapping_add(bNodeTree &tree,
+                                       const float location[2],
+                                       const float scale[2],
+                                       bNode &map,
+                                       Vector<bNode *> &r_nodes);
+
+  /**
+   * The atlas branch's logical-region factor: a `Point` Mapping that normalizes \a logical_rect to
+   * the unit square, fed by the object's UV. The storage Mapping of the branch leaves its output
+   * in atlas UV, so the region test cannot read it; #unit_inside_add over this Mapping's output is
+   * the region's logical footprint. \return the Mapping and its Vector output, or an empty output
+   * when a node cannot be made. A Mapping made joins \a r_nodes.
+   */
+  NodeOutput content_crop_mask_mapping_add(bNodeTree &tree,
+                                           const float logical_rect[4],
+                                           Vector<bNode *> &r_nodes);
+
+  /**
+   * Read \a read through one branch per region of an ATLAS row: a copy of the atlas Image Texture
+   * per region, a storage Mapping (`uv * S.size / R.size + (S.min - R.min * S.size / R.size)`), a
+   * logical-region mask, the map's alpha multiplied by the mask and its colour mixed to black by
+   * the same factor, then the branches combined in region order (alpha summed, colour picked by
+   * the non-overlapping masks).
+   *
+   * Refused, leaving \a read untouched, while \a row projects or has active UV transform effects,
+   * when \a read.node is not an Image Texture, or when #BKE_paint_layers_content_regions_get does
+   * not accept the payload as an ATLAS. Nodes made join \a r_nodes.
+   */
+  MapRead content_crop_apply_atlas(bNodeTree &tree,
+                                   const MaterialPaintLayer &row,
+                                   MapRead read,
+                                   Vector<bNode *> &r_nodes);
+
+  /**
    * Read \a read through the crop of \a row: #content_crop_mapping_add places the stored map in
    * its UV rectangle, and the part of the map outside that rectangle is then made truly
    * transparent and black. The image's Clip extension alone is not enough for the production
@@ -817,6 +860,10 @@ class PaintLayersTreeBuilder {
    * Multiplying the map's Alpha by the crop's inside-the-unit-square factor drops those texels
    * from the row's coverage, and mixing the colour toward black by the same factor makes the
    * shading match the CPU resample, which writes zero RGBA outside a clipping read.
+   *
+   * An ATLAS row takes #content_crop_apply_atlas instead: one Image Texture branch per region,
+   * each masked by its logical footprint, combined in region order. A payload the checked reader
+   * rejects falls back to the stage-A crop above.
    *
    * The change is not transactional: when the mask cannot be completed after the crop Mapping was
    * placed, the Mapping (and its Clip extension) stays on the map, and a successfully built Alpha

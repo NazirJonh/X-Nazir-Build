@@ -1860,9 +1860,15 @@ static bool curve_patch_edit_session_finish(bContext *C, const bool is_cancel, O
    * step and has to see the cropped storage. */
   Material *layer_material = patch != nullptr ? patch->layer_material : nullptr;
   bUUID layer_row_marker = patch != nullptr ? patch->layer_row_marker : bUUID{};
-  const bool layer_content_was_cropped = patch != nullptr && patch->layer_content_was_cropped;
-  rcti written_px = {0, 0, 0, 0};
-  bool has_written_px = false;
+  /* The entry layout a cancel restores, and the trailing written patch rectangles a commit
+   * stores: both are read from the session before it is freed below. */
+  PaintLayerContentRegions layer_entry_regions = {};
+  bool layer_entry_regions_known = false;
+  if (patch != nullptr && patch->layer_entry_regions_known) {
+    layer_entry_regions = patch->layer_entry_regions;
+    layer_entry_regions_known = true;
+  }
+  Vector<rcti> patch_px;
 
   bool committed = false;
   if (patch) {
@@ -1928,23 +1934,25 @@ static bool curve_patch_edit_session_finish(bContext *C, const bool is_cancel, O
         curve_patch_layer_commit_document(*C, *patch);
       }
     }
-    /* Read after the final-quality re-stamp above: that restamp reset the accumulator, so this is
-     * exactly the rectangle the committed pixels occupy. */
-    has_written_px = curve_patch_layer_session_written_rect(*patch, written_px);
+    /* Read after the final-quality re-stamp above: that restamp reset the accumulator, so these
+     * are exactly the patch rectangles the committed pixels occupy. */
+    patch_px = curve_patch_layer_session_patch_rects(*patch);
     curve_patch_session_free(ob);
 
-    /* The undo step is closed by the effect destructor reached through the free above. Cropping
-     * the row storage before that would leave the resized map outside the step; here the step
+    /* The undo step is closed by the effect destructor reached through the free above. Storing
+     * the row layout before that would leave the resized maps outside the step; here the step
      * already covers the painted full-size map and this shrinks it to the pixels that restamp
-     * wrote. A session that ended without a commit (the invalid-target branch) leaves the maps
-     * full and clears the flag instead. */
+     * wrote. A cancel instead re-applies the exact entry layout -- for an ATLAS row that is the
+     * entry atlas, which one union rectangle could not describe. A session that ended without a
+     * commit or a cancel (the invalid-target branch) leaves the maps full and the layout FULL. */
+    Main *const bmain = C != nullptr ? CTX_data_main(C) : nullptr;
     if (committed && layer_material != nullptr) {
-      curve_patch_layer_content_crop_after_session(layer_material,
-                                                   layer_row_marker,
-                                                   has_written_px ? &written_px : nullptr,
-                                                   layer_content_was_cropped,
-                                                   /*exact=*/false,
-                                                   C);
+      curve_patch_layer_content_crop_after_session_patches(
+          layer_material, layer_row_marker, patch_px, nullptr, C, bmain);
+    }
+    else if (cancel_patch && layer_material != nullptr && layer_entry_regions_known) {
+      curve_patch_layer_content_crop_after_session_patches(
+          layer_material, layer_row_marker, {}, &layer_entry_regions, C, bmain);
     }
   }
   return committed;

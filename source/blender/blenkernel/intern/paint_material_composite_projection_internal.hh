@@ -299,6 +299,18 @@ ImBuf *composite_resample_mapped(const ImBuf *src,
                                  const CompositeMappingChain &chain);
 
 /**
+ * Resample a Curve Patch ATLAS through \a islands onto a \a ref_width x \a ref_height grid, as a
+ * float RGBA premultiplied scene-linear #ImBuf the caller owns: each region is read through its
+ * own storage Mapping and masked by its logical rectangle, and every texel outside all regions is
+ * transparent. Null only when the arguments or the allocation fail; a failed region read leaves
+ * the result transparent rather than the raw atlas.
+ */
+ImBuf *composite_content_islands_resample(const ImBuf *src,
+                                          int ref_width,
+                                          int ref_height,
+                                          Span<PaintMaterialCompositeIsland> islands);
+
+/**
  * The mesh a projected row bakes through: the evaluated mesh when \a object is an evaluated object,
  * so the bake sees the modifiers' UV and positions the 3D viewport shows, else the original data.
  * Null when \a object is not a mesh object or has no mesh.

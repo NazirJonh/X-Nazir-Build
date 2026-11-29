@@ -37,11 +37,19 @@ namespace blender {
 
 namespace {
 
-/** The destination size and the negative copy size are the only arguments that can make a resize
+/** The destination size and the negative copy sizes are the only arguments that can make a repack
  * meaningless; positions may be negative and are clipped away. */
-bool content_resize_args_valid(const int2 new_size, const int2 copy_size)
+bool content_repack_args_valid(const int2 new_size, Span<PaintLayerContentCopy> copies)
 {
-  return new_size.x > 0 && new_size.y > 0 && copy_size.x >= 0 && copy_size.y >= 0;
+  if (new_size.x <= 0 || new_size.y <= 0) {
+    return false;
+  }
+  for (const PaintLayerContentCopy &copy : copies) {
+    if (copy.size.x < 0 || copy.size.y < 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -58,7 +66,9 @@ bool content_image_replaceable(const Image &image)
 }
 
 /**
- * The part of the requested copy that lies inside both the source and the destination buffer.
+ * The part of each requested copy that lies inside both the source and the destination buffer is
+ * copied. \a copies may name different source and destination rectangles of the same buffers, which
+ * is what the multi-rect content layout needs: several islands out of one full map into one atlas.
  *
  * \return false when nothing is left to copy. A copy of zero area is not a failure: the caller may
  * just want a fresh, filled buffer.
@@ -136,7 +146,9 @@ void content_fill_float(ImBuf &dst, const float4 &fill)
  * the new size, and receives the new pixels. The tile's generation size, the image dirty flag and
  * a full partial update follow the buffer, as #BKE_image_replace_imbuf does for a generated image.
  *
- * The byte / float nature of the source is kept; a buffer carrying both gets both.
+ * The byte / float nature of the source is kept; a buffer carrying both gets both. Every entry of
+ * \a copies is copied independently (source and destination may overlap neither the old nor the
+ * new buffer's edges; each is clipped); the new buffer starts as \a fill.
  *
  * \return false when the image has no buffer, the image kind cannot be resized, or a tiled tile
  * allocation fails. A single-buffer image is untouched on failure. The tiled in-place path is
@@ -144,11 +156,9 @@ void content_fill_float(ImBuf &dst, const float4 &fill)
  * the tile buffer is left empty at the new size and the caller must treat false as "the map can no
  * longer be read / must not be cropped".
  */
-bool content_image_resize_install(Image &image,
+bool content_image_repack_install(Image &image,
                                   const int2 new_size,
-                                  const int2 src_pos,
-                                  const int2 dst_pos,
-                                  const int2 copy_size,
+                                  Span<PaintLayerContentCopy> copies,
                                   const float4 &fill)
 {
   if (!content_image_replaceable(image)) {
@@ -207,19 +217,21 @@ bool content_image_resize_install(Image &image,
     content_fill_float(*dst, fill);
   }
 
-  int2 clipped_src_pos;
-  int2 clipped_dst_pos;
-  int2 clipped_size;
-  if (content_resize_rect_clip(int2(src->x, src->y),
-                               new_size,
-                               src_pos,
-                               dst_pos,
-                               copy_size,
-                               clipped_src_pos,
-                               clipped_dst_pos,
-                               clipped_size))
-  {
-    IMB_copy_rect(dst, src, clipped_src_pos, clipped_dst_pos, clipped_size);
+  for (const PaintLayerContentCopy &copy : copies) {
+    int2 clipped_src_pos;
+    int2 clipped_dst_pos;
+    int2 clipped_size;
+    if (content_resize_rect_clip(int2(src->x, src->y),
+                                 new_size,
+                                 copy.src_pos,
+                                 copy.dst_pos,
+                                 copy.size,
+                                 clipped_src_pos,
+                                 clipped_dst_pos,
+                                 clipped_size))
+    {
+      IMB_copy_rect(dst, src, clipped_src_pos, clipped_dst_pos, clipped_size);
+    }
   }
 
   if (is_tiled) {
@@ -305,10 +317,23 @@ bool BKE_paint_layers_content_image_resize(Image &image,
                                            const int2 copy_size,
                                            const float4 &fill)
 {
-  if (!content_resize_args_valid(new_size, copy_size)) {
+  if (copy_size.x < 0 || copy_size.y < 0) {
     return false;
   }
-  return content_image_resize_install(image, new_size, src_pos, dst_pos, copy_size, fill);
+  const PaintLayerContentCopy copy{src_pos, dst_pos, copy_size};
+  return BKE_paint_layers_content_image_repack(
+      image, new_size, Span<PaintLayerContentCopy>(&copy, 1), fill);
+}
+
+bool BKE_paint_layers_content_image_repack(Image &image,
+                                           const int2 new_size,
+                                           Span<PaintLayerContentCopy> copies,
+                                           const float4 &fill)
+{
+  if (!content_repack_args_valid(new_size, copies)) {
+    return false;
+  }
+  return content_image_repack_install(image, new_size, copies, fill);
 }
 
 bool BKE_paint_layers_content_maps_resize(Material &ma,
@@ -319,17 +344,31 @@ bool BKE_paint_layers_content_maps_resize(Material &ma,
                                           const int2 copy_size,
                                           const float4 &fill)
 {
-  /* The material is the owner the caller tags when it records the new rectangle; the storage
+  if (copy_size.x < 0 || copy_size.y < 0) {
+    return false;
+  }
+  const PaintLayerContentCopy copy{src_pos, dst_pos, copy_size};
+  return BKE_paint_layers_content_maps_repack(
+      ma, row, new_size, Span<PaintLayerContentCopy>(&copy, 1), fill);
+}
+
+bool BKE_paint_layers_content_maps_repack(Material &ma,
+                                          MaterialPaintLayer &row,
+                                          const int2 new_size,
+                                          Span<PaintLayerContentCopy> copies,
+                                          const float4 &fill)
+{
+  /* The material is the owner the caller tags when it records the new layout; the storage
    * change itself carries no description edit. */
   UNUSED_VARS(ma);
 
-  if (!content_resize_args_valid(new_size, copy_size)) {
+  if (!content_repack_args_valid(new_size, copies)) {
     return false;
   }
 
   /* Every channel record with a map takes part, whether it is enabled or not: a disabled record
    * keeps its map and may be switched back on, so its buffer has to keep the row's storage rule.
-   * A map shared by several records is resized once. */
+   * A map shared by several records is repacked once. */
   Vector<Image *> maps;
   for (const int i : IndexRange(row.channels_num)) {
     Image *image = row.channels[i].image;
@@ -342,7 +381,7 @@ bool BKE_paint_layers_content_maps_resize(Material &ma,
   }
 
   /* Validate every target before touching any of them, so a row with one unreadable map is left
-   * as it was instead of being half resized. */
+   * as it was instead of being half repacked. */
   for (Image *image : maps) {
     if (!content_image_replaceable(*image)) {
       return false;
@@ -362,7 +401,7 @@ bool BKE_paint_layers_content_maps_resize(Material &ma,
   }
 
   for (Image *image : maps) {
-    if (!content_image_resize_install(*image, new_size, src_pos, dst_pos, copy_size, fill)) {
+    if (!content_image_repack_install(*image, new_size, copies, fill)) {
       return false;
     }
   }

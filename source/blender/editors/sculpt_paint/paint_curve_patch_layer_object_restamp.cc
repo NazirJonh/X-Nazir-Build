@@ -356,17 +356,32 @@ static CurvePatchLayerRestampStatus curve_patch_layer_object_source_rebuild_pass
                                  row.marker,
                                  row.role == MA_PAINT_LAYER_ROLE_MASK_ITEM);
 
-  /* The same lifecycle a session entry runs: expand a cropped row first so the stamp writes into
-   * full UV space, then crop whatever the one-shot apply actually wrote. A row that cannot be
-   * expanded is not stamped through full-UV coordinates into cropped storage. The crop runs for a
-   * row that entered full too: this passive rebuild is often the first writer after Add, and its
-   * crop is the bootstrap of the optimization. */
-  curve_patch_layer_content_expand(ma, row);
+  /* The same lifecycle a session entry runs: capture and expand a cropped row first so the stamp
+   * writes into full UV space, then crop whatever the one-shot apply actually wrote. A row that
+   * cannot be expanded -- including a payload that claims an atlas its checked read cannot
+   * validate -- is not stamped through full-UV coordinates into cropped storage. The crop runs for
+   * a row that entered full too: this passive rebuild is often the first writer after Add, and its
+   * crop is the bootstrap of the optimization. The two shared helpers give this path the same
+   * ATLAS decision and refusal rules as the 3D and 2D session entries. */
+  float content_rect_before[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  PaintLayerContentRegions entry_regions = {};
+  bool entry_regions_known = false;
+  bool content_rect_cropped = false;
+  bool content_was_cropped = false;
+  if (!curve_patch_layer_content_entry_capture(ma,
+                                               row,
+                                               content_rect_before,
+                                               entry_regions,
+                                               entry_regions_known,
+                                               content_rect_cropped,
+                                               content_was_cropped))
   {
-    float content_rect[4];
-    if (BKE_paint_layers_content_rect_get(ma, row, content_rect)) {
-      return CurvePatchLayerRestampStatus::Unsupported;
-    }
+    return CurvePatchLayerRestampStatus::Unsupported;
+  }
+  if (!curve_patch_layer_content_entry_expand(
+          ma, row, entry_regions_known, entry_regions.layout))
+  {
+    return CurvePatchLayerRestampStatus::Unsupported;
   }
 
   const bool maps_reset = curve_patch_layer_object_maps_reset(
@@ -374,7 +389,7 @@ static CurvePatchLayerRestampStatus curve_patch_layer_object_source_rebuild_pass
 
   CurvePatchApplyInput input;
   input.stamp_textures_disabled = row.role == MA_PAINT_LAYER_ROLE_MASK_ITEM;
-  rcti written_px = {0, 0, 0, 0};
+  Vector<rcti> patch_px;
   const CurvePatchApplyStatus stamp_status = curve_patch_apply_with_status(
       *scene,
       *depsgraph,
@@ -387,7 +402,8 @@ static CurvePatchLayerRestampStatus curve_patch_layer_object_source_rebuild_pass
       input,
       /*reports=*/nullptr,
       /*record_undo=*/false,
-      &written_px);
+      /*r_written_px=*/nullptr,
+      &patch_px);
   if (stamp_status != CurvePatchApplyStatus::Done && maps_reset) {
     /* The stamp refused after the reset: the maps are empty where they held the old shape. The
      * bake the refresh requested recomposes them, and the next session entry re-stamps
@@ -397,9 +413,9 @@ static CurvePatchLayerRestampStatus curve_patch_layer_object_source_rebuild_pass
   }
   if (stamp_status == CurvePatchApplyStatus::Done) {
     /* The stamp wrote into the expanded full map; store only the pixels it wrote, for a full row as
-     * well (the first commit bootstraps the crop). An empty rectangle (nothing was accepted) keeps
-     * the row full with the flag cleared. */
-    curve_patch_layer_content_crop(ma, row, written_px);
+     * well (the first commit bootstraps the layout). The per-patch bounds keep the islands the
+     * stamp actually wrote; an empty list (nothing was accepted) keeps the row FULL. */
+    curve_patch_layer_content_crop_patches(ma, row, patch_px, nullptr, &bmain);
     /* No bContext reaches the refresh: the images the stamp wrote tag themselves dirty and the
      * material the refresh tagged carries the shading, so the viewports redraw through the ID
      * tags. This only brings the UI panels up to date with it (the same call the 2D session's

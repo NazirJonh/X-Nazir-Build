@@ -39,6 +39,7 @@
 #include "BLI_rect.h"
 
 #include "paint_curve_patch_profile.hh"
+#include "paint_image_written_bounds.hh"
 
 namespace blender {
 struct Brush;
@@ -165,6 +166,21 @@ class CurvePatchEffect {
   virtual bool written_pixel_rect(rcti & /*r_rect*/) const
   {
     return false;
+  }
+
+  /**
+   * The per-patch written-pixel unions of the last re-stamp, or null when this effect does not
+   * track them (every effect but the image canvas).
+   *
+   * The map is EMPTY when the last re-stamp wrote no pixel; an empty map is not the same answer as
+   * null. Keys are the effect's stable per-source identities, and only the pixels a patch itself
+   * stored are present -- seam-bleed writes live in #written_pixel_rect's union alone. The cropped
+   * row lifecycle reads this after the commit re-stamp to build islands instead of one bounding
+   * box; the pointer stays owned by the effect and is valid only until the next re-stamp.
+   */
+  virtual const Map<int, WrittenBounds> *patch_bounds() const
+  {
+    return nullptr;
   }
 
   /**

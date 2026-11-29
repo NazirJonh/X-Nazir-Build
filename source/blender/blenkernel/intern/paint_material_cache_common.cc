@@ -9,13 +9,10 @@
 #include "paint_material_cache_common.hh"
 
 #include <cmath>
-#include <cstdio>
 
 #include "BLI_math_base.h"
 #include "BLI_set.hh"
-#include "BLI_threads.h"
 
-#include "BKE_cpatch_perf.hh"
 #include "BKE_image.hh"
 #include "BKE_paint_material_composite_surface.hh"
 
@@ -105,16 +102,6 @@ PollResult subscriptions_poll(SubscriptionMap &subscriptions,
         /* A brand new subscription lands here too, which is right: nothing of this image has been
          * folded into the cache yet. */
         result.needs_full_update = true;
-        if (bke::cpatch_perf::enabled()) {
-          bke::cpatch_perf::count(bke::cpatch_perf::stats().poll_full_results);
-          if (BLI_thread_is_main()) {
-            /* The name buffer is main-thread only, like the line that prints it. */
-            snprintf(bke::cpatch_perf::stats().last_poll_full_image,
-                     sizeof(bke::cpatch_perf::stats().last_poll_full_image),
-                     "%s",
-                     image->id.name + 2);
-          }
-        }
         break;
       case ePartialUpdateCollectResult::NoChangesDetected:
         break;

@@ -803,8 +803,15 @@ bool image_curve_patch_target_is_crop_space(const Image *session_image, const Im
 
 void image_curve_patch_raster_draw(bContext *C,
                                    ImageCurvePatchSession &session,
-                                   WrittenBounds *r_written)
+                                   WrittenBounds *r_written,
+                                   Map<int, WrittenBounds> *r_patch_written)
 {
+  /* A reused out-map must behave like a fresh local: the caller gets exactly this draw's islands,
+   * never a previous draw's. Cleared before any early return, so "nothing written" is an empty map
+   * rather than stale entries. */
+  if (r_patch_written != nullptr) {
+    r_patch_written->clear();
+  }
   const Paint *paint = BKE_paint_get_active_from_context(C);
   const Brush *brush = paint ? BKE_paint_brush_for_read(paint) : nullptr;
   if (brush == nullptr) {
@@ -898,6 +905,15 @@ void image_curve_patch_raster_draw(bContext *C,
      * reach the notifier loop below, and only the written rectangles reach the partial-update
      * log. */
     bool patch_written = false;
+
+    /* Stable key of this patch's island: the assigned `curve_id` when there is one, else the
+     * document index (`curve_id` is 0 until assigned). Mirrors of one layer item are one island,
+     * which `curve_id` provides; a session without ids still keeps patches apart by index. Only
+     * resolved when the caller asked for the split. */
+    const std::optional<int> patch_key =
+        r_patch_written != nullptr ?
+            std::optional<int>(patch.curve_id > 0 ? patch.curve_id : patch_i) :
+            std::nullopt;
 
     /* Reference-tile UV bounds, expanded to every UDIM tile they overlap (spec §9). */
     const float2 bounds_uv_min = image_curve_patch_ref_px_to_uv(
@@ -1010,6 +1026,11 @@ void image_curve_patch_raster_draw(bContext *C,
           {
             r_written->merge(written);
           }
+          if (r_patch_written != nullptr &&
+              image_curve_patch_target_is_crop_space(session.image, *target.image))
+          {
+            r_patch_written->lookup_or_add_default(*patch_key).merge(written);
+          }
         }
       }
 
@@ -1041,15 +1062,21 @@ void image_curve_patch_raster_draw(bContext *C,
 
 void image_curve_patch_raster_draw_final(bContext *C,
                                          ImageCurvePatchSession &session,
-                                         WrittenBounds *r_written)
+                                         WrittenBounds *r_written,
+                                         Map<int, WrittenBounds> *r_patch_written)
 {
+  /* Cleared here as well as in the draw it forwards to, so an early return from the rebuild path
+   * can never leave a previous draw's islands behind. */
+  if (r_patch_written != nullptr) {
+    r_patch_written->clear();
+  }
   session.frozen_patch_params.final_quality = true;
   /* A layer session resolves each item's parameters from its own frozen values, so the commit's
    * build-quality switch has to reach every one of them (the anchor path carries it through the
    * session-level frozen params the rebuild copies from). */
   curve_patch_set_final_quality(session.doc, true);
   image_curve_patch_geometry_rebuild(C, session);
-  image_curve_patch_raster_draw(C, session, r_written);
+  image_curve_patch_raster_draw(C, session, r_written, r_patch_written);
 }
 
 /* \} */

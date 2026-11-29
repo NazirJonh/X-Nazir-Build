@@ -886,14 +886,12 @@ bool curve_patch_commit_on_session_end(bContext &C, Object &ob)
     return false;
   }
 
-  /* Capture the row before the session dies below. The written rectangle is read after the commit
-   * re-stamp, just before the free: the re-stamp resets the accumulator, so an earlier read would
-   * describe the preview. */
+  /* Capture the row before the session dies below. The written patch rectangles are read after the
+   * commit re-stamp, just before the free: the re-stamp resets the accumulator, so an earlier read
+   * would describe the preview. */
   Material *layer_material = session->layer_material;
   bUUID layer_row_marker = session->layer_row_marker;
-  const bool layer_content_was_cropped = session->layer_content_was_cropped;
-  rcti written_px = {0, 0, 0, 0};
-  bool has_written_px = false;
+  Vector<rcti> patch_px;
 
   /* Mirrors the commit branch of `curve_patch_edit_finish()` (`paint_curve_patch_edit.cc`), which
    * cannot be reused directly because it is tied to the modal operator's `customdata`. The modal
@@ -926,7 +924,7 @@ bool curve_patch_commit_on_session_end(bContext &C, Object &ob)
   /* The session and its target list die below. Keep the OBJECT pointers, which stay valid across
    * the teardown (the mode-exit path owns them), so the evaluated-mesh republish afterwards does
    * not read freed session memory. */
-  has_written_px = curve_patch_layer_session_written_rect(*session, written_px);
+  patch_px = curve_patch_layer_session_patch_rects(*session);
   Vector<Object *> target_objects;
   target_objects.reserve(session->targets.size());
   session->for_each_usable_target([&](const CurvePatchObjectTarget &target) {
@@ -942,11 +940,8 @@ bool curve_patch_commit_on_session_end(bContext &C, Object &ob)
      * `CTX_data_ensure_evaluated_depsgraph()` below, after the evaluated-mesh republish tags. That
      * evaluation also runs the regeneration the crop scheduled, so an extra one inside the crop
      * would evaluate the stale mesh first (see the ordering note below). */
-    curve_patch_layer_content_crop_after_session(layer_material,
-                                                 layer_row_marker,
-                                                 has_written_px ? &written_px : nullptr,
-                                                 layer_content_was_cropped,
-                                                 /*exact=*/false);
+    curve_patch_layer_content_crop_after_session_patches(
+        layer_material, layer_row_marker, patch_px, nullptr, nullptr, CTX_data_main(&C));
   }
 
   /* Republish the relief to the EVALUATED mesh, which is what Object Mode draws. Without this the
@@ -1031,10 +1026,27 @@ void curve_patch_discard_on_session_end(Object &ob)
   ss->curve_patch_session->for_each_usable_target([](const CurvePatchObjectTarget &target) {
     curve_patch_tag_target_mesh_dirty(*target.ob);
   });
+  /* The entry expanded a cropped row to its full logical map; the discard restored the pristine
+   * pixels but nothing would store them back. Re-apply the exact entry layout, so an Esc changes
+   * no storage -- for an ATLAS row that is the entry atlas, not one union rectangle. Captured
+   * before the free because the session owns the layout. */
+  Material *const layer_material = ss->curve_patch_session->layer_material;
+  const bUUID layer_row_marker = ss->curve_patch_session->layer_row_marker;
+  const bool restore_entry = ss->curve_patch_session->layer_content_was_cropped &&
+                             ss->curve_patch_session->layer_entry_regions_known;
+  const PaintLayerContentRegions layer_entry_regions =
+      ss->curve_patch_session->layer_entry_regions;
   /* The patch took ownership of the anchor stroke's `StrokeCache` (see
    * #curve_patch_begin_editing), so it dies with the session here too -- along with every other
    * target's cache. */
   curve_patch_session_free(ob);
+
+  if (restore_entry && layer_material != nullptr) {
+    /* No bContext on this path (an object teardown, a mode exit without one): the helper only
+     * tags the material and notifies, which the caller's own update then picks up. */
+    curve_patch_layer_content_crop_after_session_patches(
+        layer_material, layer_row_marker, {}, &layer_entry_regions, nullptr);
+  }
 
   /* Same reason as the commit path: the occupied slots are free from this point on, so a
    * re-stamp the session's occupancy had blocked gets its next update through. Runs on G_MAIN,

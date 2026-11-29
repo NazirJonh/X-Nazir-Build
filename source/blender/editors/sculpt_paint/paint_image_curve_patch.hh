@@ -255,12 +255,27 @@ struct ImageCurvePatchSession {
   bUUID layer_row_marker = {};
   /**
    * The entry crop state of the row (#image_curve_patch_content_entry): whether its maps were
-   * cropped when the session opened, and the stored rectangle in the expanded map's pixels. The
-   * commit crops the written pixels back down; the cancel crops back to \a layer_entry_content_px.
-   * Both are no-ops for a row that entered full, so storage only changes for a cropped row.
+   * cropped when the session opened, and the stored stage-A rectangle in the expanded map's pixels.
+   * The commit crops the written pixels back down; the cancel re-applies #layer_entry_regions
+   * exactly when they were readable and falls back to \a layer_entry_content_px ONLY for a stage-A
+   * payload without a readable layout. The rectangle is empty for an ATLAS entry, which one
+   * rectangle cannot describe. Both are no-ops for a row that entered full.
    */
   bool layer_content_was_cropped = false;
   rcti layer_entry_content_px = {0, 0, 0, 0};
+  /**
+   * The row's content layout when the session entered (#image_curve_patch_content_entry), captured
+   * before the entry expand clears it. A cancel re-applies exactly this set
+   * (#curve_patch_layer_content_crop_patches with `exact_entry`), so a session on an ATLAS row comes
+   * back as the same atlas instead of one freshly measured union rectangle.
+   * #layer_entry_regions_known says the layout is usable; the fallback #layer_entry_content_px then
+   * describes the stage-A rectangle instead.
+   */
+  PaintLayerContentRegions layer_entry_regions = {};
+  /** Whether #layer_entry_regions holds a layout the cancel may re-apply. Unlike the 3D session's
+   * raw checked-read result, this 2D flag is DERIVED as `layer_content_was_cropped && layout !=
+   * FULL`: a FULL row needs no cancel restore, so an unreadable payload on it is irrelevant. */
+  bool layer_entry_regions_known = false;
   /**
    * The previous-brush restore of a layer session: the single path that puts the user's own
    * brush back on every exit (commit, cancel, refused invoke). Null for an anchor session.
@@ -330,6 +345,17 @@ ImageCurvePatchSession *image_curve_patch_session_begin_layer(bContext *C,
  * them, and capture the entry crop state the session remembers: \a r_was_cropped, and -- when it
  * was cropped -- \a r_entry_px, the stored rectangle in the expanded map's pixels.
  *
+ * \a r_entry_regions, when not null, also receives the layout the row opened with, read BEFORE the
+ * expand clears it. A cancel re-applies those regions exactly
+ * (#curve_patch_layer_content_crop_patches with `exact_entry`), which is the only way to restore an
+ * ATLAS entry: \a r_entry_px describes a single stage-A rectangle and is EMPTY for an atlas even
+ * though \a r_was_cropped is true.
+ *
+ * Returns false when the payload CLAIMS an atlas the checked reader cannot validate (a
+ * differently sized or unreadable map, a remap): the layout is then not readable and falling back
+ * to stage-A would stamp full-UV into atlas storage. A stage-A payload that cannot be read is left
+ * at FULL in \a r_entry_regions and the rectangle remains the fallback.
+ *
  * The row must already have its channel maps (#ED_paint_layers_curve_patch_row_maps_ensure).
  * Returns false when the row was cropped and could not be expanded: the caller must refuse the
  * entry then, exactly like the 3D entry, because a full-UV stamp into cropped storage would land
@@ -338,7 +364,8 @@ ImageCurvePatchSession *image_curve_patch_session_begin_layer(bContext *C,
 bool image_curve_patch_content_entry(Material &ma,
                                      MaterialPaintLayer &row,
                                      bool &r_was_cropped,
-                                     rcti &r_entry_px);
+                                     rcti &r_entry_px,
+                                     PaintLayerContentRegions *r_entry_regions = nullptr);
 
 /**
  * Whether a live 2D session edits the Curve Patch effect row identified by \a row_marker on
@@ -358,8 +385,8 @@ bool image_curve_patch_session_solo(const ImageCurvePatchSession &session);
 
 /**
  * Commit: re-stamp at final quality, turn the session's captured tiles into a single undo history
- * entry, free the active paint stroke handle, crop a cropped row back to the pixels the final
- * re-stamp wrote, drop the session.
+ * entry, free the active paint stroke handle, crop the row to the per-patch islands the final
+ * re-stamp wrote (their union when no islands were tracked), drop the session.
  */
 void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *session);
 
@@ -371,16 +398,21 @@ void image_curve_patch_session_commit(bContext *C, ImageCurvePatchSession *sessi
  * session and its undo step are gone") and it touches no context, so a headless test can drive it.
  *
  * \a session is owned and freed by this call, whether or not it was the active session. \a written
- * is read after the free and must outlive the call.
+ * is read after the free and must outlive the call. \a patch_px, when not empty, are the per-patch
+ * rectangles of the same final re-stamp: the row is then cropped into their islands instead of one
+ * union rectangle. Callers without them (a test driving only the union, a headless path) keep the
+ * single-rectangle behavior.
  */
 void image_curve_patch_session_commit_epilogue(ImageCurvePatchSession *session,
                                                const WrittenBounds &written,
-                                               bContext *C = nullptr);
+                                               bContext *C = nullptr,
+                                               Span<rcti> patch_px = {});
 
 /**
  * Cancel: restore the canvas to its pre-anchor state from the session's own tiles, write no
- * history entry at all, crop a row that entered cropped back to its entry rectangle, free the
- * active paint stroke handle, drop the session.
+ * history entry at all, crop a row that entered cropped back to its entry layout (the exact
+ * regions when they were readable, the stage-A rectangle otherwise), free the active paint stroke
+ * handle, drop the session.
  */
 void image_curve_patch_session_cancel(bContext *C, ImageCurvePatchSession *session);
 

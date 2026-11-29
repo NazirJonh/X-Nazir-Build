@@ -196,11 +196,16 @@ static void mapping_topology_hash_mix(uint64_t &hash,
 }
 
 /**
- * Mix the stored content crop of a Curve Patch row into \a hash. A crop is structure: it inserts
- * the crop Mapping and the outside-the-rectangle mask into every map read of the row, so a set or a
- * clear must not keep a tree built without them. The flag, the rectangle and the logical side are
- * the whole payload that decides those nodes; a stale flag is cleared by the sync before the tree
- * is hashed, and hashing only a set flag keeps every uncropped row's hash unchanged.
+ * Mix the stored content layout of a Curve Patch row into \a hash. A layout is structure: it
+ * inserts the crop Mapping and the outside-the-rectangle mask into every map read of the row, so a
+ * set or a clear must not keep a tree built without them. SINGLE keeps the stage-A payload (flag,
+ * rectangle, logical side) and its old hash. ATLAS mixes a marker, the region count, the atlas
+ * size and every logical and storage rectangle: one branch per region, so a moved region or a
+ * different pack must rebuild. The normalized rects already carry the content density, so
+ * #content_logical_side is deliberately not hashed; #content_map_size is zero for an ATLAS and is
+ * mixed only to keep the trailer identical to the stage-A branch. A stale layout is cleared by the
+ * sync before the tree is hashed, and hashing only a set layout keeps every FULL row's hash
+ * unchanged.
  */
 static void content_crop_topology_hash_mix(uint64_t &hash, const MaterialPaintLayer &row)
 {
@@ -208,6 +213,29 @@ static void content_crop_topology_hash_mix(uint64_t &hash, const MaterialPaintLa
     return;
   }
   const MaterialPaintLayerCurvePatch &payload = *row.curve_patch;
+  /* An ATLAS records regions instead of a stage-A rectangle and deliberately leaves the CROPPED
+   * flag clear, so the old flag gate below cannot be the whole decision. Every region and the atlas
+   * size decide the per-region branches, so all of them are structure. */
+  if (payload.content_layout == MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS) {
+    hash = topology_hash_mix(hash, 0x43544C53u);
+    hash = topology_hash_mix(hash, uint64_t(uint32_t(payload.content_region_num)));
+    hash = topology_hash_mix(hash, uint64_t(uint32_t(payload.content_atlas_size[0])));
+    hash = topology_hash_mix(hash, uint64_t(uint32_t(payload.content_atlas_size[1])));
+    for (int i = 0; i < payload.content_region_num && i < MA_CURVE_PATCH_CONTENT_REGION_MAX;
+         i++)
+    {
+      for (int j = 0; j < 4; j++) {
+        hash = topology_hash_mix(hash, std::bit_cast<uint32_t>(payload.content_logical_rect[i][j]));
+        hash = topology_hash_mix(hash, std::bit_cast<uint32_t>(payload.content_storage_rect[i][j]));
+      }
+    }
+    /* Zero for an ATLAS: the stage-A map side belongs to the stage-A payload, and the density an
+     * ATLAS keeps is #content_logical_side. Mixed anyway so this branch ends exactly like the
+     * stage-A one, and the side deliberately stays out of the hash: the graph reads the normalized
+     * logical and storage rectangles, which already express the density. */
+    hash = topology_hash_mix(hash, uint64_t(uint32_t(payload.content_map_size)));
+    return;
+  }
   if ((payload.content_flag & MA_CURVE_PATCH_CONTENT_CROPPED) == 0) {
     return;
   }

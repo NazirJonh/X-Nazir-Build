@@ -48,10 +48,8 @@
  */
 
 #include <atomic>
-#include <cstdio>
 #include <optional>
 
-#include "BKE_cpatch_perf.hh"
 #include "BKE_image.hh"
 #include "BKE_image_partial_update.hh"
 
@@ -63,8 +61,6 @@
 #include "BLI_bit_vector.hh"
 #include "BLI_listbase.h"
 #include "BLI_rect.h"
-#include "BLI_threads.h"
-#include "BLI_time.h"
 #include "BLI_vector.hh"
 
 namespace blender {
@@ -489,23 +485,6 @@ ePartialUpdateCollectResult BKE_image_partial_update_collect_changes(Image *imag
   partial_updater->ensure_empty_changeset();
 
   if (!partial_updater->can_construct(user_impl->last_changeset_id)) {
-    if (bke::cpatch_perf::enabled() && BLI_thread_is_main()) {
-      /* DEBUG-cpatch-perf: a full rebuild of a derived cache starts here. Print the id gap so a
-       * per-frame full update can be told from a genuinely new subscription or a real edit. This
-       * path is also reached by the bake worker, where neither the rate-limit static nor printf
-       * may be touched: main thread only, behind the same flag as the counters. */
-      static double last_print = 0.0;
-      const double now = BLI_time_now_seconds();
-      if (now - last_print >= 1.0) {
-        last_print = now;
-        printf("[DEBUG-cpatch-perf] partial_update full image=\"%s\" user=%u first=%u last=%u\n",
-               image->id.name + 2,
-               uint(user_impl->last_changeset_id),
-               uint(partial_updater->first_changeset_id),
-               uint(partial_updater->last_changeset_id));
-        fflush(stdout);
-      }
-    }
     user_impl->last_changeset_id = partial_updater->last_changeset_id;
     return ePartialUpdateCollectResult::FullUpdateNeeded;
   }
@@ -708,13 +687,6 @@ void BKE_image_partial_update_mark_region(Image *image,
 
 void BKE_image_partial_update_mark_full_update(Image *image)
 {
-  if (bke::cpatch_perf::enabled() && BLI_thread_is_main()) {
-    bke::cpatch_perf::count(bke::cpatch_perf::stats().mark_full_calls);
-    snprintf(bke::cpatch_perf::stats().last_mark_full_image,
-             sizeof(bke::cpatch_perf::stats().last_mark_full_image),
-             "%s",
-             image->id.name + 2);
-  }
   image_pixel_change_record(image, nullptr, nullptr);
   PartialUpdateRegisterImpl *partial_updater = unwrap(image_partial_update_register_ensure(image));
   partial_updater->mark_full_update();

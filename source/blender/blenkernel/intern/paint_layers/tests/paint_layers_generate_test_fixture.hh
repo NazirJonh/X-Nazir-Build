@@ -32,6 +32,7 @@
 #include "../../paint_material_composite_internal.hh"
 
 #include "BLI_listbase.h"
+#include "BLI_math_vector_types.hh"
 #include "BLI_string.h"
 #include "BLI_string_ref.hh"
 #include "BLI_ustring.hh"
@@ -252,6 +253,188 @@ class PaintLayersGenerateTest : public bke::BlenderGTestBase {
                        *output,
                        *bke::node_find_socket(*output, SOCK_IN, "Surface"_ustr));
     return principled;
+  }
+
+  /** The one map of \a row's content, or null: the first channel record that carries one. */
+  static Image *row_content_image(MaterialPaintLayer &row)
+  {
+    for (int i = 0; i < row.channels_num; i++) {
+      if (row.channels[i].image != nullptr) {
+        return row.channels[i].image;
+      }
+    }
+    return nullptr;
+  }
+
+  /** Every Image Texture node of \a bmain's layer groups that reads \a image. */
+  Vector<bNode *> image_nodes_of(Main &bmain, const Image &image)
+  {
+    Vector<bNode *> images;
+    for (bNodeTree &tree : bmain.nodetrees) {
+      if (!StringRef(tree.id.name + 2).startswith(".PL Layer ")) {
+        continue;
+      }
+      for (bNode &node : tree.nodes) {
+        if (node.type_legacy == SH_NODE_TEX_IMAGE && node.id == &image.id) {
+          images.append(&node);
+        }
+      }
+    }
+    return images;
+  }
+
+  /** The Image Texture nodes the generated tree holds for \a row's map: K for an ATLAS row. */
+  Vector<bNode *> row_image_nodes(MaterialPaintLayer &row)
+  {
+    Image *image = row_content_image(row);
+    if (image == nullptr) {
+      return {};
+    }
+    return image_nodes_of(*bmain, *image);
+  }
+
+  /** Count the Mapping nodes in the layer groups that read \a row's map. */
+  int count_mapping_nodes(MaterialPaintLayer &row)
+  {
+    Image *image = row_content_image(row);
+    if (image == nullptr) {
+      return 0;
+    }
+    int count = 0;
+    for (bNodeTree &tree : bmain->nodetrees) {
+      if (!StringRef(tree.id.name + 2).startswith(".PL Layer ")) {
+        continue;
+      }
+      bool reads_row = false;
+      for (bNode &node : tree.nodes) {
+        if (node.type_legacy == SH_NODE_TEX_IMAGE && node.id == &image->id) {
+          reads_row = true;
+          break;
+        }
+      }
+      if (!reads_row) {
+        continue;
+      }
+      for (bNode &node : tree.nodes) {
+        if (node.type_legacy == SH_NODE_MAPPING) {
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  /** The one input node feeding \a input_name of \a node, or null when it has none or many. */
+  static bNode *linked_node(bNodeTree &tree, bNode &node, const char *input_name)
+  {
+    bNodeSocket *input = bke::node_find_socket(
+        node, SOCK_IN, UString::from_ptr_noinline(input_name));
+    if (input == nullptr) {
+      return nullptr;
+    }
+    tree.ensure_topology_cache();
+    const Span<const bNodeLink *> links = input->directly_linked_links();
+    return links.size() == 1 ? links.first()->fromnode : nullptr;
+  }
+
+  /** The topology hash over every row of \a material, in stack order. */
+  static uint64_t material_topology_hash(Material &material)
+  {
+    const paint_layers::PaintLayerFormMap forms = paint_layers::paint_layers_form_map(material);
+    uint64_t hash = 0;
+    BKE_paint_layers_foreach(
+        material, [&](MaterialPaintLayer &row, MaterialPaintLayer * /*parent*/) {
+          Vector<int> wired;
+          for (int i = 0; i < row.channels_num; i++) {
+            wired.append(row.channels[i].channel);
+          }
+          hash = paint_layers::topology_hash_mix(
+              hash, paint_layers::paint_layers_layer_topology_hash(material, row, wired, forms));
+          return true;
+        });
+    return hash;
+  }
+
+  /** Regenerate \a material's generated tree through the production path. */
+  bool build_material_tree(Material &material)
+  {
+    return BKE_paint_layers_regenerate(*bmain, material);
+  }
+
+  /** A Curve Patch effect row on a fresh owner layer, with one Base Color map of \a width x
+   * \a height. */
+  MaterialPaintLayer *add_curve_patch_row(const char *owner_name,
+                                          const char *map_name,
+                                          const int width,
+                                          const int height)
+  {
+    const float color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Image *map = BKE_image_add_generated(
+        bmain, width, height, map_name, 32, false, IMA_GENTYPE_BLANK, color, false, false, false);
+    EXPECT_NE(map, nullptr);
+    MaterialPaintLayer *owner = add_paint_layer(owner_name, add_image(owner_name));
+    EXPECT_NE(owner, nullptr);
+    if (owner == nullptr || map == nullptr) {
+      return nullptr;
+    }
+    MaterialPaintLayer *effect = BKE_paint_layers_curve_patch_effect_add(
+        *ma, owner, "Patch", *bmain);
+    EXPECT_NE(effect, nullptr);
+    if (effect == nullptr) {
+      return nullptr;
+    }
+    EXPECT_TRUE(BKE_paint_layers_channel_set_image(
+        *ma, effect, PAINT_MATERIAL_CHANNEL_BASE_COLOR, map));
+    return effect;
+  }
+
+  /** The two-region atlas of the graph tests: 256x128 logical islands in a 512x256 atlas. */
+  static PaintLayerContentRegions two_region_atlas()
+  {
+    PaintLayerContentRegions atlas{};
+    atlas.layout = MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS;
+    atlas.region_num = 2;
+    atlas.logical_side = 1024;
+    atlas.atlas_size = int2(512, 256);
+    atlas.regions[0] = {{0.0f, 0.0f, 0.25f, 0.125f}, {0.0f, 0.0f, 0.5f, 0.5f}};
+    atlas.regions[1] = {{0.5f, 0.5f, 0.75f, 0.625f}, {0.5f, 0.5f, 1.0f, 1.0f}};
+    return atlas;
+  }
+
+  /** A Curve Patch row stored as a two-region atlas (512x256, K = 2). */
+  MaterialPaintLayer *make_atlas_region_row()
+  {
+    ma->paint_layers_image_size = 1024;
+    MaterialPaintLayer *row = add_curve_patch_row("AtlasBase", "AtlasMap", 1024, 1024);
+    EXPECT_NE(row, nullptr);
+    if (row == nullptr) {
+      return nullptr;
+    }
+    const float4 clear{0.0f, 0.0f, 0.0f, 0.0f};
+    EXPECT_TRUE(BKE_paint_layers_content_maps_resize(
+        *ma, *row, int2(512, 256), int2(0), int2(0), int2(512, 256), clear));
+    const PaintLayerContentRegions atlas = two_region_atlas();
+    BKE_paint_layers_content_regions_set(*ma, *row, atlas);
+    PaintLayerContentRegions check;
+    EXPECT_TRUE(BKE_paint_layers_content_regions_get(*ma, *row, check));
+    EXPECT_EQ(check.layout, MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS);
+    return row;
+  }
+
+  /** A Curve Patch row cropped the stage-A way: one region, storage `[0,1]²`. */
+  MaterialPaintLayer *make_single_crop_row()
+  {
+    ma->paint_layers_image_size = 1024;
+    MaterialPaintLayer *row = add_curve_patch_row("SingleBase", "SingleMap", 512, 512);
+    EXPECT_NE(row, nullptr);
+    if (row == nullptr) {
+      return nullptr;
+    }
+    const float rect[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+    BKE_paint_layers_content_rect_set(*ma, *row, rect);
+    float stored[4];
+    EXPECT_TRUE(BKE_paint_layers_content_rect_get(*ma, *row, stored));
+    return row;
   }
 
   /** The channel set of the Normal and Height tests: Base Color, Normal and Height. */

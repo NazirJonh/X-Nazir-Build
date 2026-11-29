@@ -41,11 +41,9 @@
 #include "BLI_string_ref.hh"
 #include "BLI_task.hh"
 #include "BLI_threads.h"
-#include "BLI_time.h"
 #include "BLI_uuid.h"
 #include "BLI_vector.hh"
 
-#include "BKE_cpatch_perf.hh"
 #include "BKE_image.hh"
 #include "BKE_idprop.hh"
 #include "BKE_main.hh"
@@ -238,21 +236,25 @@ static void composite_projection_describe(const Material &ma,
  * \a describe_only says this call is the per-draw description, which may trust the stored rectangle
  * without acquiring the maps (#BKE_paint_layers_content_rect_get_unchecked). Every real composite
  * or sampling call passes false and uses the checked #BKE_paint_layers_content_rect_get, so a
- * stale payload reads as full-size exactly as the generated graph's checked build does.
+ * stale payload reads as full-size exactly as the generated graph's checked build does. The two
+ * refusal guards arrive from #composite_mapping_describe, which shares them with the islands.
  */
 static void composite_content_crop_describe(const Material &ma,
                                             const MaterialPaintLayer &row,
                                             PaintMaterialCompositeMapping &out,
-                                            const bool describe_only)
+                                            const bool describe_only,
+                                            const bool projection_applies,
+                                            const bool uv_transform_active)
 {
-  if (out.projection.present) {
+  if (projection_applies) {
     return;
   }
   /* A transform effect addresses the map through coordinates of its own, exactly like a projection:
    * the rectangle no longer says where its pixels sit. The generated graph refuses the crop for
    * the same row (#PaintLayersTreeBuilder::content_crop_mapping_add), so both paths read it
-   * uncropped. */
-  if (!BKE_paint_layers_active_uv_transform_effects(ma, row).is_empty()) {
+   * uncropped. The caller already ran the two guards for the island description as well, so they
+   * are not walked twice per described channel. */
+  if (uv_transform_active) {
     return;
   }
   float rect[4];
@@ -282,6 +284,133 @@ static void composite_content_crop_describe(const Material &ma,
 }
 
 /**
+ * Describe the independent content islands of \a row's Curve Patch ATLAS: one entry per region,
+ * each carrying the `Point` Mapping the generated graph inserts (see
+ * #PaintLayersTreeBuilder::content_crop_apply_atlas): `uv_storage = uv * S.size / R.size +
+ * (S.min - R.min * S.size / R.size)`, Clip, no rotation. \a logical_rect keeps the region's place
+ * on the canvas, which is also the mask that keeps its read from spilling into a neighbour's
+ * storage.
+ *
+ * A row that is not an ATLAS, or whose maps do not validate, gets no islands and keeps whatever
+ * the whole-map description says. The guards are the crop's: a projection or an active UV
+ * transform effect addresses the map through coordinates of its own, so no region rectangle says
+ * where its pixels sit, and the generated graph reads the map whole for such a row.
+ *
+ * \a describe_only says this call is the per-draw description, which may trust the stored payload
+ * without acquiring the maps; every real composite or sampling call passes false. \a
+ * projection_applies and \a uv_transform_active are the two refusal guards the caller already
+ * computed for the crop, so this role pays one set per described channel, not two.
+ */
+static void composite_content_islands_describe(const Material &ma,
+                                               const MaterialPaintLayer &row,
+                                               const int channel,
+                                               Vector<PaintMaterialCompositeIsland> &r_islands,
+                                               const bool describe_only,
+                                               const bool projection_applies,
+                                               const bool uv_transform_active)
+{
+  /* The layout is one per row and its validation covers every stored channel map, so the describe
+   * is channel-independent: there is nothing here for the channel to select. */
+  UNUSED_VARS(channel);
+  r_islands.clear();
+  /* The crop describe in #composite_mapping_describe ran first in the same row and computed both
+   * guards; re-running them here would walk the effects a second time for every ATLAS channel. */
+  if (projection_applies) {
+    return;
+  }
+  if (uv_transform_active) {
+    return;
+  }
+  /* The payload read alone decides whether this is an ATLAS: the unchecked probe costs no map
+   * acquisition and keeps every ordinary cropped row from a second checked read per redraw. Only a
+   * real composite of an ATLAS payload then re-reads with the maps checked, the same rule as the
+   * stage-A crop. */
+  PaintLayerContentRegions regions;
+  if (!BKE_paint_layers_content_regions_get_unchecked(ma, row, regions) ||
+      regions.layout != MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS)
+  {
+    return;
+  }
+  if (!describe_only && !BKE_paint_layers_content_regions_get(ma, row, regions)) {
+    r_islands.clear();
+    return;
+  }
+  for (const int i : IndexRange(regions.region_num)) {
+    const PaintLayerContentRegion &region = regions.regions[i];
+    const float *logical = region.logical_rect;
+    const float *storage = region.storage_rect;
+    const float logical_size[2] = {logical[2] - logical[0], logical[3] - logical[1]};
+    const float storage_size[2] = {storage[2] - storage[0], storage[3] - storage[1]};
+    if (!(logical_size[0] > 0.0f) || !(logical_size[1] > 0.0f) || !(storage_size[0] > 0.0f) ||
+        !(storage_size[1] > 0.0f))
+    {
+      r_islands.clear();
+      return;
+    }
+    PaintMaterialCompositeIsland island;
+    copy_v4_v4(island.logical_rect, logical);
+    island.mapping.enabled = true;
+    island.mapping.scale[0] = storage_size[0] / logical_size[0];
+    island.mapping.scale[1] = storage_size[1] / logical_size[1];
+    island.mapping.offset[0] = storage[0] - logical[0] * island.mapping.scale[0];
+    island.mapping.offset[1] = storage[1] - logical[1] * island.mapping.scale[1];
+    island.mapping.rotation = 0.0f;
+    island.mapping.wrap = MA_PAINT_LAYER_MAPPING_WRAP_CLIP;
+    island.mapping.mirror_axes = 0;
+    /* The islands are a move of the read point alone: the row's own tangent-space flag stays with
+     * the row's mapping, which an ATLAS row never has (the regions reader refuses a remap). */
+    island.mapping.tangent_normal = false;
+    r_islands.append(island);
+  }
+}
+
+/**
+ * The logical canvas side \a row's stored maps are a crop or an atlas of, or zero when the stored
+ * map is the logical canvas itself (an ordinary row, or a Curve Patch row laid full).
+ *
+ * The description carries it so the composite sizes itself by the canvas the crop's Mapping places
+ * the pixels on, rather than by the stored map's own size (#composite_stack_bottom_layer_info): a
+ * 512-side crop of a 4096 canvas must not become a 512 canvas the crop then stretches to fill.
+ *
+ * Only the layouts a crop of the canvas describes (SINGLE, ATLAS) answer; the guards are the crop's
+ * own, since a projection or a UV transform effect reads the map through coordinates of its own and
+ * the row then lays the map whole, and are taken from the caller's one set for this channel. \a
+ * describe_only says this is the per-draw description, which may trust the stored payload without
+ * acquiring the maps (#composite_content_islands_describe).
+ */
+static int composite_content_logical_side_describe(const Material &ma,
+                                                   const MaterialPaintLayer &row,
+                                                   const bool describe_only,
+                                                   const bool projection_applies,
+                                                   const bool uv_transform_active)
+{
+  /* The caller described the same row's mapping first, so the two refusal guards are reused
+   * rather than walked again for this channel. */
+  if (projection_applies) {
+    return 0;
+  }
+  if (uv_transform_active) {
+    return 0;
+  }
+  PaintLayerContentRegions regions;
+  const bool valid = describe_only ?
+                         BKE_paint_layers_content_regions_get_unchecked(ma, row, regions) :
+                         BKE_paint_layers_content_regions_get(ma, row, regions);
+  if (!valid) {
+    return 0;
+  }
+  if (regions.layout != MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE &&
+      regions.layout != MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS)
+  {
+    return 0;
+  }
+  /* A stage-A payload with no recorded side falls back to the material's canvas, then to the
+   * design's default, so the crop is never measured against its own storage size. The reader
+   * guarantees a positive side, so no fallback is needed here. */
+  return regions.logical_side;
+}
+
+/**
  * Describe \a row's projection and UV mapping to the evaluator for the map it reads in \a channel.
  * A space that does not apply is left disabled, so the evaluator reads the map as it is. A
  * projection takes precedence over the UV adjust; the bake applies both in the same order as the
@@ -294,9 +423,17 @@ static void composite_mapping_describe(const Material &ma,
                                        const int tile_number,
                                        PaintLayerSurfaceRef painted_object,
                                        const Image *source_image = nullptr,
-                                       const bool describe_only = false)
+                                       const bool describe_only = false,
+                                       bool *r_projection_applies = nullptr,
+                                       bool *r_uv_transform_active = nullptr)
 {
   composite_projection_describe(ma, row, tile_number, source_image, painted_object, out.projection);
+  /* The two refusal guards are shared by the crop and the island description of this channel, so
+   * they are computed once here. The effect walk is skipped when a projection already refuses the
+   * content, the same short circuit both describes had. */
+  const bool projection_applies = out.projection.present;
+  const bool uv_transform_active = !projection_applies &&
+                                   !BKE_paint_layers_active_uv_transform_effects(ma, row).is_empty();
   /* The wrap is read even when the 2D adjust is off: a projected lookup still follows it, as the
    * generated Image Texture's extension does. */
   out.wrap = BKE_paint_layers_mapping_wrap_get(row);
@@ -315,7 +452,14 @@ static void composite_mapping_describe(const Material &ma,
   /* The crop composes after the user mapping, as the graph places its Mapping behind the row's
    * own. A remapping row has no valid rectangle (#BKE_paint_layers_content_rect_get), so the two
    * never both apply. Only the per-draw description skips the map validation. */
-  composite_content_crop_describe(ma, row, out, describe_only);
+  composite_content_crop_describe(
+      ma, row, out, describe_only, projection_applies, uv_transform_active);
+  if (r_projection_applies != nullptr) {
+    *r_projection_applies = projection_applies;
+  }
+  if (r_uv_transform_active != nullptr) {
+    *r_uv_transform_active = uv_transform_active;
+  }
 }
 
 /**
@@ -1078,6 +1222,8 @@ static bool composite_row_source_describe(const Material &ma,
     out.normal_directx = channel == PAINT_MATERIAL_CHANNEL_NORMAL &&
                          (record->flag & MA_PAINT_LAYER_CHANNEL_NORMAL_DIRECTX) != 0;
     out.map_encoding = int8_t(paint_layer_map_encoding_get(*record));
+    bool projection_applies = false;
+    bool uv_transform_active = false;
     composite_mapping_describe(ma,
                                layer,
                                channel,
@@ -1085,7 +1231,20 @@ static bool composite_row_source_describe(const Material &ma,
                                tile_number,
                                painted_object,
                                record->image,
-                               describe_only);
+                               describe_only,
+                               &projection_applies,
+                               &uv_transform_active);
+    /* A Curve Patch ATLAS reads one island per region instead of one crop of the whole map. */
+    composite_content_islands_describe(ma,
+                                       layer,
+                                       channel,
+                                       out.content_islands,
+                                       describe_only,
+                                       projection_applies,
+                                       uv_transform_active);
+    /* A cropped or ATLAS map is sized by the canvas it is a crop of, not by its own storage. */
+    out.content_logical_side = composite_content_logical_side_describe(
+        ma, layer, describe_only, projection_applies, uv_transform_active);
     /* The same for a map of the row's own: a painted buffer or a Fill's image reads through the
      * transform effects' steps first, the row's own mapping last. */
     BKE_paint_layers_input_transforms_get(
@@ -1916,6 +2075,8 @@ static bool composite_effect_map_describe(const Material &ma,
   }
   else if (effect_record->image != nullptr) {
     correction.image = effect_record->image;
+    bool projection_applies = false;
+    bool uv_transform_active = false;
     composite_mapping_describe(ma,
                                effect,
                                channel,
@@ -1923,7 +2084,20 @@ static bool composite_effect_map_describe(const Material &ma,
                                tile_number,
                                painted_object,
                                nullptr,
-                               describe_only);
+                               describe_only,
+                               &projection_applies,
+                               &uv_transform_active);
+    /* A Curve Patch ATLAS is read one island per region, not through one crop of the whole map. */
+    composite_content_islands_describe(ma,
+                                       effect,
+                                       channel,
+                                       correction.content_islands,
+                                       describe_only,
+                                       projection_applies,
+                                       uv_transform_active);
+    /* A cropped or ATLAS correction is sized by the canvas it is a crop of. */
+    correction.content_logical_side = composite_content_logical_side_describe(
+        ma, effect, describe_only, projection_applies, uv_transform_active);
   }
   else {
     /* Only a Fill correction lays without a map: its flat colour. */
@@ -2978,92 +3152,6 @@ void composite_image_layers_collect(const Material &ma,
   }
 }
 
-/**
- * One detailed line per layer when the per-draw description's hash moved: the hash only says
- * "something changed", and finding which field did is the point of the diagnostic. Rate-limited to
- * one print per second so a per-frame instability shows a few samples instead of a flood.
- */
-static void debug_print_described_stack(const char *tag,
-                                        Span<PaintMaterialCompositeImageLayer> layers,
-                                        const uint64_t hash)
-{
-  /* The description is also made by workers; their lines would interleave with the main thread's. */
-  if (!bke::cpatch_perf::enabled() || !BLI_thread_is_main()) {
-    return;
-  }
-  static double last_print = 0.0;
-  const double now = BLI_time_now_seconds();
-  if (now - last_print < 1.0) {
-    return;
-  }
-  last_print = now;
-  printf("[DEBUG-cpatch-perf] %s hash=%016llx layers=%d\n",
-         tag,
-         static_cast<unsigned long long>(hash),
-         int(layers.size()));
-  for (const int i : layers.index_range()) {
-    const PaintMaterialCompositeImageLayer &layer = layers[i];
-    printf("  L%d uid=%u mask_uid=%u blend=%d enabled=%d folder=%d empty=%d op=%.3f "
-           "map(en=%d off=%.4f,%.4f scale=%.4f,%.4f rot=%.4f wrap=%d mirror=%d tan=%d proj=%d) "
-           "corr=%d items=%d transforms=%d anchor=%016llx adj=%d grad=%d\n",
-           i,
-           layer.color_image != nullptr ? layer.color_image->id.session_uid : 0u,
-           layer.mask_image != nullptr ? layer.mask_image->id.session_uid : 0u,
-           int(layer.blend),
-           int(layer.enabled),
-           int(layer.is_folder),
-           int(layer.empty_base),
-           layer.opacity,
-           int(layer.mapping.enabled),
-           layer.mapping.offset[0],
-           layer.mapping.offset[1],
-           layer.mapping.scale[0],
-           layer.mapping.scale[1],
-           layer.mapping.rotation,
-           int(layer.mapping.wrap),
-           int(layer.mapping.mirror_axes),
-           int(layer.mapping.tangent_normal),
-           int(layer.mapping.projection.present),
-           int(layer.content_corrections.size()),
-           int(layer.mask_items.size()),
-           int(layer.input_transforms.size()),
-           static_cast<unsigned long long>(layer.anchor_point_hash),
-           int(layer.adjustment_filter),
-           int(layer.gradient.enabled));
-    for (const PaintMaterialCompositeCorrection &correction : layer.content_corrections) {
-      printf("    C uid=%u cov=%u eff=%u effect_hash=%016llx blend=%d op=%.3f map(en=%d "
-             "scale=%.4f,%.4f off=%.4f,%.4f wrap=%d) filter=%d\n",
-             correction.image != nullptr ? correction.image->id.session_uid : 0u,
-             correction.coverage_image != nullptr ? correction.coverage_image->id.session_uid : 0u,
-             correction.effect_image != nullptr ? correction.effect_image->id.session_uid : 0u,
-             static_cast<unsigned long long>(correction.effect_hash),
-             int(correction.blend),
-             correction.opacity,
-             int(correction.mapping.enabled),
-             correction.mapping.scale[0],
-             correction.mapping.scale[1],
-             correction.mapping.offset[0],
-             correction.mapping.offset[1],
-             int(correction.mapping.wrap),
-             int(correction.filter));
-    }
-    for (const PaintMaterialCompositeMaskItem &item : layer.mask_items) {
-      printf("    M uid=%u cov=%u blend=%d op=%.3f map(en=%d scale=%.4f,%.4f) anchor=%016llx "
-             "filter=%d\n",
-             item.image != nullptr ? item.image->id.session_uid : 0u,
-             item.coverage_image != nullptr ? item.coverage_image->id.session_uid : 0u,
-             int(item.blend),
-             item.opacity,
-             int(item.mapping.enabled),
-             item.mapping.scale[0],
-             item.mapping.scale[1],
-             static_cast<unsigned long long>(item.anchor_point_hash),
-             int(item.filter));
-    }
-  }
-  fflush(stdout);
-}
-
 bool BKE_paint_layers_composite_image_layers(
     const Material &ma,
     const int channel,
@@ -3074,13 +3162,6 @@ bool BKE_paint_layers_composite_image_layers(
     const int tile_number,
     PaintLayerSurfaceRef painted_object)
 {
-  using namespace bke::cpatch_perf;
-  const bool perf_enabled = enabled();
-  double describe_start = 0.0;
-  if (perf_enabled) {
-    describe_start = BLI_time_now_seconds();
-    count(describe_only ? stats().composite_describe_calls : stats().composite_full_calls);
-  }
   r_layers.clear();
   if (channel < 0 || channel >= PAINT_MATERIAL_CHANNEL_NUM) {
     return false;
@@ -3116,27 +3197,6 @@ bool BKE_paint_layers_composite_image_layers(
                                  describe_only,
                                  height_won_cache,
                                  painted_object);
-  if (perf_enabled) {
-    count(stats().composite_layers, uint64_t(r_layers.size()));
-    /* The hash and its per-channel memory are main-thread only, and the extra hash is exactly the
-     * cost this diagnostic must not add in a release build: without the flag the Combined gather's
-     * own per-channel hash is the only one computed. */
-    if (describe_only && BLI_thread_is_main()) {
-      const uint64_t describe_hash = BKE_paint_material_composite_stack_hash(r_layers);
-      const int slot = (channel >= 0 && channel < 16) ? channel : 15;
-      if (!stats().have_describe_hash[slot] || describe_hash != stats().last_describe_hash[slot]) {
-        if (stats().have_describe_hash[slot]) {
-          count(stats().describe_hash_changes);
-        }
-        stats().have_describe_hash[slot] = true;
-        stats().last_describe_hash[slot] = describe_hash;
-        debug_print_described_stack("described_stack", r_layers, describe_hash);
-      }
-    }
-    const double elapsed_ms = (BLI_time_now_seconds() - describe_start) * 1000.0;
-    add(describe_only ? stats().composite_describe_ms : stats().composite_full_ms, elapsed_ms);
-    maybe_log("composite_image_layers");
-  }
   return !r_layers.is_empty();
 }
 
@@ -6334,8 +6394,14 @@ bool BKE_paint_layers_row_dimensions(const Material &ma,
   {
     return false;
   }
+  /* The stored size, not the logical canvas a crop or an ATLAS is a part of: this is the side a
+   * bake's band is carried through and the side a mask's sampler reads, both in the row's own map
+   * coordinates. The bake render's canvas is the logical one and is asked for separately. */
   return BKE_paint_material_composite_stack_dimensions(
-      Span<PaintMaterialCompositeImageLayer>(&entry, 1), r_width, r_height);
+      Span<PaintMaterialCompositeImageLayer>(&entry, 1),
+      r_width,
+      r_height,
+      /*use_logical_canvas=*/false);
 }
 
 /**
@@ -6408,6 +6474,18 @@ const char *BKE_paint_layers_gpu_unsupported_reason(const PaintMaterialComposite
    * approximation than the CPU exact preview. The caller falls back to the CPU display override. */
   if (layer.gradient.enabled) {
     return "a Gradient generator row is not laid by the GPU path";
+  }
+  /* A Curve Patch ATLAS row lays one stored island per region through its own Mapping; the GPU
+   * passes lay a row's own 0..1 UV across the whole preview and have no island loop, so sampling
+   * the atlas there would stretch it. The CPU composite's island resample matches the graph, so the
+   * whole stack falls back to it. */
+  if (!layer.content_islands.is_empty()) {
+    return "a Curve Patch atlas row is not laid by the GPU path";
+  }
+  for (const PaintMaterialCompositeCorrection &correction : layer.content_corrections) {
+    if (correction.opacity > 0.0f && !correction.content_islands.is_empty()) {
+      return "a Curve Patch atlas correction is not laid by the GPU path";
+    }
   }
   /* The transform effects' steps are composed by the shader up to a fixed number; a row that
    * carries more falls to the CPU rather than shading a step as if it were not there. */

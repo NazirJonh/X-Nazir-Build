@@ -20,8 +20,6 @@
  */
 
 #include <cmath>
-#include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 
 /* Completes #ListBaseTIterator, which the range-for over the rows below needs. */
@@ -30,7 +28,6 @@
 #include "BLI_math_vector_types.hh"
 #include "BLI_utildefines.h"
 
-#include "BKE_cpatch_perf.hh"
 #include "BKE_image.hh"
 #include "BKE_paint_layers.hh"
 
@@ -38,6 +35,8 @@
 
 #include "DNA_image_types.h"
 #include "DNA_material_types.h"
+
+#include "paint_layers_content_rect.hh"
 
 namespace blender {
 
@@ -72,29 +71,11 @@ int content_rect_current_side(const Material &ma)
   return PAINT_LAYERS_CONTENT_DEFAULT_MAP_SIDE;
 }
 
-/** Whether \a rect is finite and has a positive area. */
-bool content_rect_has_area(const float rect[4])
-{
-  if (rect == nullptr) {
-    return false;
-  }
-  for (int i = 0; i < 4; i++) {
-    if (!std::isfinite(rect[i])) {
-      return false;
-    }
-  }
-  return rect[2] > rect[0] && rect[3] > rect[1];
-}
-
 /** The stored pixel size of \a image, or false when it has none. This acquires the image's buffer
  * (as every size query does), so a file-backed map may be loaded here: only a row that claims a
  * crop ever reaches this call. */
 bool content_image_size(const Image &image, int r_size[2])
 {
-  using namespace bke::cpatch_perf;
-  if (enabled()) {
-    count(stats().image_acquires);
-  }
   Image &image_mutable = const_cast<Image &>(image);
   void *lock = nullptr;
   ImBuf *ibuf = BKE_image_acquire_ibuf(&image_mutable, nullptr, &lock);
@@ -146,10 +127,15 @@ ContentRectStorage content_rect_storage_check(const Material &ma,
     return ContentRectStorage::Invalid;
   }
   const MaterialPaintLayerCurvePatch &payload = *row.curve_patch;
+  if (payload.content_layout == MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS) {
+    /* An ATLAS is not a stage-A crop, even if a stale flag survived: a stage-A reader must read the
+     * stored atlas as a full map, never sample it through a crop mapping. */
+    return ContentRectStorage::Invalid;
+  }
   if ((payload.content_flag & MA_CURVE_PATCH_CONTENT_CROPPED) == 0) {
     return ContentRectStorage::Invalid;
   }
-  if (!content_rect_has_area(payload.content_rect)) {
+  if (!paint_layers_content_rect_has_area(payload.content_rect)) {
     return ContentRectStorage::Invalid;
   }
 
@@ -211,7 +197,12 @@ ContentRectStorage content_rect_storage_check(const Material &ma,
   return ContentRectStorage::Valid;
 }
 
-/** Forget the content rectangle of \a row, without tagging the material. */
+/** Forget the content rectangle of \a row, without tagging the material.
+ *
+ * #content_rect is the stage-A view of the same layout stage C stores as regions, so forgetting it
+ * has to return *every* field of that layout to FULL: otherwise an A clear (a crop that no longer
+ * pays off, an expand) could leave a payload still claiming a SINGLE or ATLAS layout. Keep this in
+ * step with `content_regions_forget` in `paint_layers_content_regions.cc`. */
 void content_rect_forget(MaterialPaintLayer &row)
 {
   MaterialPaintLayerCurvePatch &payload = *row.curve_patch;
@@ -220,6 +211,17 @@ void content_rect_forget(MaterialPaintLayer &row)
   }
   payload.content_flag &= ~MA_CURVE_PATCH_CONTENT_CROPPED;
   payload.content_map_size = 0;
+  payload.content_layout = MA_CURVE_PATCH_CONTENT_LAYOUT_FULL;
+  payload.content_region_num = 0;
+  payload.content_logical_side = 0;
+  payload.content_atlas_size[0] = 0;
+  payload.content_atlas_size[1] = 0;
+  for (int i = 0; i < MA_CURVE_PATCH_CONTENT_REGION_MAX; i++) {
+    for (int j = 0; j < 4; j++) {
+      payload.content_logical_rect[i][j] = 0.0f;
+      payload.content_storage_rect[i][j] = 0.0f;
+    }
+  }
 }
 
 }  // namespace
@@ -231,18 +233,43 @@ void BKE_paint_layers_content_rect_set(Material &ma,
   if (row.source != MA_PAINT_LAYER_SOURCE_CURVE_PATCH || row.curve_patch == nullptr) {
     return;
   }
-  if (!content_rect_has_area(rect)) {
+  /* A SINGLE region has to lie inside the unit square: #BKE_paint_layers_content_regions_get
+   * refuses anything else, so recording an off-canvas rectangle would store a layout no reader
+   * accepts. The shared predicate keeps the A setter and the region validator on one rule. */
+  if (!paint_layers_content_rect_in_unit_square(rect)) {
     return;
   }
   if (BKE_paint_layers_mapping_remaps(ma, row)) {
     return;
   }
   MaterialPaintLayerCurvePatch &payload = *row.curve_patch;
+  const int logical_side = content_rect_current_side(ma);
   for (int i = 0; i < 4; i++) {
     payload.content_rect[i] = rect[i];
   }
-  payload.content_map_size = content_rect_current_side(ma);
+  payload.content_map_size = logical_side;
   payload.content_flag |= MA_CURVE_PATCH_CONTENT_CROPPED;
+  /* One layout, two views: the stage-A rectangle is region 0 of a SINGLE layout, so a later
+   * regions_get cannot read a stale side or a leftover ATLAS. This mirrors the SINGLE branch of
+   * #BKE_paint_layers_content_regions_set. */
+  payload.content_layout = MA_CURVE_PATCH_CONTENT_LAYOUT_SINGLE;
+  payload.content_region_num = 1;
+  payload.content_logical_side = logical_side;
+  for (int i = 0; i < 4; i++) {
+    payload.content_logical_rect[0][i] = rect[i];
+  }
+  payload.content_storage_rect[0][0] = 0.0f;
+  payload.content_storage_rect[0][1] = 0.0f;
+  payload.content_storage_rect[0][2] = 1.0f;
+  payload.content_storage_rect[0][3] = 1.0f;
+  for (int i = 1; i < MA_CURVE_PATCH_CONTENT_REGION_MAX; i++) {
+    for (int j = 0; j < 4; j++) {
+      payload.content_logical_rect[i][j] = 0.0f;
+      payload.content_storage_rect[i][j] = 0.0f;
+    }
+  }
+  payload.content_atlas_size[0] = round_fl_to_int((rect[2] - rect[0]) * float(logical_side));
+  payload.content_atlas_size[1] = round_fl_to_int((rect[3] - rect[1]) * float(logical_side));
   BKE_paint_layers_tag_edited(ma);
 }
 
@@ -250,9 +277,6 @@ bool BKE_paint_layers_content_rect_get(const Material &ma,
                                        const MaterialPaintLayer &row,
                                        float r_rect[4])
 {
-  if (bke::cpatch_perf::enabled()) {
-    bke::cpatch_perf::count(bke::cpatch_perf::stats().rect_get_checked);
-  }
   if (content_rect_storage_check(ma, row, r_rect) != ContentRectStorage::Valid) {
     return false;
   }
@@ -269,17 +293,18 @@ bool BKE_paint_layers_content_rect_get_unchecked(const Material &ma,
                                                  const MaterialPaintLayer &row,
                                                  float r_rect[4])
 {
-  if (bke::cpatch_perf::enabled()) {
-    bke::cpatch_perf::count(bke::cpatch_perf::stats().rect_get_unchecked);
-  }
   if (row.source != MA_PAINT_LAYER_SOURCE_CURVE_PATCH || row.curve_patch == nullptr) {
     return false;
   }
   const MaterialPaintLayerCurvePatch &payload = *row.curve_patch;
+  if (payload.content_layout == MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS) {
+    /* See #BKE_paint_layers_content_rect_get: an atlas is never a stage-A crop. */
+    return false;
+  }
   if ((payload.content_flag & MA_CURVE_PATCH_CONTENT_CROPPED) == 0) {
     return false;
   }
-  if (!content_rect_has_area(payload.content_rect)) {
+  if (!paint_layers_content_rect_has_area(payload.content_rect)) {
     return false;
   }
   /* A remapping row reads its maps through a user transform; the crop composition assumes the raw
@@ -293,19 +318,27 @@ bool BKE_paint_layers_content_rect_get_unchecked(const Material &ma,
   return true;
 }
 
-void BKE_paint_layers_content_rect_sync(Material &ma)
+void BKE_paint_layers_content_rect_sync(Material &ma, const bool content_regions_prevalidated)
 {
-  using namespace bke::cpatch_perf;
-  const bool perf_enabled = enabled();
-  const double sync_start = perf_enabled ? BLI_time_now_seconds() : 0.0;
-  if (perf_enabled) {
-    count(stats().sync_calls);
-  }
   const auto sync_row = [&](MaterialPaintLayer &row) -> bool {
     if (row.curve_patch == nullptr) {
       return false;
     }
     MaterialPaintLayerCurvePatch &payload = *row.curve_patch;
+    if (payload.content_layout == MA_CURVE_PATCH_CONTENT_LAYOUT_ATLAS) {
+      /* An ATLAS is the region sync's to judge: it is not a stage-A crop, so even a stale CROPPED
+       * bit on it must not wipe the whole layout through the A path. */
+      return false;
+    }
+    if (content_regions_prevalidated &&
+        payload.content_layout != MA_CURVE_PATCH_CONTENT_LAYOUT_FULL)
+    {
+      /* #BKE_paint_layers_content_regions_sync runs first in
+       * #BKE_paint_layers_regenerate_tagged and has already judged this SINGLE layout against the
+       * stored maps, clearing a stale one to FULL. Re-checking it here would acquire every channel
+       * map a second time for the same cropped row. Only a FULL payload is still this sync's own. */
+      return false;
+    }
     if (!content_rect_has_state(payload)) {
       return false;
     }
@@ -320,20 +353,6 @@ void BKE_paint_layers_content_rect_sync(Material &ma)
     if (keep) {
       float rect[4];
       const ContentRectStorage storage = content_rect_storage_check(ma, row, rect);
-      if (perf_enabled) {
-        count(stats().sync_rows);
-        switch (storage) {
-          case ContentRectStorage::Valid:
-            count(stats().sync_valid);
-            break;
-          case ContentRectStorage::Unreadable:
-            count(stats().sync_unreadable);
-            break;
-          case ContentRectStorage::Invalid:
-            count(stats().sync_invalid);
-            break;
-        }
-      }
       /* An unreadable map is not evidence of a stale crop: a file map that failed to load must not
        * lose its rectangle, or the next save would make the loss permanent. The next sync that can
        * read the map decides. */
@@ -342,22 +361,7 @@ void BKE_paint_layers_content_rect_sync(Material &ma)
     if (keep) {
       return false;
     }
-    if (perf_enabled) {
-      count(stats().sync_forgot);
-    }
     content_rect_forget(row);
-    int maps = 0;
-    int2 side(0);
-    const int64_t bytes = BKE_paint_layers_content_maps_memory(ma, row, &maps, &side);
-    printf("[DEBUG-cpatch-mem] stage=sync-clear ma=\"%s\" row=\"%s\" maps=%d side=%dx%d "
-           "bytes=%lld\n",
-           ma.id.name + 2,
-           row.name,
-           maps,
-           side.x,
-           side.y,
-           static_cast<long long>(bytes));
-    fflush(stdout);
     return true;
   };
 
@@ -375,10 +379,6 @@ void BKE_paint_layers_content_rect_sync(Material &ma)
       });
   if (changed) {
     BKE_paint_layers_tag_edited(ma);
-  }
-  if (perf_enabled) {
-    add(stats().sync_ms, (BLI_time_now_seconds() - sync_start) * 1000.0);
-    maybe_log("content_rect_sync");
   }
 }
 

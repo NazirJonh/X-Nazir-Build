@@ -3450,7 +3450,7 @@ class _defs_sculpt_paint_shape:
                 draw_material_paint_channel_toggles,
             )
             draw_material_paint_channel_toggles(
-                layout, settings.brush, settings,
+                layout, settings.brush, settings, context.tool_settings.paint_mode,
                 show_custom=(canvas_source == 'MATERIAL_PAINT'),
                 active_channels=material_paint_layered_active_channels(context),
             )

@@ -4002,8 +4002,8 @@ bool BKE_paint_material_channel_tracks_content_alpha(const eMaterialPaintChannel
     return false;
   }
   /* A layered material paints a channel its row owns even without a Principled backend
-   * (#supports_layer_paint, Height): its map's alpha is the row's coverage, so the CPU composite
-   * and the generated graph must read it the same way. */
+   * (#supports_layer_paint, Height and AO): its map's alpha is the row's coverage, so the CPU
+   * composite and the generated graph must read it the same way. */
   const MaterialPaintChannelInfo &info = BKE_paint_material_channel_info(channel);
   return info.stores_image();
 }

@@ -2210,39 +2210,6 @@ _MATERIAL_PAINT_CHANNEL_UI_ORDER = (
     'SPECULAR_TINT',
     'ANISOTROPIC',
 )
-# Channels that can own a Principled paint map on the Material (image) canvas. Height, AO and
-# Custom have no Principled socket, so they cannot be created as maps and are excluded (see
-# #material_paint_missing_map_channels); the brush panel filters them out of that canvas with this
-# same set, mirroring #MaterialPaintChannelInfo.supports_image_paint.
-_MATERIAL_PAINT_MAP_CHANNELS = (
-    'BASE_COLOR',
-    'METALLIC',
-    'ROUGHNESS',
-    'SPECULAR',
-    'NORMAL',
-    'ALPHA',
-    'EMISSION',
-    'EMISSION_STRENGTH',
-    'TRANSMISSION',
-    'SUBSURFACE',
-    'COAT',
-    'COAT_ROUGHNESS',
-    'SHEEN',
-    'SPECULAR_TINT',
-    'ANISOTROPIC',
-)
-# Channels the PAINT_CANVAS_SOURCE_MATERIAL_PAINT (vertex color) canvas can store: one float (or
-# color) per vertex has no meaningful representation for a texture-map-only channel. Must match
-# #MaterialPaintChannelInfo.supports_vertex_paint in source/blender/blenkernel/intern/paint.cc.
-# CUSTOM is vertex-only and is handled separately via the `show_custom` argument below, not here.
-_MATERIAL_PAINT_VERTEX_CHANNELS = {
-    'BASE_COLOR',
-    'METALLIC',
-    'ROUGHNESS',
-    'SPECULAR',
-    'AO',
-    'ALPHA',
-}
 # Max width per channel toggle (Blender UI units). grid_flow uses this to fit as many buttons
 # as possible on each row and wrap the rest; without a fixed cell width every toggle expands to
 # the full panel width and stacks vertically.
@@ -2286,10 +2253,29 @@ _MATERIAL_PAINT_CHANNEL_TOGGLE_LABELS = {
 }
 
 
-# Read once from the descriptor through #PaintModeSettings.paint_channel_info (the settings
-# instance is only what Python can always reach; the table is global), so this module and the
-# ones importing from it no longer mirror the colour-channel set by hand.
-_MATERIAL_PAINT_CHANNEL_IS_COLOR = None
+# The descriptor's per-channel facts, read once from the one table through
+# #PaintModeSettings.paint_channel_info (the settings instance is only what Python can always
+# reach; the table is global), so this module and the ones importing from it never mirror the
+# channel capabilities by hand: a channel added to the descriptor, or one whose supports flags
+# change, reaches every list below without a further edit here.
+_MATERIAL_PAINT_CHANNEL_SUPPORT = None
+
+
+def material_paint_channel_support(paint_mode):
+    """The descriptor facts of every display channel, as ``{channel_id: (is_color, vertex, image,
+    layer)}``.
+
+    The tuple members are the descriptor's ``is_color``, ``supports_vertex_paint``,
+    ``supports_image_paint`` and ``supports_layer_paint``. ``paint_mode`` is only the RNA path to
+    the table: any ``PaintModeSettings`` answers the same.
+    """
+    global _MATERIAL_PAINT_CHANNEL_SUPPORT
+    if _MATERIAL_PAINT_CHANNEL_SUPPORT is None:
+        _MATERIAL_PAINT_CHANNEL_SUPPORT = {
+            channel: paint_mode.paint_channel_info(channel)
+            for channel in _MATERIAL_PAINT_CHANNEL_UI_ORDER
+        }
+    return _MATERIAL_PAINT_CHANNEL_SUPPORT
 
 
 def material_paint_channel_is_color(paint_mode, channel_id):
@@ -2297,13 +2283,8 @@ def material_paint_channel_is_color(paint_mode, channel_id):
 
     ``paint_mode`` is only the RNA path to the table: any ``PaintModeSettings`` answers the same.
     """
-    global _MATERIAL_PAINT_CHANNEL_IS_COLOR
-    if _MATERIAL_PAINT_CHANNEL_IS_COLOR is None:
-        _MATERIAL_PAINT_CHANNEL_IS_COLOR = {
-            channel: paint_mode.paint_channel_info(channel)[0]
-            for channel in _MATERIAL_PAINT_CHANNEL_UI_ORDER
-        }
-    return _MATERIAL_PAINT_CHANNEL_IS_COLOR.get(channel_id, False)
+    return material_paint_channel_support(paint_mode).get(
+        channel_id, (False, False, False, False))[0]
 
 
 def material_paint_color_channels(paint_mode):
@@ -2313,27 +2294,69 @@ def material_paint_color_channels(paint_mode):
         if material_paint_channel_is_color(paint_mode, channel_id))
 
 
-def _material_paint_canvas_channels(show_custom, *, active_channels=None):
+def _material_paint_map_channels(paint_mode):
+    """Channel ids that can own a Principled paint map on the Material (image) canvas.
+
+    The descriptor's ``supports_image_paint`` set: Height, AO and Custom have no Principled socket,
+    so they are excluded (see #material_paint_missing_map_channels) until their flag flips in the
+    one table.
+    """
+    return frozenset(
+        channel_id for channel_id, (_is_color, _vertex, image, _layer)
+        in material_paint_channel_support(paint_mode).items() if image)
+
+
+def _material_paint_layer_channels(paint_mode):
+    """Channel ids a Stack Layers material paints into its own row maps.
+
+    The descriptor's ``supports_layer_paint`` set: rows without a Principled backend whose map the
+    row owns, so a stroke can write them there. They join the Material (image) canvas only when
+    the active material is layered; never the vertex canvas.
+    """
+    return frozenset(
+        channel_id for channel_id, (_is_color, _vertex, _image, layer)
+        in material_paint_channel_support(paint_mode).items() if layer)
+
+
+def _material_paint_vertex_channels(paint_mode):
+    """Channel ids the PAINT_CANVAS_SOURCE_MATERIAL_PAINT (vertex color) canvas can store.
+
+    The descriptor's ``supports_vertex_paint`` set: one float (or color) per vertex has no
+    meaningful representation for a texture-map-only channel. CUSTOM is vertex-only and is handled
+    separately via the ``show_custom`` argument, not here (it is not in the display order).
+    """
+    return frozenset(
+        channel_id for channel_id, (_is_color, vertex, _image, _layer)
+        in material_paint_channel_support(paint_mode).items() if vertex)
+
+
+def _material_paint_canvas_channels(show_custom, paint_mode, *, active_channels=None):
     """The channels a PBR Paint canvas can store, in display order.
 
     ``show_custom`` selects the PAINT_CANVAS_SOURCE_MATERIAL_PAINT (vertex color) canvas, whose
-    per-vertex storage cannot hold a texture-map-only channel; the Material (image) canvas is
-    limited to #_MATERIAL_PAINT_MAP_CHANNELS, the channels with a Principled paint map. Height is
-    in neither: it has no per-vertex storage and no Principled socket, so a plain material's brush
-    never paints it (a layer row's Height record is edited through the layer panel).
+    per-vertex storage cannot hold a texture-map-only channel (#_material_paint_vertex_channels);
+    the Material (image) canvas is limited to #_material_paint_map_channels, the channels with a
+    Principled paint map. Height and AO have no Principled socket, so neither is in that set, and a
+    plain material's brush never paints either (a layer row's own Height and AO maps are edited
+    through the stack); Height has no per-vertex storage either, while AO keeps one.
 
     ``active_channels`` (#material_paint_layered_active_channels) is set only for a Stack Layers
-    material. Its row owns the channel maps, so the Material (image) canvas also paints Height
-    (mirrors #MaterialPaintChannelInfo.supports_layer_paint; never the vertex canvas), and the
-    result is narrowed to the material's Active Channels: a channel the set leaves out has no layer
-    record to paint into, so it is dropped even while the canvas could store it.
+    material. Its row owns the channel maps, so the Material (image) canvas also paints the layer
+    channels (#_material_paint_layer_channels, the descriptor's ``supports_layer_paint`` set; never
+    the vertex canvas), and the result is narrowed to the material's Active Channels: a channel the
+    set leaves out has no layer record to paint into, so it is dropped even while the canvas could
+    store it.
     """
-    supported = _MATERIAL_PAINT_VERTEX_CHANNELS if show_custom else _MATERIAL_PAINT_MAP_CHANNELS
-    layered = active_channels is not None
+    if show_custom:
+        supported = _material_paint_vertex_channels(paint_mode)
+    else:
+        supported = _material_paint_map_channels(paint_mode)
+        if active_channels is not None:
+            supported = supported | _material_paint_layer_channels(paint_mode)
     return [
         channel_id for channel_id in _MATERIAL_PAINT_CHANNEL_UI_ORDER
-        if (channel_id in supported or (layered and not show_custom and channel_id == 'HEIGHT')) and
-        (not layered or channel_id in active_channels)
+        if channel_id in supported and
+        (active_channels is None or channel_id in active_channels)
         ]
 
 
@@ -2360,7 +2383,7 @@ def material_paint_layered_active_channels(context):
     )
 
 
-def _material_paint_toggle_ids(paint, show_custom, *, active_channels=None):
+def _material_paint_toggle_ids(paint, show_custom, paint_mode, *, active_channels=None):
     """Return ``(visible, toggle_ids)``: the visible channel set and the channels offered as toggles.
 
     The offered channels are the ones the canvas can store (#_material_paint_canvas_channels).
@@ -2373,7 +2396,8 @@ def _material_paint_toggle_ids(paint, show_custom, *, active_channels=None):
     which keeps the per-channel value rows of the PBR Paint panel from drawing it as well. Custom
     is spared: it is not part of the Active Channels UI and binds a vertex attribute on its own.
     """
-    channel_ids = _material_paint_canvas_channels(show_custom, active_channels=active_channels)
+    channel_ids = _material_paint_canvas_channels(
+        show_custom, paint_mode, active_channels=active_channels)
     # Falling back to every channel keeps the list usable if the panel is drawn for a mode without
     # its own visibility set; the paint helpers still gate what a stroke writes.
     visible = set(paint.visible_material_channels) if paint is not None else set(channel_ids)
@@ -2385,20 +2409,22 @@ def _material_paint_toggle_ids(paint, show_custom, *, active_channels=None):
     return visible, toggle_ids
 
 
-def draw_material_paint_channel_toggles(layout, brush, paint, *, show_custom, active_channels=None):
+def draw_material_paint_channel_toggles(layout, brush, paint, paint_mode, *,
+                                        show_custom, active_channels=None):
     """Draw only the channel enable toggles of the PBR Paint UI (one or more channels).
 
     For tools that write into the brush's material channels without being a brush themselves,
     such as the Sculpt Color Gradient tool. ``active_channels``
     (#material_paint_layered_active_channels) marks a Stack Layers active material: the toggles
-    narrow to its Active Channels and its Material canvas also offers Height.
+    narrow to its Active Channels and its Material canvas also offers the layer channels
+    (Height and AO, see #_material_paint_layer_channels).
     """
     material_paint = brush.material_paint if brush is not None else None
     if material_paint is None:
         return
     channels = {channel.channel: channel for channel in material_paint.channels}
     _visible, toggle_ids = _material_paint_toggle_ids(
-        paint, show_custom, active_channels=active_channels)
+        paint, show_custom, paint_mode, active_channels=active_channels)
     _draw_material_paint_channel_toggles(
         layout, channels, toggle_ids, _MATERIAL_PAINT_CHANNEL_TOGGLE_LABELS,
     )
@@ -2507,7 +2533,7 @@ def draw_gradient_tool_channels(layout, context, brush, paint, *, show_custom,
         return
     channels = {channel.channel: channel for channel in material_paint.channels}
     _visible, toggle_ids = _material_paint_toggle_ids(
-        paint, show_custom,
+        paint, show_custom, paint_mode,
         active_channels=material_paint_layered_active_channels(context))
     ramps = {record.channel: record for record in paint_mode.gradient_value_ramps}
 
@@ -3326,6 +3352,7 @@ def draw_material_paint_visibility_popover(_context, layout, paint, paint_mode_s
     is_vertex_paint = paint_mode_settings.canvas_source == 'MATERIAL_PAINT'
     channel_ids = _material_paint_canvas_channels(
         is_vertex_paint,
+        paint_mode_settings,
         active_channels=material_paint_layered_active_channels(_context))
 
     col = layout.column()
@@ -3369,7 +3396,7 @@ def draw_material_paint_sync_toggle(layout, paint_mode_settings):
     )
 
 
-def material_paint_has_any_map(ob):
+def material_paint_has_any_map(paint_mode, ob):
     """True when at least one of `ob`'s Principled channels has a paint map image.
 
     "Create PBR Paint Maps" and "Create Missing Maps" link every map they create into the
@@ -3377,11 +3404,14 @@ def material_paint_has_any_map(ob):
     strokes land in images, not vertex colors, and vertex-color display controls (the Overlay
     channel display) no longer describe what the viewport shows. Returns False when `ob` is
     None or has no such channel images yet.
+
+    ``paint_mode`` is only the RNA path to the descriptor table
+    (#_material_paint_map_channels): any ``PaintModeSettings`` answers the same.
     """
     has_image_fn = getattr(ob, "principled_paint_channel_has_image", None)
     if has_image_fn is None:
         return False
-    return any(has_image_fn(channel) for channel in _MATERIAL_PAINT_MAP_CHANNELS)
+    return any(has_image_fn(channel) for channel in _material_paint_map_channels(paint_mode))
 
 
 def material_paint_missing_map_channels(ob, brush, paint, paint_mode_settings):
@@ -3404,7 +3434,7 @@ def material_paint_missing_map_channels(ob, brush, paint, paint_mode_settings):
 
     missing = set()
     for channel_id in writable:
-        if channel_id not in _MATERIAL_PAINT_MAP_CHANNELS:
+        if channel_id not in _material_paint_map_channels(paint_mode_settings):
             continue
         if has_image_fn is None or not has_image_fn(channel_id):
             missing.add(channel_id)
@@ -3420,7 +3450,7 @@ def material_paint_writable_channels(brush, paint, paint_mode_settings, *, activ
     Height, AO and Custom have no Principled socket, so `supports_image_paint` is clear for them and
     a plain material's canvas never writes them. ``active_channels``
     (#material_paint_layered_active_channels) marks a Stack Layers active material, whose row owns
-    the maps so Height joins the writable set (mirrors
+    the maps so the layer channels join the writable set (#_material_paint_layer_channels, mirrors
     #MaterialPaintChannelInfo.supports_layer_paint) and channels outside its Active Channels drop
     out, as they do from the panel that edits them.
     If the C++ conditions above change, update this function to match.
@@ -3435,6 +3465,7 @@ def material_paint_writable_channels(brush, paint, paint_mode_settings, *, activ
     visible = set(paint.visible_material_channels)
     writable = set()
     for channel_id in _material_paint_canvas_channels(show_custom=False,
+                                                      paint_mode=paint_mode_settings,
                                                       active_channels=active_channels):
         channel = channels.get(channel_id)
         if channel is None or not channel.use or channel_id not in visible:
@@ -3778,7 +3809,7 @@ def draw_material_paint_channels(
     # material narrows both results to its Active Channels: the panel must not offer a channel the
     # material's set leaves out, whose stroke would have no layer record to land in.
     visible, toggle_ids = _material_paint_toggle_ids(
-        paint, show_custom,
+        paint, show_custom, paint_mode,
         active_channels=material_paint_layered_active_channels(context))
     toggle_labels = _MATERIAL_PAINT_CHANNEL_TOGGLE_LABELS
     if is_mask_target:
@@ -3896,15 +3927,16 @@ def draw_material_paint_channels(
 
     # Value rows are only drawn for enabled channels, so a disabled channel does not clutter the
     # panel with a grayed-out row. Normal and Emission are texture-map-only channels: a vertex
-    # canvas has no per-vertex storage for them (see `_MATERIAL_PAINT_VERTEX_CHANNELS`), so skip
+    # canvas has no per-vertex storage for them (see #_material_paint_vertex_channels), so skip
     # them for Material Paint; their `use`/visibility bits can still be set from a prior Material
     # (image) canvas session, so this is an explicit `not show_custom` guard, not just membership in
     # `visible`.
+    vertex_channels = _material_paint_vertex_channels(paint_mode)
     for channel_id in ('BASE_COLOR', 'METALLIC', 'ROUGHNESS', 'AO', 'ALPHA', 'NORMAL', 'HEIGHT',
                        'EMISSION', 'SPECULAR',
                        'EMISSION_STRENGTH', 'TRANSMISSION', 'SUBSURFACE', 'COAT',
                        'COAT_ROUGHNESS', 'SHEEN', 'SPECULAR_TINT', 'ANISOTROPIC'):
-        if show_custom and channel_id not in _MATERIAL_PAINT_VERTEX_CHANNELS:
+        if show_custom and channel_id not in vertex_channels:
             continue
         if channel_id == 'HEIGHT' and channel_id not in toggle_ids:
             # Height is offered only on a layered material (see #_material_paint_canvas_channels);

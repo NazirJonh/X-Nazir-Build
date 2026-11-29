@@ -5,9 +5,9 @@
 /** \file
  * \ingroup editors
  *
- * The session clipboard of paint slot assignments ("Copy Image" / "Copy Material" in a slot's
- * context menu, and the Outliner's own copy verbs): it carries the assigned data-block from one
- * slot to another, across editors, for the rest of the session.
+ * The session clipboard of paint slot assignments ("Copy Image" / "Copy Material" / "Copy Texture"
+ * in a slot's context menu, and the Outliner's own copy verbs): it carries the assigned data-block
+ * from one slot to another, across editors, for the rest of the session.
  */
 
 #pragma once
@@ -26,8 +26,8 @@ struct ReportList;
 void ED_paint_slot_clipboard_store(const bContext *C, const ID &id);
 
 /**
- * Store \a id as the copied assignment and report it as such: "Copied image/material <name>".
- * Shared with the Outliner's own copy verbs, so the panel and the rows read alike.
+ * Store \a id as the copied assignment and report it as such: "Copied image/material/texture
+ * <name>". Shared with the Outliner's own copy verbs, so the panel and the rows read alike.
  */
 void ED_paint_slot_clipboard_copy_report(const bContext *C, const ID &id, ReportList *reports);
 
@@ -37,5 +37,12 @@ void ED_paint_slot_clipboard_copy_report(const bContext *C, const ID &id, Report
  * data-block was deleted since.
  */
 ID *ED_paint_slot_clipboard_resolve(const bContext *C, short expected_idcode);
+
+/**
+ * The #ID_Type of the last copied paint-slot assignment (#ID_IM, #ID_MA or #ID_TE), or 0 when
+ * nothing was copied. A texture slot copies its image when it is an image texture, so the answer
+ * is #ID_IM then; only a procedural texture answers #ID_TE.
+ */
+short ED_paint_slot_clipboard_idcode(const bContext *C);
 
 }  // namespace blender

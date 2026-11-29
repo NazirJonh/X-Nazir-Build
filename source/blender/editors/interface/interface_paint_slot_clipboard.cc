@@ -6,15 +6,17 @@
  * \ingroup edinterface
  *
  * Paint slot assignments: which slot a button draws, the session clipboard that carries an
- * assignment from one slot to another ("Copy Image" / "Copy Material" in a slot's context menu)
- * and the operators behind those menu entries.
+ * assignment from one slot to another ("Copy Image" / "Copy Material" / "Copy Texture" in a slot's
+ * context menu) and the operators behind those menu entries.
  */
 
 #include <optional>
 #include <string>
 
 #include "DNA_ID.h"
+#include "DNA_image_types.h"
 #include "DNA_material_types.h"
+#include "DNA_texture_types.h"
 #include "DNA_windowmanager_types.h"
 
 #include "BLI_assert.h"
@@ -38,6 +40,7 @@
 #include "RNA_prototypes.hh"
 #include "RNA_types.hh"
 
+#include "UI_interface_c.hh"
 #include "UI_interface_layout.hh"
 
 #include "WM_api.hh"
@@ -172,7 +175,7 @@ static short paint_slot_target_idcode(PointerRNA &ptr, PropertyRNA *prop)
   }
   const StructRNA *prop_type = RNA_property_pointer_type(&ptr, prop);
   const short idcode = prop_type ? short(RNA_type_to_ID_code(prop_type)) : 0;
-  return ELEM(idcode, ID_IM, ID_MA) ? idcode : 0;
+  return ELEM(idcode, ID_IM, ID_MA, ID_TE) ? idcode : 0;
 }
 
 /** The paint slot \a ptr/\a prop_name names, or false when it is not one the clipboard carries. */
@@ -186,7 +189,7 @@ static bool paint_slot_target_init(PointerRNA ptr,
     return false;
   }
   /* A material slot's owner decides how an assignment has to be applied (see #PaintSlotOwner);
-   * an image slot has no such split. */
+   * an image or texture slot has no such split. */
   std::optional<PaintSlotOwner> owner;
   if (idcode == ID_MA) {
     owner = paint_slot_material_owner(ptr, prop_name);
@@ -327,15 +330,24 @@ ID *ED_paint_slot_clipboard_resolve(const bContext *C, const short expected_idco
   return BKE_libblock_find_session_uid(bmain, expected_idcode, clipboard->uid);
 }
 
+short ED_paint_slot_clipboard_idcode(const bContext *C)
+{
+  const bke::PaintSlotClipboard *clipboard = paint_slot_clipboard_get(C);
+  return clipboard != nullptr ? clipboard->idcode : 0;
+}
+
 void ED_paint_slot_clipboard_copy_report(const bContext *C, const ID &id, ReportList *reports)
 {
   ED_paint_slot_clipboard_store(C, id);
-  BLI_assert(ELEM(GS(id.name), ID_IM, ID_MA));
+  BLI_assert(ELEM(GS(id.name), ID_IM, ID_MA, ID_TE));
   if (GS(id.name) == ID_IM) {
     BKE_reportf(reports, RPT_INFO, TIP_("Copied image \"%s\""), id.name + 2);
   }
   else if (GS(id.name) == ID_MA) {
     BKE_reportf(reports, RPT_INFO, TIP_("Copied material \"%s\""), id.name + 2);
+  }
+  else if (GS(id.name) == ID_TE) {
+    BKE_reportf(reports, RPT_INFO, TIP_("Copied texture \"%s\""), id.name + 2);
   }
 }
 
@@ -370,17 +382,97 @@ static bool paint_slot_target_owner_editable(const PaintSlotTarget &target)
   return target.ptr.owner_id == nullptr || paint_slot_owner_editable(target.ptr.owner_id);
 }
 
+/** The data-block a copy from \a target carries: a texture slot copies its image when it is an
+ * image texture, so the image can also land in an image slot; a procedural texture has no image
+ * and copies the texture itself. */
+static const ID *paint_slot_copy_id(const PaintSlotTarget &target)
+{
+  /* #RNA_property_pointer_get wants a mutable #PointerRNA; only this local copy is read. */
+  PointerRNA ptr = target.ptr;
+  const ID *id = static_cast<const ID *>(RNA_property_pointer_get(&ptr, target.prop).data);
+  if (id != nullptr && target.idcode == ID_TE) {
+    const Tex &tex = *id_cast<const Tex *>(id);
+    if (tex.type == TEX_IMAGE && tex.ima != nullptr) {
+      return &tex.ima->id;
+    }
+  }
+  return id;
+}
+
+/** The data-block a paste into \a target would assign, or null when the clipboard does not fit. */
+static ID *paint_slot_paste_id(const bContext *C, const PaintSlotTarget &target)
+{
+  const short copied = ED_paint_slot_clipboard_idcode(C);
+  if (target.idcode == ID_TE) {
+    /* An image is wrapped into the slot's texture; a texture is assigned as itself. */
+    if (ELEM(copied, ID_IM, ID_TE)) {
+      return ED_paint_slot_clipboard_resolve(C, copied);
+    }
+    return nullptr;
+  }
+  if (target.idcode == ID_IM) {
+    if (copied == ID_IM) {
+      return ED_paint_slot_clipboard_resolve(C, ID_IM);
+    }
+    /* A copied image texture still carries its image; a procedural one does not. */
+    if (copied == ID_TE) {
+      Tex *tex = id_cast<Tex *>(ED_paint_slot_clipboard_resolve(C, ID_TE));
+      if (tex != nullptr && tex->type == TEX_IMAGE && tex->ima != nullptr) {
+        return &tex->ima->id;
+      }
+    }
+    return nullptr;
+  }
+  if (target.idcode == ID_MA && copied == ID_MA) {
+    return ED_paint_slot_clipboard_resolve(C, ID_MA);
+  }
+  return nullptr;
+}
+
+static const char *paint_slot_copy_label(const PaintSlotTarget &target, const ID *id)
+{
+  const short idcode = id != nullptr ? short(GS(id->name)) : target.idcode;
+  if (idcode == ID_MA) {
+    return IFACE_("Copy Material");
+  }
+  if (idcode == ID_TE) {
+    return IFACE_("Copy Texture");
+  }
+  return IFACE_("Copy Image");
+}
+
+static const char *paint_slot_paste_label(const bContext *C, const PaintSlotTarget &target)
+{
+  const short copied = ED_paint_slot_clipboard_idcode(C);
+  if (copied == ID_MA) {
+    return IFACE_("Paste Material");
+  }
+  if (copied == ID_TE && target.idcode != ID_IM) {
+    return IFACE_("Paste Texture");
+  }
+  return IFACE_("Paste Image");
+}
+
+/** True when a clipboard of \a idcode can land in \a target (the data-block still existing or not). */
+static bool paint_slot_accepts_idcode(const PaintSlotTarget &target, const short idcode)
+{
+  if (ELEM(target.idcode, ID_IM, ID_TE)) {
+    return ELEM(idcode, ID_IM, ID_TE);
+  }
+  return target.idcode == ID_MA && idcode == ID_MA;
+}
+
 /** True when \a target takes the copied assignment: an editable owner, and something to paste. */
 static bool paint_slot_paste_possible(const bContext *C, const PaintSlotTarget &target)
 {
   if (!paint_slot_target_owner_editable(target)) {
     return false;
   }
-  ID *id = ED_paint_slot_clipboard_resolve(C, target.idcode);
+  ID *id = paint_slot_paste_id(C, target);
   if (id == nullptr) {
     return false;
   }
-  if (target.idcode == ID_MA &&
+  if (GS(id->name) == ID_MA &&
       !paint_slot_material_acceptable(target, *id_cast<const Material *>(id), nullptr))
   {
     return false;
@@ -400,7 +492,7 @@ static wmOperatorStatus paint_slot_copy_exec(bContext *C, wmOperator *op)
   if (!paint_slot_target_from_context(C, &target)) {
     return OPERATOR_CANCELLED;
   }
-  const ID *id = static_cast<const ID *>(RNA_property_pointer_get(&target.ptr, target.prop).data);
+  const ID *id = paint_slot_copy_id(target);
   if (id == nullptr) {
     BKE_report(op->reports, RPT_WARNING, "The slot has nothing to copy");
     return OPERATOR_CANCELLED;
@@ -424,19 +516,20 @@ static wmOperatorStatus paint_slot_paste_exec(bContext *C, wmOperator *op)
   if (!paint_slot_target_from_context(C, &target)) {
     return OPERATOR_CANCELLED;
   }
-  ID *id = ED_paint_slot_clipboard_resolve(C, target.idcode);
+  const short copied = ED_paint_slot_clipboard_idcode(C);
+  ID *id = paint_slot_paste_id(C, target);
   if (id == nullptr) {
     /* Nothing answers the copied session UID: the block was deleted since the copy. Forget it, so
      * the clipboard's own answer stays truthful. */
     if (bke::PaintSlotClipboard *clipboard = paint_slot_clipboard_get(C);
-        clipboard != nullptr && clipboard->idcode == target.idcode)
+        clipboard != nullptr && paint_slot_accepts_idcode(target, copied))
     {
       clipboard->clear();
     }
     BKE_report(op->reports, RPT_WARNING, "The copied assignment is no longer available");
     return OPERATOR_CANCELLED;
   }
-  if (target.idcode == ID_MA) {
+  if (GS(id->name) == ID_MA) {
     const char *hint = nullptr;
     if (!paint_slot_material_acceptable(target, *id_cast<const Material *>(id), &hint)) {
       BKE_report(op->reports, RPT_ERROR, hint);
@@ -451,6 +544,21 @@ static wmOperatorStatus paint_slot_paste_exec(bContext *C, wmOperator *op)
   if (target.idcode == ID_MA && target.owner == PaintSlotOwner::Brush) {
     const bool assigned = paint_slot_assign_material_to_brush(*C, *id_cast<Material *>(id));
     return assigned ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
+  }
+
+  /* A texture slot takes a copied image by wrapping or retargeting its image texture; the slot
+   * keeps its own texture data-block and mapping. */
+  if (target.idcode == ID_TE && GS(id->name) == ID_IM) {
+    Image *image = id_cast<Image *>(id);
+    Tex *tex = ED_paint_texture_property_assign_image(C, target.ptr, target.prop, image, false);
+    if (tex == nullptr) {
+      return OPERATOR_CANCELLED;
+    }
+    /* Same undo rule as #paint_slot_assign_id_to_prop: linked data cannot join memfile undo. */
+    if (!target.ptr.owner_id || (!ID_IS_LINKED(target.ptr.owner_id) && !ID_IS_LINKED(&image->id))) {
+      ED_undo_memfile_push(C, "Paste Slot Assignment");
+    }
+    return OPERATOR_FINISHED;
   }
 
   /* A paint channel's record keeps a "use" switch beside its map: pasting while it is off would
@@ -485,13 +593,11 @@ bool paint_slot_context_menu_add(bContext *C, const ui::Button &but, ui::Layout 
     return false;
   }
 
-  const char *copy_label = (target.idcode == ID_IM) ? IFACE_("Copy Image") :
-                                                      IFACE_("Copy Material");
-  const char *paste_label = (target.idcode == ID_IM) ? IFACE_("Paste Image") :
-                                                       IFACE_("Paste Material");
+  const ID *copy_id = paint_slot_copy_id(target);
+  const char *copy_label = paint_slot_copy_label(target, copy_id);
 
   ui::Layout &copy_row = layout.column(true);
-  copy_row.enabled_set(RNA_property_pointer_get(&target.ptr, target.prop).data != nullptr);
+  copy_row.enabled_set(copy_id != nullptr);
   copy_row.op("UI_OT_paint_slot_copy", copy_label, ICON_COPYDOWN);
 
   /* The paste entry only shows while something compatible is on the clipboard, the way the
@@ -499,7 +605,7 @@ bool paint_slot_context_menu_add(bContext *C, const ui::Button &but, ui::Layout 
    * Asked of the button's own target, not of the context: the menu must not depend on the caller
    * having published the button's store before this call. */
   if (paint_slot_paste_possible(C, target)) {
-    layout.op("UI_OT_paint_slot_paste", paste_label, ICON_PASTEDOWN);
+    layout.op("UI_OT_paint_slot_paste", paint_slot_paste_label(C, target), ICON_PASTEDOWN);
   }
   return true;
 }
@@ -510,7 +616,8 @@ void UI_OT_paint_slot_copy(wmOperatorType *ot)
 {
   ot->name = "Copy Paint Slot";
   ot->idname = "UI_OT_paint_slot_copy";
-  ot->description = "Copy the image or material assigned to this slot, to paste into another one";
+  ot->description = "Copy the image, material or texture assigned to this slot, to paste into "
+                    "another one";
 
   ot->poll = paint_slot_copy_poll;
   ot->exec = paint_slot_copy_exec;
@@ -522,7 +629,7 @@ void UI_OT_paint_slot_paste(wmOperatorType *ot)
 {
   ot->name = "Paste Paint Slot";
   ot->idname = "UI_OT_paint_slot_paste";
-  ot->description = "Assign the copied image or material to this slot";
+  ot->description = "Assign the copied image, material or texture to this slot";
 
   ot->poll = paint_slot_paste_poll;
   ot->exec = paint_slot_paste_exec;

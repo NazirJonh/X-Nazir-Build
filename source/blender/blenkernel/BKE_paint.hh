@@ -1461,8 +1461,8 @@ struct MaterialPaintChannelInfo {
   bool bake_float;
   /**
    * True when the channel can be painted into a Stack Layers material's own channel map even
-   * though it has no Principled image backend (#supports_image_paint clear). Height is the one
-   * such channel: a layered material's row owns its maps, so a stroke can write a Height map the
+   * though it has no Principled image backend (#supports_image_paint clear). Height and AO are the
+   * two such channels: a layered material's row owns their maps, so a stroke can write a map the
    * Principled graph has no socket for.
    *
    * A capability of the layered (stack) canvas alone. Callers that resolve an actual stroke target

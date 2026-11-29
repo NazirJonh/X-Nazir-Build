@@ -3913,8 +3913,9 @@ int BKE_paint_face_set_find_by_custom_color(const Mesh *mesh, const float color[
  */
 /* Fields in order: channel, ui_name, attribute_name, socket_name, value_min, value_max, is_color,
  * supports_vertex_paint, supports_image_paint, slot_type, bake_float, supports_layer_paint (the
- * last three defaulted, set only for Height), stored_bias, stored_scale (identity by default,
- * Height alone offsets and halves its relief on storage). */
+ * last three defaulted; bake_float set for the factors, supports_layer_paint for Height and AO),
+ * stored_bias, stored_scale (identity by default, Height alone offsets and halves its relief on
+ * storage). */
 static constexpr MaterialPaintChannelInfo material_paint_channels[] = {
     {PAINT_MATERIAL_CHANNEL_BASE_COLOR,
      "Base Color",
@@ -4040,6 +4041,11 @@ static constexpr MaterialPaintChannelInfo material_paint_channels[] = {
      true,
      false,
      NODE_TEX_IMAGE_SLOT_NONE,
+     /* A smooth occlusion ramp in bytes reads as bands on the shading, the same way Metallic's
+      * does. */
+     true,
+     /* No Principled socket, but a layered material's row owns its own AO map, so a stroke can
+      * paint it there (same as Height). */
      true},
     /* Emission is a color channel; is_color routes it through the generic color-attribute path. */
     {PAINT_MATERIAL_CHANNEL_EMISSION,
@@ -4267,8 +4273,8 @@ bool BKE_paint_material_channel_writes_to_target(const BrushMaterialPaint &brush
   const MaterialPaintChannelInfo &info = BKE_paint_material_channel_info(channel);
   if (mode_settings.canvas_source == PAINT_CANVAS_SOURCE_MATERIAL) {
     /* The Material (image) canvas. A layered material's row owns its channel maps, so
-     * #supports_layer_paint (Height) counts here even without a Principled backend. This asks only
-     * what the canvas can store; whether a target actually exists is decided where the stroke
+     * #supports_layer_paint (Height, AO) counts here even without a Principled backend. This asks
+     * only what the canvas can store; whether a target actually exists is decided where the stroke
      * gathers its images, which honours #supports_layer_paint only for a layered material. */
     return info.stores_image();
   }
@@ -4291,9 +4297,9 @@ uint32_t BKE_paint_shape_target_channels(const Paint &paint,
   uint32_t mask = 0;
   for (const MaterialPaintChannelInfo &info : BKE_paint_material_channels()) {
     /* Image maps also carry the channels a layered material paints without a Principled backend
-     * (#supports_layer_paint, Height). The mask only names the channels a shape may write; whether
-     * a target exists is decided when the shape gathers its maps, which honours the flag only for
-     * a layered material. Vertex attributes keep the per-vertex set alone. */
+     * (#supports_layer_paint, Height and AO). The mask only names the channels a shape may write;
+     * whether a target exists is decided when the shape gathers its maps, which honours the flag
+     * only for a layered material. Vertex attributes keep the per-vertex set alone. */
     const bool supported = (kind == eShapeTargetKind::ImageMaps) ?
                                info.stores_image() :
                                                                    info.supports_vertex_paint;
@@ -5706,8 +5712,8 @@ static Vector<PaintMaterialImageTarget> paint_material_image_targets_get_for_mas
   for (const MaterialPaintChannelInfo &info : BKE_paint_material_channels()) {
     if (!info.supports_image_paint) {
       /* No Principled image backend for this channel. A layered material's row owns its maps, so a
-       * channel declared #supports_layer_paint (Height) resolves through the layer target below; a
-       * plain material has no map for it at all, so it is skipped here. */
+       * channel declared #supports_layer_paint (Height, AO) resolves through the layer target
+       * below; a plain material has no map for it at all, so it is skipped here. */
       if (!info.supports_layer_paint || BKE_paint_layers_active_material_get(&ob) == nullptr) {
         continue;
       }

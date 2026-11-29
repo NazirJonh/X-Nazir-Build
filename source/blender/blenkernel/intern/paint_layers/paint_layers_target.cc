@@ -1552,8 +1552,9 @@ static bool corrections_bake_channels(Material &ma,
 {
   r_channels.clear();
   for (const MaterialPaintChannelInfo &info : BKE_paint_material_channels()) {
-    /* A correction can lay Height, which a layered material holds as a float map with no Principled
-     * backend (#supports_layer_paint); leaving it out would drop Height corrections silently. */
+    /* A correction can lay Height or AO, which a layered material holds as row maps with no
+     * Principled backend (#supports_layer_paint); leaving them out would drop those corrections
+     * silently. */
     if (!info.stores_image()) {
       continue;
     }

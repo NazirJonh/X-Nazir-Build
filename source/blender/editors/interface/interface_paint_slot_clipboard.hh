@@ -59,9 +59,10 @@ enum class PaintSlotOwner {
 struct PaintSlotTarget {
   PointerRNA ptr = {};
   PropertyRNA *prop = nullptr;
-  /** The ID type the property takes: #ID_IM or #ID_MA. */
+  /** The ID type the property takes: #ID_IM, #ID_MA or #ID_TE (a texture slot). */
   short idcode = 0;
-  /** The owner of the slot's property, set for #ID_MA only: an image slot has no such split. */
+  /** The owner of the slot's property, set for #ID_MA only: an image or texture slot has no such
+   * split. */
   std::optional<PaintSlotOwner> owner;
 };
 
@@ -87,8 +88,8 @@ bool paint_slot_material_acceptable(const PaintSlotTarget &target,
 
 /**
  * The paint slot \a but draws, when it draws one: a specialized image/material browser's control,
- * or an assigned slot's own button. False for every other button, including a brush texture slot
- * (that one carries a texture, not a paint slot assignment).
+ * an assigned slot's own button, or a brush texture slot (the Mask slot: its image is copied when
+ * it is an image texture, the texture itself otherwise). False for every other button.
  */
 bool paint_slot_button_target_get(const ui::Button &but, PaintSlotTarget *r_target);
 
@@ -127,10 +128,11 @@ bool paint_slot_assign_material_to_brush(bContext &C, const Material &ma);
  * \{ */
 
 /**
- * The "Copy Image"/"Paste Image" (and their Material twins) entries of a paint slot's button
- * context menu: the assigned data-block travels to another slot of the same kind through the
- * shared paint-slot clipboard. Adds the entries when \a but is a paint-slot button and returns
- * true then; leaves the menu untouched otherwise.
+ * The "Copy Image"/"Paste Image" (and their Material and Texture twins) entries of a paint slot's
+ * button context menu: the assigned data-block travels to another slot of a compatible kind
+ * through the shared paint-slot clipboard. A texture slot copies its image when it has one, so the
+ * image can also land in an image slot; a procedural texture copies itself. Adds the entries when
+ * \a but is a paint-slot button and returns true then; leaves the menu untouched otherwise.
  */
 bool paint_slot_context_menu_add(bContext *C, const ui::Button &but, ui::Layout &layout);
 

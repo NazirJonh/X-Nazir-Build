@@ -9037,7 +9037,7 @@ class VIEW3D_PT_overlay_sculpt_general(Panel):
         if is_paint_brush:
             paint_mode = context.tool_settings.paint_mode
             if paint_mode.canvas_source == 'MATERIAL':
-                is_pbr_paint = material_paint_has_any_map(context.active_object)
+                is_pbr_paint = material_paint_has_any_map(paint_mode, context.active_object)
             elif paint_mode.canvas_source == 'IMAGE':
                 is_pbr_paint = paint_mode.canvas_image is not None
 

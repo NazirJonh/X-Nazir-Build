@@ -663,7 +663,8 @@ class SelectPaintSlotHelper:
                     )
 
                 if canvas_source == 'MATERIAL':
-                    have_image = material_paint_has_any_map(ob)
+                    have_image = material_paint_has_any_map(
+                        context.tool_settings.paint_mode, ob)
 
                 draw_material_paint_channels(
                     context,

@@ -1097,13 +1097,15 @@ static void rna_PaintModeSettings_paint_channel_info(PaintModeSettings * /*setti
                                                      const int channel,
                                                      bool *r_is_color,
                                                      bool *r_supports_vertex_paint,
-                                                     bool *r_supports_image_paint)
+                                                     bool *r_supports_image_paint,
+                                                     bool *r_supports_layer_paint)
 {
   const MaterialPaintChannelInfo &info = BKE_paint_material_channel_info(
       static_cast<eMaterialPaintChannel>(channel));
   *r_is_color = info.is_color;
   *r_supports_vertex_paint = info.supports_vertex_paint;
   *r_supports_image_paint = info.supports_image_paint;
+  *r_supports_layer_paint = info.supports_layer_paint;
 }
 
 static std::optional<std::string> rna_UvSculpt_path(const PointerRNA * /*ptr*/)
@@ -3956,7 +3958,7 @@ static void rna_def_paint_mode(BlenderRNA *brna)
   RNA_def_function_ui_description(
       func,
       "Static facts of a material paint channel, from the descriptor table "
-      "(is_color, supports_vertex_paint, supports_image_paint)");
+      "(is_color, supports_vertex_paint, supports_image_paint, supports_layer_paint)");
   PropertyRNA *parm = RNA_def_enum(func,
                                    "channel",
                                    rna_enum_material_paint_channel_items,
@@ -3978,6 +3980,12 @@ static void rna_def_paint_mode(BlenderRNA *brna)
                          false,
                          "Supports Image Paint",
                          "The channel has a Principled socket or row map an image can paint");
+  RNA_def_function_output(func, parm);
+  parm = RNA_def_boolean(func,
+                         "supports_layer_paint",
+                         false,
+                         "Supports Layer Paint",
+                         "A layered material's row owns the channel's map");
   RNA_def_function_output(func, parm);
 }
 

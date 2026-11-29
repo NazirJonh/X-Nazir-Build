@@ -1208,17 +1208,48 @@ TEST_F(PaintMaterialChannelTest, height_writes_to_the_material_canvas_through_a_
       brush_paint, mode_settings, visible_channels, PAINT_MATERIAL_CHANNEL_HEIGHT));
 }
 
-TEST_F(PaintMaterialChannelTest, height_is_a_layer_paint_channel)
+TEST_F(PaintMaterialChannelTest, ao_writes_to_the_material_canvas_through_a_layer_paint)
+{
+  PaintModeSettings mode_settings{};
+  const int visible_channels = paint_material_channel_test_default_visibility();
+  BrushMaterialPaint brush_paint{};
+  brush_paint.channels[PAINT_MATERIAL_CHANNEL_AO].use = 1;
+
+  mode_settings.canvas_source = PAINT_CANVAS_SOURCE_MATERIAL;
+  EXPECT_TRUE(BKE_paint_material_channel_is_enabled(
+      brush_paint, mode_settings, visible_channels, PAINT_MATERIAL_CHANNEL_AO))
+      << "visibility/use still describe the channel";
+  /* The Material (image) canvas can store AO the same way it stores Height: a layered row owns the
+   * map, so the canvas gate is open although no Principled socket resolves one. Which material
+   * actually has such a row is decided when the stroke resolves its targets. */
+  EXPECT_TRUE(BKE_paint_material_channel_writes_to_target(
+      brush_paint, mode_settings, visible_channels, PAINT_MATERIAL_CHANNEL_AO));
+
+  /* Unlike Height, AO has a per-vertex attribute, so the vertex canvas takes it too. */
+  mode_settings.canvas_source = PAINT_CANVAS_SOURCE_MATERIAL_PAINT;
+  EXPECT_TRUE(BKE_paint_material_channel_writes_to_target(
+      brush_paint, mode_settings, visible_channels, PAINT_MATERIAL_CHANNEL_AO));
+}
+
+TEST_F(PaintMaterialChannelTest, layer_paint_channels_are_height_and_ao)
 {
   const MaterialPaintChannelInfo &height = BKE_paint_material_channel_info(
       PAINT_MATERIAL_CHANNEL_HEIGHT);
   EXPECT_FALSE(height.supports_image_paint);
   EXPECT_FALSE(height.supports_vertex_paint);
   EXPECT_TRUE(height.supports_layer_paint);
+  EXPECT_TRUE(height.stores_image());
 
-  /* Height is the only channel a layered material may paint without a Principled backend. */
+  const MaterialPaintChannelInfo &ao = BKE_paint_material_channel_info(PAINT_MATERIAL_CHANNEL_AO);
+  EXPECT_FALSE(ao.supports_image_paint);
+  EXPECT_TRUE(ao.supports_vertex_paint);
+  EXPECT_TRUE(ao.supports_layer_paint);
+  EXPECT_TRUE(ao.stores_image());
+
+  /* Height and AO are the only channels a layered material may paint without a Principled
+   * backend. */
   for (const MaterialPaintChannelInfo &info : BKE_paint_material_channels()) {
-    if (info.channel == PAINT_MATERIAL_CHANNEL_HEIGHT) {
+    if (ELEM(info.channel, PAINT_MATERIAL_CHANNEL_HEIGHT, PAINT_MATERIAL_CHANNEL_AO)) {
       continue;
     }
     EXPECT_FALSE(info.supports_layer_paint) << info.ui_name;

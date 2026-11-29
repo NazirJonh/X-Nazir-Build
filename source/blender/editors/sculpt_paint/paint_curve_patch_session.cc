@@ -1778,6 +1778,16 @@ const ed::sculpt_paint::CurvePatchSession *ED_curve_patch_session_get(const Obje
   return ss != nullptr ? ss->curve_patch_session : nullptr;
 }
 
+bool ED_curve_patch_session_is_alive(const Object &ob,
+                                     const ed::sculpt_paint::CurvePatchSession *session)
+{
+  /* The session lives on the object's SculptSession and is destroyed with the modal edit it was
+   * handed out for, while a Python reference to it outlives both. Pointer identity against the
+   * session currently published on the object is the liveness test: no session on \a ob, or a new
+   * one replacing the old, both read as dead. The stale pointer is never dereferenced here. */
+  return session != nullptr && ED_curve_patch_session_get(ob) == session;
+}
+
 /* Every accessor below reports the ACTIVE patch, which is what a script asking "the running Curve
  * Patch" means: the one the modal editor is acting on. Null when the session is half-built and has
  * no active patch yet. */
@@ -2023,11 +2033,12 @@ void ED_curve_patch_overlay_data_get_stack(const Object *ob,
 /** \} */
 
 /* -------------------------------------------------------------------- */
-/** \name Public Mutable Access for Transform
+/** \name Public Mutable Access for Transform and RNA
  *
  * Lets `editors/transform` (`transform_convert_curve_patch.cc`) drag a live Curve Patch's active
- * point via `transform.translate/rotate/resize`, without depending on this module's private
- * header the way the modal editor itself does.
+ * point via `transform.translate/rotate/resize`, and the RNA `CurvePatchSession.point_*` methods
+ * mutate the patch from a script, without depending on this module's private header the way the
+ * modal editor itself does.
  * \{ */
 
 static ed::sculpt_paint::CurvePatchSession *mutable_session_from_object(Object &ob)
@@ -2106,6 +2117,222 @@ bool ED_curve_patch_session_active_point_handle_set(Object &ob,
   paintcurve_geom_co(item->control_curve, patch.doc.active_point, handle_index) = float3(
       co[0], co[1], co[2]);
   item->control_curve.tag_positions_changed();
+  return true;
+}
+
+/** The session + active patch gate every point mutation below shares. */
+static ed::sculpt_paint::CurvePatchSession *session_with_active_item(Object &ob)
+{
+  ed::sculpt_paint::CurvePatchSession *patch = mutable_session_from_object(ob);
+  if (patch == nullptr || !patch->has_active_item()) {
+    return nullptr;
+  }
+  return patch;
+}
+
+/** The write the single-point and the batch point_set share: move one point of the session's
+ * active patch, position plus stamp-size radius (the paint-curve convention, 1.0 = full brush
+ * size). No undo push, no re-stamp -- the callers apply both through their flags. False when \a
+ * index names no point. */
+static bool curve_patch_session_point_write(ed::sculpt_paint::CurvePatchSession &patch,
+                                            const int index,
+                                            const float position[3],
+                                            const float radius)
+{
+  bke::CurvesGeometry &geom = patch.active_item().control_curve;
+  if (index < 0 || index >= geom.points_num()) {
+    return false;
+  }
+  /* The pivot write is what a live G-move does (#ED_curve_patch_session_active_point_handle_set
+   * with handle 1): the handles stay where they are, so the curve reshapes through the point. */
+  paintcurve_geom_co(geom, index, 1) = float3(position[0], position[1], position[2]);
+  /* The paint-curve radius materializer, so a single-point edit on a curve without a `radius`
+   * attribute does not silently turn every OTHER point into the hair-curve 0.01 default. */
+  paintcurve_geom_radius_for_write(geom)[index] = max_ff(radius, 0.0f);
+  geom.tag_positions_changed();
+  return true;
+}
+
+/** The tail every point mutation below shares. The RNA layer owns both decisions -- it passes its
+ * `record_undo` / `restamp` arguments straight through -- so the flags say whether the edit
+ * becomes a session undo step and whether the live patch is re-stamped now; the viewport notifier
+ * stays the RNA wrapper's own. */
+static void curve_patch_session_after_mutation(bContext &C,
+                                               ed::sculpt_paint::CurvePatchSession &patch,
+                                               const bool restamp,
+                                               const bool record_undo)
+{
+  if (record_undo) {
+    ed::sculpt_paint::curve_patch_undo_push(patch);
+  }
+  if (restamp) {
+    ed::sculpt_paint::curve_patch_restore_and_restamp(C, patch);
+  }
+}
+
+bool ED_curve_patch_session_point_set(bContext &C,
+                                      Object &ob,
+                                      const int index,
+                                      const float position[3],
+                                      const float radius,
+                                      const bool restamp,
+                                      const bool record_undo)
+{
+  ed::sculpt_paint::CurvePatchSession *patch = session_with_active_item(ob);
+  if (patch == nullptr) {
+    return false;
+  }
+  if (!curve_patch_session_point_write(*patch, index, position, radius)) {
+    return false;
+  }
+  curve_patch_session_after_mutation(C, *patch, restamp, record_undo);
+  return true;
+}
+
+int ED_curve_patch_session_point_insert(bContext &C,
+                                        Object &ob,
+                                        const int index,
+                                        const float position[3],
+                                        const float radius,
+                                        const bool restamp,
+                                        const bool record_undo)
+{
+  ed::sculpt_paint::CurvePatchSession *patch = session_with_active_item(ob);
+  if (patch == nullptr) {
+    return -1;
+  }
+  bke::CurvesGeometry &geom = patch->active_item().control_curve;
+  if (!paintcurve_geometry_is_valid(geom)) {
+    return -1;
+  }
+  /* Out of range appends. Resolve the insert position before the call so the document's point
+   * cursors can follow the shift it makes. */
+  const int old_total = geom.points_num();
+  const int insert_index = (index < 0 || index >= old_total) ? old_total : index;
+  /* The owner spline uses the half-open ranges #paintcurve_curve_of_point_from_geometry answers
+   * with: a boundary index belongs to the later spline, one past the last point appends to the
+   * last spline. */
+  int owner_curve = geom.curves_num() - 1;
+  const OffsetIndices<int> points_by_curve = geom.points_by_curve();
+  for (const int ci : geom.curves_range()) {
+    if (insert_index < points_by_curve[ci].one_after_last()) {
+      owner_curve = ci;
+      break;
+    }
+  }
+
+  /* The geometry mutation itself is the shared insert primitive; only the owner resolution above
+   * and the document-cursor sync below are this layer's own. The stable stamp seed follows
+   * `restamp`: a caller applying many mutations with restamp disabled materializes it once up
+   * front instead. */
+  PaintCurvePointInsertParams params;
+  params.owner_curve = owner_curve;
+  params.global_index = insert_index;
+  params.position = float3(position);
+  params.radius = max_ff(radius, 0.0f);
+  /* The junction rule and the stamp interpolation are spline-local: a point inserted at the start
+   * of a spline has no PREVIOUS neighbor (the previous spline's last point is not adjacent to it),
+   * and one appended at the end has no next one. Passing flat-storage neighbors here would let a
+   * prepend re-type the previous spline's last handle and inherit its stamp values across the
+   * gap. */
+  const IndexRange owner_range = points_by_curve[owner_curve];
+  const bool at_owner_start = insert_index == owner_range.start();
+  const bool at_owner_end = insert_index == owner_range.one_after_last();
+  params.prev_point_index = at_owner_start ? -1 : insert_index - 1;
+  params.next_point_index = at_owner_end ? -1 : insert_index;
+  params.prev_junction = at_owner_start ? PaintCurveJunctionMode::None :
+                                          PaintCurveJunctionMode::AlignedOrFree;
+  params.next_junction = at_owner_end ? PaintCurveJunctionMode::None :
+                                        PaintCurveJunctionMode::AlignedOrFree;
+  params.stamp_seed_ensure = restamp;
+  const int placed_index = paintcurve_geometry_insert_point_at(geom, params);
+  if (placed_index < 0) {
+    return -1;
+  }
+
+  /* The insertion shifted every point from the insert position up: a cursor at or past it names
+   * the moved point now. When no point was active, the newly inserted one becomes the active
+   * point -- the lead decision for this path, matching the modal's "the fresh point is the one
+   * you keep editing" semantics. The texture-pick cursor only follows the shift: -1 means
+   * "nothing targeted", and aiming the browse flow at the new point is not an insert's decision
+   * to make (its flow re-validates the pick against the point count anyway). */
+  if (patch->doc.active_point < 0) {
+    patch->doc.active_point = insert_index;
+  }
+  else if (patch->doc.active_point >= insert_index) {
+    patch->doc.active_point++;
+  }
+  if (patch->doc.texture_pick_point >= insert_index) {
+    patch->doc.texture_pick_point++;
+  }
+  curve_patch_session_after_mutation(C, *patch, restamp, record_undo);
+  return placed_index;
+}
+
+bool ED_curve_patch_session_point_remove(bContext &C,
+                                         Object &ob,
+                                         const int index,
+                                         const bool restamp,
+                                         const bool record_undo)
+{
+  ed::sculpt_paint::CurvePatchSession *patch = session_with_active_item(ob);
+  if (patch == nullptr) {
+    return false;
+  }
+  bke::CurvesGeometry &geom = patch->active_item().control_curve;
+  if (index < 0 || index >= geom.points_num()) {
+    return false;
+  }
+  /* Two points is the floor whether the curve is open or closed -- the same refusal the modal's
+   * delete action gives. */
+  if (geom.points_num() - 1 < 2) {
+    return false;
+  }
+  IndexMaskMemory memory;
+  const IndexMask delete_mask = IndexMask::from_indices<int>(Span<int>(&index, 1), memory);
+  /* The stable stamp seed follows `restamp`, the same gate the insert path uses.
+   * #paintcurve_geometry_remove_points already runs the handle recompute and topology tag
+   * (#paintcurve_geometry_after_remove_points) as its post-removal fixup. */
+  paintcurve_geometry_remove_points(geom, delete_mask, restamp);
+  /* The removed index names nothing, and the selection bits moved with the shift: clear both,
+   * the same way the delete action's `host.active_point_set(-1, 0)` does. */
+  patch->doc.active_point = -1;
+  paintcurve_geom_set_all_selection(geom, 0);
+  curve_patch_session_after_mutation(C, *patch, restamp, record_undo);
+  return true;
+}
+
+bool ED_curve_patch_session_points_set(bContext &C,
+                                       Object &ob,
+                                       const Span<float3> positions,
+                                       const Span<float> radii,
+                                       const bool restamp,
+                                       const bool record_undo)
+{
+  ed::sculpt_paint::CurvePatchSession *patch = session_with_active_item(ob);
+  if (patch == nullptr) {
+    return false;
+  }
+  bke::CurvesGeometry &geom = patch->active_item().control_curve;
+  /* The batch writes EXISTING points, one entry per point of the active patch, so the count has
+   * to match exactly. `radii` follows #BKE_paint_curve_points_set: empty means every point
+   * gets 1.0, otherwise it runs parallel to `positions`. */
+  if (positions.is_empty() || positions.size() != geom.points_num()) {
+    return false;
+  }
+  if (!radii.is_empty() && radii.size() != positions.size()) {
+    return false;
+  }
+  /* The single-point write in a loop with both flags deferred: every point is written first, then
+   * ONE undo step and ONE re-stamp cover the whole batch. */
+  for (const int i : positions.index_range()) {
+    const float radius = radii.is_empty() ? PAINT_CURVE_RADIUS_DEFAULT : radii[i];
+    const float co[3] = {positions[i].x, positions[i].y, positions[i].z};
+    if (!curve_patch_session_point_write(*patch, i, co, radius)) {
+      return false;
+    }
+  }
+  curve_patch_session_after_mutation(C, *patch, restamp, record_undo);
   return true;
 }
 

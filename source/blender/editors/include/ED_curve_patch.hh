@@ -96,6 +96,15 @@ CurvePatchLayerRestampStatus ED_curve_patch_layer_row_restamp(Main &bmain,
 const ed::sculpt_paint::CurvePatchSession *ED_curve_patch_session_get(const Object &ob);
 
 /**
+ * Whether `session` still names the session published on `ob`. A Python reference to a session
+ * outlives the modal edit it was handed out for -- the session is destroyed with it -- so the
+ * stale pointer must never be dereferenced. Pointer identity against the currently published
+ * session is the liveness test: no session on `ob`, or a replaced one, both read as dead.
+ */
+bool ED_curve_patch_session_is_alive(const Object &ob,
+                                     const ed::sculpt_paint::CurvePatchSession *session);
+
+/**
  * Whether a live Curve Patch session edits the Curve Patch effect row identified by
  * \a row_marker on \a ma: the 3D Sculpt session of any object (the row the session was entered
  * from), or the Image Editor's 2D session entered from the same row. Row-level editing (the
@@ -252,8 +261,20 @@ void ED_curve_patch_overlay_data_get_stack(const Object *ob,
                                            const Depsgraph *depsgraph,
                                            CurvePatchOverlayData &r_data);
 
-/* Mutable point access for the Transform system (`transform_convert_curve_patch.cc`). Every
- * function tolerates "no session"/"no valid active point" by returning false or doing nothing. */
+/* Mutable point access for the Transform system (`transform_convert_curve_patch.cc`) and for the
+ * RNA `CurvePatchSession.point_*` methods. Every function tolerates "no session"/"no valid active
+ * point" by returning false, -1 or doing nothing.
+ *
+ * WHO does undo and re-stamp: the handle-write pair below does NEITHER (the transform calls
+ * #ED_curve_patch_session_restamp and #ED_curve_patch_session_undo_push once per step itself).
+ * The point_set/point_insert/point_remove mutations carry both, driven by the caller's flags --
+ * the RNA layer owns the decisions and passes its `record_undo` / `restamp` arguments straight
+ * through: `record_undo` (default true) pushes the session undo step, `restamp` (default true)
+ * re-stamps the live patch so the change reaches the surface, and the viewport notifier stays the
+ * RNA wrapper's own. `restamp == true` needs a context (it evaluates the depsgraph); a caller
+ * without one passes false and re-stamps later through #ED_curve_patch_session_restamp. With
+ * restamp disabled the stable stamp seed is also not re-materialized per mutation, so a caller
+ * applying many topology edits materializes it once up front (the first enabled edit does it). */
 
 /** Object-space position of the active point's `handle_index` (0 = left handle, 1 = pivot,
  * 2 = right handle). */
@@ -263,6 +284,62 @@ bool ED_curve_patch_session_active_point_handle_get(Object &ob, int handle_index
 bool ED_curve_patch_session_active_point_handle_set(Object &ob,
                                                     int handle_index,
                                                     const float co[3]);
+/**
+ * Move one control point of the ACTIVE patch: write its object-space position and stamp-size
+ * radius (the paint-curve convention, 1.0 = full brush size, values below zero read as zero).
+ * Returns false when no live session runs on \a ob, the session has no active patch yet, or \a
+ * index names no point. Undo and re-stamp follow the flags -- see the block comment above.
+ */
+bool ED_curve_patch_session_point_set(bContext &C,
+                                      Object &ob,
+                                      int index,
+                                      const float position[3],
+                                      float radius,
+                                      bool restamp = true,
+                                      bool record_undo = true);
+/**
+ * Insert a control point at \a index with the given object-space position and stamp-size radius;
+ * an index below zero or past the last point APPENDS instead, like Ctrl+RMB away from the curve.
+ * Also syncs the session's point cursors with the shift the insertion makes: an active point at
+ * or past the insert index moves with its point, and when none was active the inserted point
+ * becomes the active point (the texture-pick cursor only follows the shift, it is never aimed at
+ * the new point). Returns the GLOBAL index the point was placed at, or -1 when no live session
+ * runs on \a ob or its active patch has no curve yet. Undo and re-stamp follow the flags -- see
+ * the block comment above.
+ */
+int ED_curve_patch_session_point_insert(bContext &C,
+                                        Object &ob,
+                                        int index,
+                                        const float position[3],
+                                        float radius,
+                                        bool restamp = true,
+                                        bool record_undo = true);
+/**
+ * Remove the control point at \a index. The curve keeps at least two points -- a removal below
+ * that floor returns false, the same refusal the modal's delete action gives. Also clears the
+ * session's active point, which the removal would otherwise leave naming a different point.
+ * Returns false when no live session runs on \a ob or \a index names no point. Undo and re-stamp
+ * follow the flags -- see the block comment above.
+ */
+bool ED_curve_patch_session_point_remove(bContext &C,
+                                         Object &ob,
+                                         int index,
+                                         bool restamp = true,
+                                         bool record_undo = true);
+/**
+ * Batch write of EVERY control point of the ACTIVE patch: one position per point (in the patch's
+ * own storage order) and one radius per point, then ONE undo step and ONE re-stamp for the whole
+ * batch instead of one per point. `radii` follows #BKE_paint_curve_points_set: empty means
+ * every point gets 1.0, otherwise it runs parallel to `positions` and its length has to match.
+ * Returns false when no live session runs on \a ob, the session has no active patch yet, or the
+ * counts do not match the patch's point count. Undo and re-stamp follow the flags.
+ */
+bool ED_curve_patch_session_points_set(bContext &C,
+                                       Object &ob,
+                                       Span<float3> positions,
+                                       Span<float> radii,
+                                       bool restamp = true,
+                                       bool record_undo = true);
 /** Re-tessellate and re-stamp after one or more handle writes, so a live transform's
  * `recalc_data` sees the change immediately -- mirrors the modal editor's own
  * `curve_patch_restore_and_restamp()`. */

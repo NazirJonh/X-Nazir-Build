@@ -364,12 +364,33 @@ static void rna_Object_internal_update(Main * /*bmain*/, Scene * /*scene*/, Poin
   DEG_id_tag_update(ptr->owner_id, ID_RECALC_TRANSFORM);
 }
 
-/* Live Curve Patch session. Read-only throughout: this is running modal state, not object data.
- * `ptr->data` is `ed::sculpt_paint::CurvePatchSession *` -- see `ED_curve_patch.hh`. */
+/* Live Curve Patch session. Running modal state, not object data: the read-back properties are
+ * read-only, while the point_set/point_insert/point_remove/points_set methods mutate the ACTIVE
+ * patch. `ptr->data` is `ed::sculpt_paint::CurvePatchSession *` -- see `ED_curve_patch.hh`.
+ *
+ * Liveness: a Python reference outlives the modal edit it was handed out for, and the session is
+ * destroyed with it, so the held pointer dangles. EVERY callback of this struct resolves through
+ * #rna_curve_patch_session_is_live before dereferencing, and answers the value a null session
+ * reads when it fails -- no corruption from a stale pointer. The Width/Opacity callbacks are the
+ * exception ON PURPOSE: #CurvePatchLayerLook registers the same functions with the OBJECT in
+ * `ptr->data`, where a session liveness test would be meaningless. */
 
 static const ed::sculpt_paint::CurvePatchSession *rna_curve_patch_session_from_ptr(PointerRNA *ptr)
 {
   return static_cast<const ed::sculpt_paint::CurvePatchSession *>(ptr->data);
+}
+
+/** True when `ptr->data` still names the session published on its owning object. Pointer identity
+ * against the currently published session is the liveness test
+ * (#ED_curve_patch_session_is_alive). */
+static bool rna_curve_patch_session_is_live(PointerRNA *ptr)
+{
+  ID *id = ptr->owner_id;
+  if (id == nullptr || GS(id->name) != ID_OB) {
+    return false;
+  }
+  Object &ob = *reinterpret_cast<Object *>(id);
+  return ED_curve_patch_session_is_alive(ob, rna_curve_patch_session_from_ptr(ptr));
 }
 
 static PointerRNA rna_Object_curve_patch_session_get(PointerRNA *ptr)
@@ -403,7 +424,8 @@ static bool rna_Object_paint_shape_transform_active_get(PointerRNA *ptr)
   return ED_paint_shape_transform_is_active(*ob);
 }
 
-/** True when the live session's active shape can show the Transform cage (a parametric shape without an analytic SDF). */
+/** True when the live session's active shape can show the Transform cage (a parametric shape
+ * without an analytic SDF). */
 static bool rna_Object_paint_shape_transform_available_get(PointerRNA *ptr)
 {
   Object *ob = reinterpret_cast<Object *>(ptr->owner_id);
@@ -431,21 +453,33 @@ static bool rna_Object_paint_shape_handles_available_get(PointerRNA *ptr)
 
 static int rna_CurvePatchSession_point_count_get(PointerRNA *ptr)
 {
+  if (!rna_curve_patch_session_is_live(ptr)) {
+    return 0;
+  }
   return ED_curve_patch_session_point_num(rna_curve_patch_session_from_ptr(ptr));
 }
 
 static int rna_CurvePatchSession_active_point_get(PointerRNA *ptr)
 {
+  if (!rna_curve_patch_session_is_live(ptr)) {
+    return -1;
+  }
   return ED_curve_patch_session_active_point(rna_curve_patch_session_from_ptr(ptr));
 }
 
 static bool rna_CurvePatchSession_is_cyclic_get(PointerRNA *ptr)
 {
+  if (!rna_curve_patch_session_is_live(ptr)) {
+    return false;
+  }
   return ED_curve_patch_session_is_cyclic(rna_curve_patch_session_from_ptr(ptr));
 }
 
 static float rna_CurvePatchSession_radius_get(PointerRNA *ptr)
 {
+  if (!rna_curve_patch_session_is_live(ptr)) {
+    return 0.0f;
+  }
   return ED_curve_patch_session_radius(rna_curve_patch_session_from_ptr(ptr));
 }
 
@@ -461,19 +495,25 @@ static Object *rna_curve_patch_session_object(PointerRNA *ptr)
 
 static float rna_CurvePatchSession_active_point_opacity_get(PointerRNA *ptr)
 {
+  if (!rna_curve_patch_session_is_live(ptr)) {
+    return 1.0f;
+  }
   return ED_curve_patch_session_active_point_opacity(rna_curve_patch_session_from_ptr(ptr));
 }
 
 static void rna_CurvePatchSession_active_point_opacity_set(PointerRNA *ptr, float value)
 {
   Object *ob = rna_curve_patch_session_object(ptr);
-  if (ob != nullptr) {
+  if (ob != nullptr && rna_curve_patch_session_is_live(ptr)) {
     ED_curve_patch_session_active_point_opacity_set(*ob, value);
   }
 }
 
 static float rna_CurvePatchSession_active_point_opacity_falloff_get(PointerRNA *ptr)
 {
+  if (!rna_curve_patch_session_is_live(ptr)) {
+    return 1.0f;
+  }
   return ED_curve_patch_session_active_point_opacity_falloff(
       rna_curve_patch_session_from_ptr(ptr));
 }
@@ -481,7 +521,7 @@ static float rna_CurvePatchSession_active_point_opacity_falloff_get(PointerRNA *
 static void rna_CurvePatchSession_active_point_opacity_falloff_set(PointerRNA *ptr, float value)
 {
   Object *ob = rna_curve_patch_session_object(ptr);
-  if (ob != nullptr) {
+  if (ob != nullptr && rna_curve_patch_session_is_live(ptr)) {
     ED_curve_patch_session_active_point_opacity_falloff_set(*ob, value);
   }
 }
@@ -520,12 +560,173 @@ static void rna_CurvePatchSession_curve_opacity_set(PointerRNA *ptr, float value
 static void rna_CurvePatchSession_look_update(bContext *C, PointerRNA *ptr)
 {
   Object *ob = rna_curve_patch_session_object(ptr);
-  if (ob == nullptr) {
+  if (ob == nullptr || !rna_curve_patch_session_is_live(ptr)) {
     return;
   }
   /* The panel is not the viewport: the modal does not see this edit and would not re-stamp it. */
   ED_curve_patch_session_restamp(*C, *ob);
   WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, ob);
+}
+
+/* Live point mutation of the ACTIVE patch. A function has no update callback, so each wrapper
+ * runs the same tail the writable look properties do through their update callback above: notify
+ * the viewports. The re-stamp and the session undo step are the ED_ call's own now, driven by the
+ * wrapper's `restamp` / `record_undo` arguments (one per call, the way the modal records one per
+ * discrete edit), and every wrapper reports a refusal instead of failing silently -- Python turns
+ * the report into a RuntimeError. */
+
+/** The gate every mutating point method shares: a dead or missing session is refused with the
+ * same report, since a stale pointer names freed memory and must not be dereferenced. */
+static Object *rna_curve_patch_session_mutation_gate(PointerRNA *ptr, ReportList *reports)
+{
+  Object *ob = rna_curve_patch_session_object(ptr);
+  if (ob == nullptr || !rna_curve_patch_session_is_live(ptr)) {
+    BKE_report(reports, RPT_ERROR, "Curve Patch session ended");
+    return nullptr;
+  }
+  return ob;
+}
+
+static bool rna_CurvePatchSession_point_set(PointerRNA ptr,
+                                            bContext *C,
+                                            ReportList *reports,
+                                            const int index,
+                                            const float position[3],
+                                            const float radius,
+                                            const bool restamp,
+                                            const bool record_undo)
+{
+  Object *ob = rna_curve_patch_session_mutation_gate(&ptr, reports);
+  if (ob == nullptr) {
+    return false;
+  }
+  const int point_num = ED_curve_patch_session_point_num(rna_curve_patch_session_from_ptr(&ptr));
+  if (point_num == 0) {
+    BKE_report(reports, RPT_ERROR, "Curve Patch session has no active patch");
+    return false;
+  }
+  if (!ED_curve_patch_session_point_set(*C, *ob, index, position, radius, restamp, record_undo)) {
+    BKE_reportf(reports, RPT_ERROR, "Curve Patch: point index %d is out of range", index);
+    return false;
+  }
+  WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, ob);
+  return true;
+}
+
+static int rna_CurvePatchSession_point_insert(PointerRNA ptr,
+                                              bContext *C,
+                                              ReportList *reports,
+                                              const int index,
+                                              const float position[3],
+                                              const float radius,
+                                              const bool restamp,
+                                              const bool record_undo)
+{
+  Object *ob = rna_curve_patch_session_mutation_gate(&ptr, reports);
+  if (ob == nullptr) {
+    return -1;
+  }
+  /* An out-of-range index is the documented append case here, like Ctrl+RMB away from the curve,
+   * so an empty answer below only means there is no active patch to insert into: the ED_ call
+   * refuses exactly the same case. */
+  const int point_num = ED_curve_patch_session_point_num(rna_curve_patch_session_from_ptr(&ptr));
+  if (point_num == 0) {
+    BKE_report(reports, RPT_ERROR, "Curve Patch session has no active patch");
+    return -1;
+  }
+  const int point_index = ED_curve_patch_session_point_insert(
+      *C, *ob, index, position, radius, restamp, record_undo);
+  if (point_index < 0) {
+    BKE_report(reports, RPT_ERROR, "Curve Patch: point could not be inserted");
+    return -1;
+  }
+  WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, ob);
+  return point_index;
+}
+
+static bool rna_CurvePatchSession_point_remove(PointerRNA ptr,
+                                               bContext *C,
+                                               ReportList *reports,
+                                               const int index,
+                                               const bool restamp,
+                                               const bool record_undo)
+{
+  Object *ob = rna_curve_patch_session_mutation_gate(&ptr, reports);
+  if (ob == nullptr) {
+    return false;
+  }
+  const int point_num = ED_curve_patch_session_point_num(rna_curve_patch_session_from_ptr(&ptr));
+  if (point_num == 0) {
+    BKE_report(reports, RPT_ERROR, "Curve Patch session has no active patch");
+    return false;
+  }
+  if (point_num <= 2) {
+    BKE_report(reports,
+               RPT_ERROR,
+               "Curve Patch: the curve keeps at least two points -- the point cannot be removed");
+    return false;
+  }
+  if (!ED_curve_patch_session_point_remove(*C, *ob, index, restamp, record_undo)) {
+    BKE_reportf(reports, RPT_ERROR, "Curve Patch: point index %d is out of range", index);
+    return false;
+  }
+  WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, ob);
+  return true;
+}
+
+static bool rna_CurvePatchSession_points_set(PointerRNA ptr,
+                                             bContext *C,
+                                             ReportList *reports,
+                                             const float *positions,
+                                             const int positions_num,
+                                             const float *radii,
+                                             const int radii_num,
+                                             const bool restamp,
+                                             const bool record_undo)
+{
+  Object *ob = rna_curve_patch_session_mutation_gate(&ptr, reports);
+  if (ob == nullptr) {
+    return false;
+  }
+  const int point_num = ED_curve_patch_session_point_num(rna_curve_patch_session_from_ptr(&ptr));
+  if (point_num == 0) {
+    BKE_report(reports, RPT_ERROR, "Curve Patch session has no active patch");
+    return false;
+  }
+  if (positions_num % 3 != 0) {
+    BKE_report(reports, RPT_ERROR, "Positions must be a flat sequence of XYZ triples");
+    return false;
+  }
+  /* An omitted optional dynamic array arrives as a null pointer, the convention
+   * `rna_PaintCurve_points_set()` reads too; that is "no radii", not "zero radii". */
+  const Span<float> radii_span = radii != nullptr ? Span(radii, radii_num) : Span<float>();
+  if (!radii_span.is_empty() && radii_span.size() != positions_num / 3) {
+    BKE_reportf(reports,
+                RPT_ERROR,
+                "Expected %d radii to match the positions, got %d",
+                positions_num / 3,
+                int(radii_span.size()));
+    return false;
+  }
+  if (positions_num / 3 != point_num) {
+    BKE_reportf(reports,
+                RPT_ERROR,
+                "Expected %d positions to match the active patch, got %d",
+                point_num,
+                positions_num / 3);
+    return false;
+  }
+  const bool changed = ED_curve_patch_session_points_set(
+      *C,
+      *ob,
+      Span(reinterpret_cast<const float3 *>(positions), positions_num / 3),
+      radii_span,
+      restamp,
+      record_undo);
+  if (changed) {
+    WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, ob);
+  }
+  return changed;
 }
 
 /* The active curve's Width / Opacity of a live LAYER session in either space. A separate struct
@@ -586,6 +787,9 @@ static void rna_CurvePatchLayerLook_look_update(bContext *C, PointerRNA *ptr)
 
 static int rna_CurvePatchSession_stamp_count_get(PointerRNA *ptr)
 {
+  if (!rna_curve_patch_session_is_live(ptr)) {
+    return 0;
+  }
   return ED_curve_patch_session_stamp_num(rna_curve_patch_session_from_ptr(ptr));
 }
 
@@ -593,9 +797,12 @@ static void rna_CurvePatchSession_positions_begin(CollectionPropertyIterator *it
                                                   PointerRNA *ptr)
 {
   /* The span points into the session, which outlives this call: the modal that owns it only
-   * rebuilds the curve in response to events, and RNA iteration is not one. */
-  const Span<float3> positions = ED_curve_patch_session_positions(
-      rna_curve_patch_session_from_ptr(ptr));
+   * rebuilds the curve in response to events, and RNA iteration is not one. A dead session reads
+   * as the empty span a null one does. */
+  const Span<float3> positions = rna_curve_patch_session_is_live(ptr) ?
+                                     ED_curve_patch_session_positions(
+                                         rna_curve_patch_session_from_ptr(ptr)) :
+                                     Span<float3>();
   rna_iterator_array_begin(iter,
                            ptr,
                            const_cast<float3 *>(positions.data()),
@@ -607,6 +814,9 @@ static void rna_CurvePatchSession_positions_begin(CollectionPropertyIterator *it
 
 static int rna_CurvePatchSession_positions_length(PointerRNA *ptr)
 {
+  if (!rna_curve_patch_session_is_live(ptr)) {
+    return 0;
+  }
   return int(ED_curve_patch_session_positions(rna_curve_patch_session_from_ptr(ptr)).size());
 }
 
@@ -5125,6 +5335,8 @@ static void rna_def_curve_patch_session(BlenderRNA *brna)
 {
   StructRNA *srna;
   PropertyRNA *prop;
+  PropertyRNA *parm;
+  FunctionRNA *func;
 
   srna = RNA_def_struct(brna, "CurvePatchSession", nullptr);
   RNA_def_struct_ui_text(
@@ -5240,6 +5452,180 @@ static void rna_def_curve_patch_session(BlenderRNA *brna)
                                     nullptr);
   RNA_def_property_ui_text(
       prop, "Positions", "Control point positions of the curve being edited, in object space");
+
+  /* Live point mutation of the ACTIVE patch. The re-stamp and the session undo step are the ED_
+   * call's own, driven by the `restamp` / `record_undo` arguments -- one per call, the way the
+   * modal records one per discrete edit -- and the wrapper only notifies the viewports. Every
+   * refusal is reported, which Python turns into a RuntimeError. */
+  func = RNA_def_function(srna, "point_set", "rna_CurvePatchSession_point_set");
+  RNA_def_function_ui_description(
+      func,
+      "Move one control point of the ACTIVE patch: write its position and stamp-size radius "
+      "(1.0 is the full brush size), then re-stamp the live patch and record one session undo "
+      "step. Raises an error when the Curve Patch session has ended or the index names no point; "
+      "record_undo=False skips the undo step and restamp=False the re-stamp, for callers applying "
+      "many edits and finishing with one of their own");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT | FUNC_USE_REPORTS | FUNC_SELF_AS_RNA);
+  /* Soft ranges for the UI only: point counts and object-space positions have no
+   * useful hard cap. */
+  parm = RNA_def_int(
+      func, "index", 0, INT_MIN, INT_MAX, "Index", "The control point to move", 0, 100000);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float_vector(func,
+                              "position",
+                              3,
+                              nullptr,
+                              -FLT_MAX,
+                              FLT_MAX,
+                              "Position",
+                              "New position of the point, in object space",
+                              -1e4,
+                              1e4);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float(func,
+                       "radius",
+                       1.0f,
+                       0.0f,
+                       FLT_MAX,
+                       "Radius",
+                       "Stamp size factor of the point, 1.0 is the full brush size",
+                       0.0f,
+                       100.0f);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_boolean(func,
+                  "restamp",
+                  true,
+                  "Restamp",
+                  "Re-stamp the live patch after the write, so the change reaches the surface");
+  RNA_def_boolean(
+      func, "record_undo", true, "Record Undo", "Record one session undo step for this edit");
+  parm = RNA_def_boolean(func, "result", false, "", "True when the point was written");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "point_insert", "rna_CurvePatchSession_point_insert");
+  RNA_def_function_ui_description(
+      func,
+      "Insert a control point into the ACTIVE patch at an index, with its position and "
+      "stamp-size radius; an index below zero or past the last point APPENDS instead, like "
+      "Ctrl+RMB away from the curve. Re-stamps the live patch and records one session undo step. "
+      "Returns the new point's index, or -1 when the point could not be placed. Raises an error "
+      "when the Curve Patch session has ended; record_undo=False skips the undo step and "
+      "restamp=False the re-stamp, for callers applying many edits and finishing with one of "
+      "their own");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT | FUNC_USE_REPORTS | FUNC_SELF_AS_RNA);
+  /* Soft ranges for the UI only: point counts and object-space positions have no
+   * useful hard cap. */
+  parm = RNA_def_int(
+      func, "index", 0, INT_MIN, INT_MAX, "Index", "Where to insert the point", 0, 100000);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float_vector(func,
+                              "position",
+                              3,
+                              nullptr,
+                              -FLT_MAX,
+                              FLT_MAX,
+                              "Position",
+                              "Position of the new point, in object space",
+                              -1e4,
+                              1e4);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float(func,
+                       "radius",
+                       1.0f,
+                       0.0f,
+                       FLT_MAX,
+                       "Radius",
+                       "Stamp size factor of the new point, 1.0 is the full brush size",
+                       0.0f,
+                       100.0f);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_boolean(func,
+                  "restamp",
+                  true,
+                  "Restamp",
+                  "Re-stamp the live patch after the insert, so the change reaches the surface");
+  RNA_def_boolean(
+      func, "record_undo", true, "Record Undo", "Record one session undo step for this edit");
+  parm = RNA_def_int(func,
+                     "result",
+                     0,
+                     -1,
+                     INT_MAX,
+                     "Index",
+                     "Global index of the new point, or -1 when it could not be placed",
+                     -1,
+                     INT_MAX);
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "point_remove", "rna_CurvePatchSession_point_remove");
+  RNA_def_function_ui_description(
+      func,
+      "Remove the control point at an index from the ACTIVE patch, then re-stamp the live patch "
+      "and record one session undo step. The curve keeps at least two points: removing below that "
+      "floor raises an error, the same refusal the modal's delete gives. Raises an error too when "
+      "the Curve Patch session has ended or the index names no point; record_undo=False skips the "
+      "undo step and restamp=False the re-stamp, for callers applying many edits and finishing "
+      "with one of their own");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT | FUNC_USE_REPORTS | FUNC_SELF_AS_RNA);
+  parm = RNA_def_int(
+      func, "index", 0, INT_MIN, INT_MAX, "Index", "The control point to remove", 0, 100000);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_boolean(func,
+                  "restamp",
+                  true,
+                  "Restamp",
+                  "Re-stamp the live patch after the removal, so the change reaches the surface");
+  RNA_def_boolean(
+      func, "record_undo", true, "Record Undo", "Record one session undo step for this edit");
+  parm = RNA_def_boolean(func, "result", false, "", "True when the point was removed");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "points_set", "rna_CurvePatchSession_points_set");
+  RNA_def_function_ui_description(
+      func,
+      "Move EVERY control point of the ACTIVE patch in one pass: one position per point, in the "
+      "patch's own storage order, and one stamp-size radius per point (every point gets 1.0 when "
+      "the radii are omitted). ONE session undo step and ONE re-stamp cover the whole batch, "
+      "instead of one per point. Raises an error when the Curve Patch session has ended or the "
+      "positions do not match the patch's point count exactly; record_undo=False skips the undo "
+      "step and restamp=False the re-stamp");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT | FUNC_USE_REPORTS | FUNC_SELF_AS_RNA);
+  parm = RNA_def_float_array(func,
+                             "positions",
+                             1,
+                             nullptr,
+                             -FLT_MAX,
+                             FLT_MAX,
+                             "Positions",
+                             "Flat sequence of XYZ positions, one per point of the active patch, "
+                             "in object space",
+                             -FLT_MAX,
+                             FLT_MAX);
+  RNA_def_parameter_flags(parm, PROP_DYNAMIC, PARM_REQUIRED);
+  parm = RNA_def_float_array(func,
+                             "radii",
+                             1,
+                             nullptr,
+                             0.0f,
+                             FLT_MAX,
+                             "Radii",
+                             "One stamp size factor per point, 1.0 is the full brush size; every "
+                             "point gets 1.0 when omitted",
+                             0.0f,
+                             100.0f);
+  RNA_def_parameter_flags(parm, PROP_DYNAMIC, ParameterFlag(0));
+  RNA_def_boolean(func,
+                  "restamp",
+                  true,
+                  "Restamp",
+                  "Re-stamp the live patch once after the whole batch");
+  RNA_def_boolean(func,
+                  "record_undo",
+                  true,
+                  "Record Undo",
+                  "Record one session undo step for the whole batch");
+  parm = RNA_def_boolean(func, "result", false, "", "True when every point was written");
+  RNA_def_function_return(func, parm);
 
   /* The ACTIVE curve's look of a live layer session in either space. */
   srna = RNA_def_struct(brna, "CurvePatchLayerLook", nullptr);

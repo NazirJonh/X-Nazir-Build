@@ -640,6 +640,11 @@ add_blender_test(
 )
 
 add_blender_test(
+  paint_curve_patch_session
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_paint_curve_patch_session.py
+)
+
+add_blender_test(
   geo_node_file_reporting
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_geo_node_file_reporting.py
   --

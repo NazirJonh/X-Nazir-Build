@@ -25,7 +25,6 @@
 #include "BKE_attribute.hh"
 #include "BKE_attribute_math.hh"
 #include "BKE_brush.hh"
-#include "BKE_curve_patch.hh"
 #include "BKE_curves.hh"
 #include "BKE_curves_utils.hh"
 #include "BKE_paint.hh"
@@ -49,18 +48,6 @@ namespace blender {
 /* -------------------------------------------------------------------- */
 /** \name Geometry Validity & Queries
  * \{ */
-
-bool paintcurve_geometry_runtime_is_initialized(const bke::CurvesGeometry &geom)
-{
-  return geom.runtime != nullptr;
-}
-
-bool paintcurve_geometry_is_valid(const bke::CurvesGeometry &geom)
-{
-  /* `runtime` is null while the embedded geometry has never been allocated; in that state none
-   * of the attribute accessors are safe to call. An empty geometry is treated as invalid too. */
-  return paintcurve_geometry_runtime_is_initialized(geom) && geom.points_num() > 0;
-}
 
 bool paintcurve_is_cyclic(const PaintCurve *pc)
 {
@@ -112,88 +99,12 @@ bool paintcurve_uses_3d_geometry(const PaintCurve *pc)
   return paintcurve_geometry_is_valid(pc->geometry.wrap());
 }
 
-int paintcurve_curve_of_point_from_geometry(const bke::CurvesGeometry &geom, const int point_index)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 || point_index >= geom.points_num()) {
-    return -1;
-  }
-  const OffsetIndices<int> points_by_curve = geom.points_by_curve();
-  for (const int curve_i : geom.curves_range()) {
-    if (points_by_curve[curve_i].contains(point_index)) {
-      return curve_i;
-    }
-  }
-  return -1;
-}
-
 int paintcurve_curve_of_point(const PaintCurve *pc, const int point_index)
 {
   if (pc == nullptr) {
     return -1;
   }
   return paintcurve_curve_of_point_from_geometry(pc->geometry.wrap(), point_index);
-}
-
-int paintcurve_active_curve_get(const PaintCurve *pc)
-{
-  if (pc == nullptr) {
-    return 0;
-  }
-  const bke::CurvesGeometry &geom = pc->geometry.wrap();
-  const int curves_num = paintcurve_geometry_runtime_is_initialized(geom) ? geom.curves_num() : 0;
-  if (curves_num == 0) {
-    return 0;
-  }
-  return std::clamp(pc->active_curve, 0, curves_num - 1);
-}
-
-int paintcurve_geometry_add_spline(bke::CurvesGeometry &geom, const int point_num)
-{
-  if (point_num <= 0) {
-    return -1;
-  }
-  const int old_points = paintcurve_geometry_runtime_is_initialized(geom) ? geom.points_num() : 0;
-  const int old_curves = paintcurve_geometry_runtime_is_initialized(geom) ? geom.curves_num() : 0;
-  geom.resize(old_points + point_num, old_curves + 1);
-  /* `resize` sets curve_offsets[0] = 0 and curve_offsets[new_curves_num] = new_points_num.
-   * For the new spline, we need to set its starting offset. */
-  geom.offsets_for_write()[old_curves] = old_points;
-  geom.fill_curve_types(CURVE_TYPE_BEZIER);
-  geom.handle_types_left_for_write().slice(old_points, point_num).fill(BEZIER_HANDLE_AUTO);
-  geom.handle_types_right_for_write().slice(old_points, point_num).fill(BEZIER_HANDLE_AUTO);
-  geom.resolution_for_write()[old_curves] = PAINT_CURVE_NUM_SEGMENTS;
-  geom.tag_topology_changed();
-  return old_curves;
-}
-
-void paintcurve_geometry_remove_points(bke::CurvesGeometry &geom,
-                                       const IndexMask &points_to_remove)
-{
-  if (!paintcurve_geometry_is_valid(geom) || points_to_remove.is_empty()) {
-    return;
-  }
-
-  /* Materialize the stable stamp seed first: `remove_points` carries the attribute generically, so
-   * the surviving points keep their draws instead of inheriting a neighbor's. */
-  paintcurve_geom_stamp_seed_ensure(geom);
-
-  /* Use the built-in CurvesGeometry remove_points method. */
-  geom.remove_points(points_to_remove, {});
-
-  /* Remove any curves that are now empty. */
-  const OffsetIndices<int> points_by_curve = geom.points_by_curve();
-  Vector<int> curves_to_remove;
-  for (const int curve_i : geom.curves_range()) {
-    if (points_by_curve[curve_i].is_empty()) {
-      curves_to_remove.append(curve_i);
-    }
-  }
-
-  if (!curves_to_remove.is_empty()) {
-    IndexMaskMemory memory;
-    const IndexMask curves_mask = IndexMask::from_indices<int>(curves_to_remove.as_span(), memory);
-    geom.remove_curves(curves_mask, {});
-  }
 }
 
 /** Match #curve_offsets_from_selection in curves_edit.cc (used by #duplicate_points). */
@@ -452,16 +363,10 @@ bool paintcurve_geometry_remove_selected_points(bke::CurvesGeometry &geom)
   IndexMaskMemory remove_memory;
   const IndexMask remove_mask = IndexMask::from_indices<int>(selected_indices.as_span(),
                                                              remove_memory);
+  /* The shared primitive runs the post-removal handle/topology fixup. */
   paintcurve_geometry_remove_points(geom, remove_mask);
-
-  geom.calculate_bezier_auto_handles();
-  geom.calculate_bezier_aligned_handles();
-  geom.tag_topology_changed();
   return true;
 }
-
-/** Defined with the rest of the selection helpers further down; used here already. */
-static Span<StringRef> paintcurve_selection_attribute_names();
 
 void paintcurve_geometry_select_linked(bke::CurvesGeometry &geom)
 {
@@ -591,26 +496,6 @@ float3 &paintcurve_geom_co(bke::CurvesGeometry &geom, const int point_idx, const
   return geom.positions_for_write()[point_idx];
 }
 
-void paintcurve_geometry_init_bezier(bke::CurvesGeometry &geom, const int point_num)
-{
-  geom = bke::CurvesGeometry(point_num, point_num > 0 ? 1 : 0);
-  if (point_num == 0) {
-    return;
-  }
-
-  geom.offsets_for_write()[0] = 0;
-  geom.offsets_for_write()[1] = point_num;
-  geom.fill_curve_types(CURVE_TYPE_BEZIER);
-  geom.resolution_for_write().fill(PAINT_CURVE_NUM_SEGMENTS);
-  geom.handle_types_left_for_write().fill(BEZIER_HANDLE_AUTO);
-  geom.handle_types_right_for_write().fill(BEZIER_HANDLE_AUTO);
-  /* A new paint curve starts with nothing selected, and in the curves selection model that has to
-   * be written out: an ABSENT selection attribute means everything IS selected. See the note on
-   * the Per-Point Selection Attributes section below. */
-  paintcurve_geom_set_all_selection(geom, 0);
-  geom.tag_topology_changed();
-}
-
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -645,364 +530,6 @@ void paintcurve_cycle_point_handle_type(PaintCurve *pc, const int point_index)
 /** \} */
 
 /* -------------------------------------------------------------------- */
-/** \name Curve Patch Per-Point Stamp Attributes
- *
- * The per-point stamp overrides the POINTS stamp layout reads (#CURVE_PATCH_ATTR_STAMP_STRENGTH,
- * #CURVE_PATCH_ATTR_STAMP_ANGLE, #CURVE_PATCH_ATTR_STAMP_TEXTURE). A missing attribute reads as
- * its documented default -- that is what keeps curves authored before these existed working --
- * and each is created lazily, filled with its default, on the first write.
- * \{ */
-
-/* Read one per-point stamp value with its default for absent attributes. */
-template<typename T>
-static T paintcurve_stamp_attr_get(const bke::CurvesGeometry &geom,
-                                   const StringRefNull name,
-                                   const int point_index,
-                                   const T default_value)
-{
-  const VArray<T> values = *geom.attributes().lookup_or_default<T>(
-      name, bke::AttrDomain::Point, default_value);
-  return values[point_index];
-}
-
-/* Write one per-point stamp value, creating the attribute filled with its default on first
- * write (a freshly added attribute holds zero-fill, which is NOT the strength default). */
-template<typename T>
-static void paintcurve_stamp_attr_set(bke::CurvesGeometry &geom,
-                                      const StringRefNull name,
-                                      const int point_index,
-                                      const T value,
-                                      const T default_value)
-{
-  bke::MutableAttributeAccessor attrs = geom.attributes_for_write();
-  const bool existed = attrs.contains(name);
-  bke::SpanAttributeWriter<T> attr = attrs.lookup_or_add_for_write_span<T>(name,
-                                                                          bke::AttrDomain::Point);
-  if (!attr) {
-    return;
-  }
-  if (!existed) {
-    attr.span.fill(default_value);
-  }
-  attr.span[point_index] = value;
-  attr.finish();
-}
-
-/* Shift the per-point stamp values right of `insert_index` over by one and write the new point's
- * value. Call AFTER the geometry was resized by one point: the old values still sit at their
- * pre-insert indices, and the tail entry is garbage. A newly created attribute is default-filled
- * across the old points, so the shift carries defaults right of the insertion. */
-template<typename T>
-static void paintcurve_stamp_attr_insert(bke::MutableAttributeAccessor &attrs,
-                                         const StringRefNull name,
-                                         const T default_value,
-                                         const int old_total,
-                                         const int insert_index,
-                                         const T new_value)
-{
-  const bool existed = attrs.contains(name);
-  bke::SpanAttributeWriter<T> attr = attrs.lookup_or_add_for_write_span<T>(name,
-                                                                          bke::AttrDomain::Point);
-  if (!attr) {
-    return;
-  }
-  BLI_assert(attr.span.size() == old_total + 1);
-  if (!existed) {
-    attr.span.drop_back(1).fill(default_value);
-  }
-  for (int i = old_total - 1; i >= insert_index; i--) {
-    attr.span[i + 1] = attr.span[i];
-  }
-  attr.span[insert_index] = new_value;
-  attr.finish();
-}
-
-float paintcurve_geom_stamp_strength_get(const bke::CurvesGeometry &geom, const int point_index)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 ||
-      point_index >= geom.points_num())
-  {
-    return 1.0f;
-  }
-  return paintcurve_stamp_attr_get<float>(
-      geom, bke::CURVE_PATCH_ATTR_STAMP_STRENGTH, point_index, 1.0f);
-}
-
-void paintcurve_geom_stamp_strength_set(bke::CurvesGeometry &geom,
-                                        const int point_index,
-                                        const float strength)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 ||
-      point_index >= geom.points_num())
-  {
-    return;
-  }
-  paintcurve_stamp_attr_set<float>(geom,
-                                   bke::CURVE_PATCH_ATTR_STAMP_STRENGTH,
-                                   point_index,
-                                   math::clamp(strength, 0.0f, 1.0f),
-                                   1.0f);
-}
-
-float paintcurve_geom_stamp_angle_get(const bke::CurvesGeometry &geom, const int point_index)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 ||
-      point_index >= geom.points_num())
-  {
-    return 0.0f;
-  }
-  return paintcurve_stamp_attr_get<float>(
-      geom, bke::CURVE_PATCH_ATTR_STAMP_ANGLE, point_index, 0.0f);
-}
-
-void paintcurve_geom_stamp_angle_set(bke::CurvesGeometry &geom,
-                                     const int point_index,
-                                     const float angle)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 ||
-      point_index >= geom.points_num())
-  {
-    return;
-  }
-  /* Normalized to (-PI, PI] so a drag accumulation cannot drift out of any range checks or grow
-   * the stored numbers without bound. */
-  float wrapped = std::fmod(angle + float(M_PI), float(2.0 * M_PI));
-  if (wrapped <= 0.0f) {
-    wrapped += float(2.0 * M_PI);
-  }
-  paintcurve_stamp_attr_set<float>(
-      geom, bke::CURVE_PATCH_ATTR_STAMP_ANGLE, point_index, wrapped - float(M_PI), 0.0f);
-}
-
-int paintcurve_geom_stamp_texture_get(const bke::CurvesGeometry &geom, const int point_index)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 ||
-      point_index >= geom.points_num())
-  {
-    return -1;
-  }
-  return paintcurve_stamp_attr_get<int>(
-      geom, bke::CURVE_PATCH_ATTR_STAMP_TEXTURE, point_index, -1);
-}
-
-void paintcurve_geom_stamp_texture_set(bke::CurvesGeometry &geom,
-                                       const int point_index,
-                                       const int slot_index)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 ||
-      point_index >= geom.points_num())
-  {
-    return;
-  }
-  paintcurve_stamp_attr_set<int>(
-      geom, bke::CURVE_PATCH_ATTR_STAMP_TEXTURE, point_index, slot_index, -1);
-}
-
-float paintcurve_geom_opacity_get(const bke::CurvesGeometry &geom, const int point_index)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 ||
-      point_index >= geom.points_num())
-  {
-    return 1.0f;
-  }
-  return paintcurve_stamp_attr_get<float>(
-      geom, bke::CURVE_PATCH_ATTR_OPACITY, point_index, 1.0f);
-}
-
-void paintcurve_geom_opacity_set(bke::CurvesGeometry &geom,
-                                 const int point_index,
-                                 const float opacity)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 ||
-      point_index >= geom.points_num())
-  {
-    return;
-  }
-  paintcurve_stamp_attr_set<float>(
-      geom, bke::CURVE_PATCH_ATTR_OPACITY, point_index, math::clamp(opacity, 0.0f, 1.0f), 1.0f);
-}
-
-float paintcurve_geom_opacity_falloff_get(const bke::CurvesGeometry &geom, const int point_index)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 ||
-      point_index >= geom.points_num())
-  {
-    return 1.0f;
-  }
-  return paintcurve_stamp_attr_get<float>(
-      geom, bke::CURVE_PATCH_ATTR_OPACITY_FALLOFF, point_index, 1.0f);
-}
-
-void paintcurve_geom_opacity_falloff_set(bke::CurvesGeometry &geom,
-                                         const int point_index,
-                                         const float falloff)
-{
-  if (!paintcurve_geometry_is_valid(geom) || point_index < 0 ||
-      point_index >= geom.points_num())
-  {
-    return;
-  }
-  paintcurve_stamp_attr_set<float>(geom,
-                                   bke::CURVE_PATCH_ATTR_OPACITY_FALLOFF,
-                                   point_index,
-                                   math::clamp(falloff, 0.0f, 100.0f),
-                                   1.0f);
-}
-
-/* How a per-point stamp value is derived for a newly inserted point. `Linear` interpolates between
- * the bracketing points (an append with no next neighbor copies the previous); `ShortArc` does the
- * same for an angle and walks the SHORT arc, so a sweep through +/-PI does not spin the new point
- * the long way round; `Reset` gives a fresh point the default (a new point has no texture opinion
- * until the user gives it one). */
-enum class StampAttrInterp {
-  Linear,
-  ShortArc,
-  Reset,
-};
-
-/** One per-point look attribute, so adding another is one entry here rather than a fourth
- * hand-written copy of the shift-and-interpolate block. `type` selects the value branch in
- * #paintcurve_geom_stamp_attrs_insert; `default_*` is what an absent attribute reads as. */
-struct StampAttrDesc {
-  StringRefNull name;
-  eCustomDataType type;
-  StampAttrInterp interp;
-  float default_float;
-  int default_int;
-};
-
-static const StampAttrDesc paintcurve_stamp_attr_descs[] = {
-    {bke::CURVE_PATCH_ATTR_STAMP_STRENGTH,
-     CD_PROP_FLOAT,
-     StampAttrInterp::Linear,
-     1.0f,
-     0},
-    {bke::CURVE_PATCH_ATTR_STAMP_ANGLE,
-     CD_PROP_FLOAT,
-     StampAttrInterp::ShortArc,
-     0.0f,
-     0},
-    {bke::CURVE_PATCH_ATTR_STAMP_TEXTURE,
-     CD_PROP_INT32,
-     StampAttrInterp::Reset,
-     0.0f,
-     -1},
-    /* Opacity is not a stamp override, but it is a per-point look attribute and must survive an
-     * insert/reverse the same way: a point added between two faded points fades with them. */
-    {bke::CURVE_PATCH_ATTR_OPACITY,
-     CD_PROP_FLOAT,
-     StampAttrInterp::Linear,
-     1.0f,
-     0},
-    /* Without its own entry the falloff array would not be shifted by an insert, leaving every
-     * later point with its predecessor's reach. */
-    {bke::CURVE_PATCH_ATTR_OPACITY_FALLOFF,
-     CD_PROP_FLOAT,
-     StampAttrInterp::Linear,
-     1.0f,
-     0},
-};
-
-void paintcurve_geom_stamp_seed_ensure(bke::CurvesGeometry &geom)
-{
-  if (!paintcurve_geometry_is_valid(geom)) {
-    return;
-  }
-  bke::MutableAttributeAccessor attrs = geom.attributes_for_write();
-  if (attrs.contains(bke::CURVE_PATCH_ATTR_STAMP_SEED)) {
-    return;
-  }
-  bke::SpanAttributeWriter<int> attr = attrs.lookup_or_add_for_write_span<int>(
-      bke::CURVE_PATCH_ATTR_STAMP_SEED, bke::AttrDomain::Point);
-  if (!attr) {
-    return;
-  }
-  /* Identity: point i keeps the index-keyed draws it had before the attribute existed. */
-  for (const int i : attr.span.index_range()) {
-    attr.span[i] = i;
-  }
-  attr.finish();
-}
-
-/* Shift #CURVE_PATCH_ATTR_STAMP_SEED across a topology insert and give the new point max+1, so
- * inserting before a point does not re-roll the draws of every point after it. The attribute is
- * materialized first (see #paintcurve_geom_stamp_seed_ensure), so every old point has a value. */
-static void paintcurve_stamp_seed_insert(bke::MutableAttributeAccessor &attrs,
-                                         const int old_total,
-                                         const int insert_index)
-{
-  bke::SpanAttributeWriter<int> attr = attrs.lookup_for_write_span<int>(
-      bke::CURVE_PATCH_ATTR_STAMP_SEED);
-  if (!attr) {
-    return;
-  }
-  BLI_assert(attr.span.size() == old_total + 1);
-  int max_seed = -1;
-  for (int i = 0; i < old_total; i++) {
-    max_seed = std::max(max_seed, attr.span[i]);
-  }
-  const int new_seed = max_seed + 1;
-  for (int i = old_total - 1; i >= insert_index; i--) {
-    attr.span[i + 1] = attr.span[i];
-  }
-  attr.span[insert_index] = new_seed;
-  attr.finish();
-}
-
-void paintcurve_geom_stamp_attrs_insert(bke::CurvesGeometry &geom,
-                                        const int insert_index,
-                                        const int prev_index,
-                                        const int next_index,
-                                        const float t)
-{
-  if (!paintcurve_geometry_is_valid(geom)) {
-    return;
-  }
-  BLI_assert(insert_index >= 0 && insert_index < geom.points_num());
-  const int old_total = geom.points_num() - 1;
-
-  /* Materialize the seed across the OLD points before touching the attribute accessor below: the
-   * identity fill would otherwise land on the already-resized span and double-shift. */
-  paintcurve_geom_stamp_seed_ensure(geom);
-
-  bke::MutableAttributeAccessor attrs = geom.attributes_for_write();
-
-  for (const StampAttrDesc &desc : paintcurve_stamp_attr_descs) {
-    if (desc.type == CD_PROP_FLOAT) {
-      float value = desc.default_float;
-      if (prev_index >= 0) {
-        const float prev = paintcurve_stamp_attr_get<float>(
-            geom, desc.name, prev_index, desc.default_float);
-        if (desc.interp == StampAttrInterp::ShortArc && next_index >= 0) {
-          const float next = paintcurve_stamp_attr_get<float>(
-              geom, desc.name, next_index, desc.default_float);
-          const float delta = std::atan2(std::sin(next - prev), std::cos(next - prev));
-          value = prev + delta * t;
-        }
-        else if (desc.interp == StampAttrInterp::Linear && next_index >= 0) {
-          const float next = paintcurve_stamp_attr_get<float>(
-              geom, desc.name, next_index, desc.default_float);
-          value = math::interpolate(prev, next, t);
-        }
-        else {
-          value = prev;
-        }
-      }
-      paintcurve_stamp_attr_insert<float>(
-          attrs, desc.name, desc.default_float, old_total, insert_index, value);
-    }
-    else {
-      paintcurve_stamp_attr_insert<int>(
-          attrs, desc.name, desc.default_int, old_total, insert_index, desc.default_int);
-    }
-  }
-
-  paintcurve_stamp_seed_insert(attrs, old_total, insert_index);
-}
-
-/** \} */
-
-/* -------------------------------------------------------------------- */
 /** \name Radius Policy
  * \{ */
 
@@ -1010,21 +537,16 @@ float paintcurve_radius_from_source_geometry(const float source_radius)
 {
   /* Legacy curve points are often stored as 0 until the user edits radius explicitly. */
   if (source_radius <= 0.0f) {
-    return 1.0f;
+    return PAINT_CURVE_RADIUS_DEFAULT;
   }
   return source_radius;
 }
 
 float paintcurve_get_point_radius(const PaintCurve *pc, const int point_index)
 {
-  if (pc == nullptr || point_index < 0) {
-    return 1.0f;
-  }
-  const bke::CurvesGeometry &geom = pc->geometry.wrap();
-  if (!paintcurve_geometry_is_valid(geom) || point_index >= geom.points_num()) {
-    return 1.0f;
-  }
-  return max_ff(geom.radius()[point_index], 0.0f);
+  /* One read-back contract for the whole codebase: an absent radius attribute means the
+   * paint-curve default (1.0), not CurvesGeometry::radius()'s hair-oriented 0.01. */
+  return BKE_paint_curve_point_radius_get(pc, point_index);
 }
 
 float paintcurve_radius_to_pixel_radius(const Paint *paint,
@@ -1045,122 +567,6 @@ float paintcurve_radius_to_size_factor(const Paint *paint,
 {
   const float brush_radius = max_ff(float(BKE_brush_radius_get(paint, brush)), 1.0f);
   return paintcurve_radius_to_pixel_radius(paint, brush, point_radius) / brush_radius;
-}
-
-/** \} */
-
-/* -------------------------------------------------------------------- */
-/** \name Per-Point Selection Attributes
- *
- * Selection lives in the three attributes every other curves editor uses -- `.selection` for the
- * control point, `.selection_handle_left` / `.selection_handle_right` for the two Bezier handles
- * -- so `ed::curves` operators, Transform and the overlay all read the same data as this module.
- * The packed `uint8_t` these helpers take and return (bit 0 = left, bit 1 = point, bit 2 = right)
- * is a call-site convenience over those three, not a storage format.
- *
- * \note The curves convention is that a MISSING selection attribute means everything is selected
- * (`lookup_or_default(..., true)`; `select_all(SEL_SELECT)` removes the attributes outright). A
- * paint curve starts with nothing selected, which is the opposite -- so
- * #paintcurve_geometry_init_bezier writes an explicit all-false selection rather than leaving the
- * attributes absent. Both readers then agree in every state, including the one `select_all` leaves
- * behind.
- * \{ */
-
-/** Bit position of each packed flag, in the order #paintcurve_geom_get_selection returns them. */
-static constexpr uint8_t PAINT_CURVE_SEL_HANDLE_LEFT = 0x01;
-static constexpr uint8_t PAINT_CURVE_SEL_POINT = 0x02;
-static constexpr uint8_t PAINT_CURVE_SEL_HANDLE_RIGHT = 0x04;
-
-/** The three attributes in packed-bit order. */
-static Span<StringRef> paintcurve_selection_attribute_names()
-{
-  static const std::array<StringRef, 3> names = {
-      ".selection_handle_left", ".selection", ".selection_handle_right"};
-  return names;
-}
-
-uint8_t paintcurve_geom_get_selection(const bke::CurvesGeometry &geom, const int point_index)
-{
-  const bke::AttributeAccessor attrs = geom.attributes();
-  uint8_t flags = 0;
-  uint8_t bit = PAINT_CURVE_SEL_HANDLE_LEFT;
-  for (const StringRef name : paintcurve_selection_attribute_names()) {
-    /* Default true, matching every other reader of these attributes. */
-    const VArray<bool> sel = *attrs.lookup_or_default<bool>(name, bke::AttrDomain::Point, true);
-    if (sel[point_index]) {
-      flags |= bit;
-    }
-    bit = uint8_t(bit << 1);
-  }
-  return flags;
-}
-
-void paintcurve_geom_set_selection(bke::CurvesGeometry &geom,
-                                   const int point_index,
-                                   const uint8_t flags)
-{
-  uint8_t bit = PAINT_CURVE_SEL_HANDLE_LEFT;
-  for (const StringRef name : paintcurve_selection_attribute_names()) {
-    bke::GSpanAttributeWriter sel = ed::curves::ensure_selection_attribute(
-        geom, bke::AttrDomain::Point, bke::AttrType::Bool, name);
-    sel.span.typed<bool>()[point_index] = (flags & bit) != 0;
-    sel.finish();
-    bit = uint8_t(bit << 1);
-  }
-}
-
-void paintcurve_geom_set_all_selection(bke::CurvesGeometry &geom, const uint8_t flags)
-{
-  if (!paintcurve_geometry_is_valid(geom) || geom.points_num() == 0) {
-    return;
-  }
-  uint8_t bit = PAINT_CURVE_SEL_HANDLE_LEFT;
-  for (const StringRef name : paintcurve_selection_attribute_names()) {
-    /* Written rather than removed even when clearing: absent means SELECTED to every other reader
-     * of these attributes (see the note above this section). */
-    bke::GSpanAttributeWriter sel = ed::curves::ensure_selection_attribute(
-        geom, bke::AttrDomain::Point, bke::AttrType::Bool, name);
-    ed::curves::fill_selection(sel.span, (flags & bit) != 0);
-    sel.finish();
-    bit = uint8_t(bit << 1);
-  }
-}
-
-bool paintcurve_geom_any_selected(const bke::CurvesGeometry &geom)
-{
-  if (!paintcurve_geometry_is_valid(geom)) {
-    return false;
-  }
-  const bke::AttributeAccessor attrs = geom.attributes();
-  for (const StringRef name : paintcurve_selection_attribute_names()) {
-    const VArray<bool> sel = *attrs.lookup_or_default<bool>(name, bke::AttrDomain::Point, true);
-    for (const int i : geom.points_range()) {
-      if (sel[i]) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-float3 paintcurve_geom_get_surface_normal(const bke::CurvesGeometry &geom, const int point_index)
-{
-  const bke::AttributeAccessor attrs = geom.attributes();
-  const VArray<float3> normals = *attrs.lookup_or_default<float3>(
-      bke::CURVE_PATCH_ATTR_SURFACE_NORMAL, bke::AttrDomain::Point, float3(0.0f, 0.0f, 1.0f));
-  return normals[point_index];
-}
-
-void paintcurve_geom_set_surface_normal(bke::CurvesGeometry &geom,
-                                        const int point_index,
-                                        const float3 &normal)
-{
-  bke::MutableAttributeAccessor attrs = geom.attributes_for_write();
-  bke::SpanAttributeWriter<float3> normals = attrs.lookup_or_add_for_write_span<float3>(
-      bke::CURVE_PATCH_ATTR_SURFACE_NORMAL, bke::AttrDomain::Point);
-  const float len = math::length(normal);
-  normals.span[point_index] = (len > 1e-6f) ? (normal / len) : float3(0.0f, 0.0f, 1.0f);
-  normals.finish();
 }
 
 /** \} */
@@ -1537,117 +943,10 @@ bool paintcurve_geometry_merge_curve_endpoints(bke::CurvesGeometry &geom,
 /* -------------------------------------------------------------------- */
 /** \name Public Entry Points
  *
- * Thin wrappers for callers outside this module -- today only the RNA layer, which cannot include
- * the module-private `paint_curve_intern.hh`. Declared in `ED_paint.hh`.
+ * Editor-level operations callers outside this module need: the RNA layer and the Curve Patch
+ * session/apply paths. Declared in `ED_paint.hh`; the pure geometry primitives live in
+ * `BKE_paint_curve_geometry.hh`.
  * \{ */
-
-void ED_paintcurve_geometry_update_after_edit(PaintCurve *pc)
-{
-  if (pc == nullptr || !paintcurve_geometry_is_valid(pc->geometry.wrap())) {
-    return;
-  }
-  bke::CurvesGeometry &geom = pc->geometry.wrap();
-  /* Both calls silently early-out when the handle POSITION attributes were never created, so a
-   * geometry that only ever had handle types is left alone rather than half-updated. */
-  geom.calculate_bezier_auto_handles();
-  geom.calculate_bezier_aligned_handles();
-  geom.tag_positions_changed();
-}
-
-int ED_paintcurve_geometry_add_point(PaintCurve *pc, const float position[3], const float radius)
-{
-  if (pc == nullptr) {
-    return -1;
-  }
-  bke::CurvesGeometry &geom = pc->geometry.wrap();
-  const bool create_new_spline = !paintcurve_geometry_is_valid(geom);
-
-  int active_curve = create_new_spline ? 0 : paintcurve_active_curve_get(pc);
-  /* Append, rather than insert wherever the last interactive click left `add_index`: a caller
-   * reached through this function has no way to see or set that cursor, so "add a point" can only
-   * sensibly mean "at the end of the active spline". */
-  int add_index = create_new_spline ? 0 : int(geom.points_by_curve()[active_curve].size());
-
-  paintcurve_geometry_add_point(geom,
-                                float3(position),
-                                float3(0.0f, 0.0f, 1.0f),
-                                create_new_spline,
-                                active_curve,
-                                add_index);
-
-  pc->active_curve = active_curve;
-  pc->add_index = add_index;
-
-  const int point_index = geom.points_by_curve()[active_curve].last();
-  /* `paintcurve_geometry_add_point()` fills 1.0, this overrides it with the caller's value. */
-  geom.radius_for_write()[point_index] = radius;
-
-  /* AUTO handles, where the interactive click leaves ALIGN ones sitting on top of the point. A
-   * click is only the first half of a gesture -- the user drags the handle out next -- while a
-   * script hands over positions and nothing else, and ALIGN handles left at the point would make
-   * the curve a polyline. This also makes the recompute in
-   * #ED_paintcurve_geometry_update_after_edit() meaningful: it derives AUTO handles from the
-   * neighbors, and has nothing to derive for ALIGN ones. Same choice as
-   * `curve_patch_control_curve_from_points()` makes for its own control curves. */
-  geom.handle_types_left_for_write()[point_index] = BEZIER_HANDLE_AUTO;
-  geom.handle_types_right_for_write()[point_index] = BEZIER_HANDLE_AUTO;
-  geom.calculate_bezier_auto_handles();
-  geom.tag_positions_changed();
-
-  return point_index;
-}
-
-void ED_paintcurve_geometry_clear(PaintCurve *pc)
-{
-  if (pc == nullptr || !paintcurve_geometry_runtime_is_initialized(pc->geometry.wrap())) {
-    return;
-  }
-  /* Reuses the bezier initializer with zero points rather than resizing in place: it is the one
-   * path that leaves an empty geometry in the exact state the paint curve operators expect. */
-  paintcurve_geometry_init_bezier(pc->geometry.wrap(), 0);
-  pc->active_curve = 0;
-  pc->add_index = 0;
-}
-
-void ED_paintcurve_geometry_points_set(PaintCurve *pc,
-                                       const Span<float3> positions,
-                                       const Span<float> radii,
-                                       const bool cyclic)
-{
-  if (pc == nullptr) {
-    return;
-  }
-  bke::CurvesGeometry &geom = pc->geometry.wrap();
-  /* Leaves exactly the state the paint curve operators expect of a fresh curve: one bezier spline,
-   * the paint-curve resolution and AUTO handle types. It reassigns the geometry outright, which is
-   * what makes this a rebuild rather than an edit -- every previous attribute goes with it. */
-  paintcurve_geometry_init_bezier(geom, int(positions.size()));
-  pc->active_curve = 0;
-  pc->add_index = int(positions.size());
-  if (positions.is_empty()) {
-    return;
-  }
-
-  geom.positions_for_write().copy_from(positions);
-  MutableSpan<float> dst_radii = geom.radius_for_write();
-  if (radii.is_empty()) {
-    dst_radii.fill(1.0f);
-  }
-  else {
-    dst_radii.copy_from(radii);
-  }
-  if (cyclic) {
-    geom.cyclic_for_write().fill(true);
-  }
-
-  /* The same order #ED_paintcurve_control_curve_for_patch relies on: the handle position
-   * attributes have to exist before the recompute, which otherwise returns silently. One call for
-   * the whole curve is the entire point of this function. */
-  geom.handle_positions_left_for_write();
-  geom.handle_positions_right_for_write();
-  geom.calculate_bezier_auto_handles();
-  geom.tag_positions_changed();
-}
 
 bke::CurvesGeometry ED_paintcurve_control_curve_for_patch(const PaintCurve &pc,
                                                           const int spline_index)

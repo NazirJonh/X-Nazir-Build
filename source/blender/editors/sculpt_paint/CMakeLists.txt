@@ -497,6 +497,7 @@ if(WITH_GTESTS)
     tests/paint_curve_patch_params_revision_test.cc
     tests/paint_vector_serialize_test.cc
     tests/roll_spline_test.cc
+    tests/paint_curve_point_insert_test.cc
   )
   set(TEST_INC
   )

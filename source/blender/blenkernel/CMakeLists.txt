@@ -268,6 +268,7 @@ set(SRC
   intern/paint_blend.cc
   intern/paint_brush_group_override.cc
   intern/paint_canvas.cc
+  intern/paint_curve.cc
   intern/paint_layer_formula.cc
   intern/paint_layers/paint_layers.cc
   intern/paint_layers/paint_layers_anchor_point.cc
@@ -624,6 +625,8 @@ set(SRC
   BKE_paint_blend.hh
   BKE_paint_bvh.hh
   BKE_paint_bvh_pixels.hh
+  BKE_paint_curve.hh
+  BKE_paint_curve_geometry.hh
   BKE_paint_layers.hh
   BKE_paint_layers_asset.hh
   BKE_paint_layers_composite.hh

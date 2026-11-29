@@ -382,7 +382,8 @@ void paintcurve_build_screen_points_from_geometry(const bke::CurvesGeometry &geo
   const Span<float3> positions = geom.positions();
   const std::optional<Span<float3>> handles_left = geom.handle_positions_left();
   const std::optional<Span<float3>> handles_right = geom.handle_positions_right();
-  const VArray<float> radii = geom.radius();
+  const VArray<float> radii = *geom.attributes().lookup_or_default<float>(
+      "radius", bke::AttrDomain::Point, PAINT_CURVE_RADIUS_DEFAULT);
 
   for (const int i : IndexRange(point_num)) {
     PaintCurvePoint &pcp = r_screen_points[i];
@@ -666,7 +667,7 @@ void paintcurve_radius_handle_screen_get_from_geometry(const bke::CurvesGeometry
   }
 
   const float2 perp(-tangent.y, tangent.x);
-  const float radius = max_ff(geom.radius()[point_index], 0.0f);
+  const float radius = paintcurve_geom_radius_get(geom, point_index);
   const float len = PAINT_CURVE_RADIUS_HANDLE_MIN_OFFSET +
                     radius * PAINT_CURVE_RADIUS_HANDLE_BASE_LEN;
 
@@ -830,7 +831,7 @@ void paintcurve_angle_handle_screen_get_from_geometry(
     tangent = math::normalize(tangent);
   }
 
-  const float radius_factor = max_ff(geom.radius()[point_index], 0.0f);
+  const float radius_factor = paintcurve_geom_radius_get(geom, point_index);
   /* 0.6 * the radius handle's own reach, with a floor so a tiny stamp still draws a grabbable
    * arc. */
   const float arc_radius = std::max(0.6f * radius_factor * PAINT_CURVE_RADIUS_HANDLE_BASE_LEN,

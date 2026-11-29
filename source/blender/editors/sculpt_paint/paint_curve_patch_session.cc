@@ -136,50 +136,11 @@ bke::CurvesGeometry curve_patch_control_curve_from_points(const Span<float3> pos
   BLI_assert(positions.size() == radii.size());
 
   bke::CurvesGeometry curve;
-  paintcurve_geometry_init_bezier(curve, int(positions.size()));
-  if (positions.is_empty()) {
-    return curve;
-  }
-
-  curve.positions_for_write().copy_from(positions);
-  /* `paintcurve_geometry_init_bezier()` never touches the "radius" attribute, so without this it
-   * silently falls back to `bke::CurvesGeometry::radius()`'s generic 0.01 default (meant for
-   * hair-curve-style geometry) instead of this codebase's own paint-curve convention of 1.0 =
-   * "full brush size" (see `paintcurve_geometry_add_point()`, `paint_curve.cc:621`). At 0.01 the
-   * radius-handle's screen offset is only ~10px from the pivot -- barely past its own 10px hit
-   * threshold, making it effectively unclickable. */
-  curve.radius_for_write().copy_from(radii);
-  if (cyclic) {
-    curve.cyclic_for_write().fill(true);
-  }
-
-  /* `paintcurve_geometry_init_bezier()` sets the handle TYPES to AUTO but never creates the handle
-   * POSITION attributes, and
-   * `calculate_bezier_auto_handles()`/`calculate_bezier_aligned_handles()` early-out when those
-   * attributes are absent (`curves_geometry.cc`). So without materializing them first, the AUTO
-   * handle positions are never computed, the evaluated Bezier collapses to the origin (confirmed
-   * via `eval_first=(0,0,0) eval_last=(0,0,0) eval_dist=0` in the debug log), and the first
-   * re-stamp builds a zero-length spline that writes no relief -- which is why the initial preview
-   * was invisible until the user's first point drag. That drag worked only because its handler had
-   * already created the handle-position attributes via `_for_write` accessors. Add both attributes
-   * here (the
-   * `_for_write` accessors create them, zero-filled), then compute the AUTO/aligned handle
-   * positions from the control points, in the same order every position mutation in
-   * `paint_curve.cc` uses. */
-  curve.handle_positions_left_for_write();
-  curve.handle_positions_right_for_write();
-  curve.calculate_bezier_auto_handles();
-  curve.calculate_bezier_aligned_handles();
-  if (cyclic) {
-    /* `cyclic` is topology, and the init above tagged before it was written -- the same order
-     * `SCULPT_OT_curve_patch_toggle_cyclic` uses when it flips the flag on a live curve. */
-    curve.tag_topology_changed();
-  }
-  /* Mirrors every other position mutation in `paint_curve.cc` (e.g. `paintcurve_point_add()`):
-   * invalidates cached evaluated data so the first `curve_patch_restore_and_restamp()` call sees
-   * the real, just-set positions rather than the freshly-constructed curve's stale/default cache.
-   */
-  curve.tag_positions_changed();
+  /* One shared batch builder for every "whole curve from points" path: it materializes the
+   * paint-curve radius default (1.0, not the hair 0.01), the handle position attributes, and the
+   * auto/aligned handles, so the evaluated Bezier is not left collapsed at the origin. The same
+   * primitive backs RNA `points_set()`. */
+  paintcurve_geometry_points_set(curve, positions, radii, cyclic);
   return curve;
 }
 

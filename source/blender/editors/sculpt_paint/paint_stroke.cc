@@ -33,6 +33,7 @@
 
 #include "RNA_access.hh"
 
+#include "BKE_attribute.hh"
 #include "BKE_brush.hh"
 #include "BKE_colortools.hh"
 #include "BKE_context.hh"
@@ -2304,7 +2305,9 @@ bool PaintStroke::curve_end(bContext *C, wmOperator *op)
 
     Vector<float> eval_radii(eval.size());
     geom.ensure_can_interpolate_to_evaluated();
-    geom.interpolate_to_evaluated(VArraySpan(geom.radius()), eval_radii.as_mutable_span());
+    const VArray<float> radii = *geom.attributes().lookup_or_default<float>(
+        "radius", bke::AttrDomain::Point, PAINT_CURVE_RADIUS_DEFAULT);
+    geom.interpolate_to_evaluated(VArraySpan(radii), eval_radii.as_mutable_span());
 
     paint_runtime->overlap_factor = paint_stroke_integrate_overlap(br, 1.0);
     float length_residue = 0.0f;

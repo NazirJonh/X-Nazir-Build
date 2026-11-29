@@ -90,12 +90,13 @@ const EnumPropertyItem rna_enum_curve_normal_mode_items[] = {
 
 #  include "BKE_attribute.hh"
 #  include "BKE_curves.hh"
+#  include "BKE_paint_curve.hh"
+#  include "BKE_paint_curve_geometry.hh"
 #  include "BKE_report.hh"
 
 #  include "DEG_depsgraph.hh"
 
 #  include "ED_curves.hh"
-#  include "ED_paint.hh"
 
 #  include "WM_api.hh"
 #  include "WM_types.hh"
@@ -251,12 +252,21 @@ static void rna_CurvePoint_location_set(PointerRNA *ptr, const float value[3])
   copy_v3_v3(co, value);
 }
 
+/** PaintCurve points follow the paint-curve radius convention; Curves keeps its own default. */
+static bool rna_curve_point_is_paint_curve(const PointerRNA *ptr)
+{
+  return ptr->owner_id != nullptr && GS(ptr->owner_id->name) == ID_PC;
+}
+
 static float rna_CurvePoint_radius_get(PointerRNA *ptr)
 {
   const bke::CurvesGeometry &geom = curves_geometry_from_owner(ptr);
   const bke::AttributeAccessor attributes = geom.attributes();
+  const float default_radius = rna_curve_point_is_paint_curve(ptr) ?
+                                   PAINT_CURVE_RADIUS_DEFAULT :
+                                   0.0f;
   const VArray radii = *attributes.lookup_or_default<float>(
-      "radius", bke::AttrDomain::Point, 0.0f);
+      "radius", bke::AttrDomain::Point, default_radius);
   return radii[rna_CurvePoint_index_get_const(ptr)];
 }
 
@@ -264,12 +274,18 @@ static void rna_CurvePoint_radius_set(PointerRNA *ptr, float value)
 {
   bke::CurvesGeometry &geom = curves_geometry_from_owner(ptr);
   bke::MutableAttributeAccessor attributes = geom.attributes_for_write();
-  bke::AttributeWriter radii = attributes.lookup_or_add_for_write<float>("radius",
-                                                                         bke::AttrDomain::Point);
+  const bool existed = attributes.contains("radius");
+  bke::SpanAttributeWriter<float> radii = attributes.lookup_or_add_for_write_span<float>(
+      "radius", bke::AttrDomain::Point);
   if (!radii) {
     return;
   }
-  radii.varray.set(rna_CurvePoint_index_get_const(ptr), value);
+  /* Materializing the attribute for a PaintCurve must not zero the other points: 1.0 is that
+   * codebase's "full brush size" default. Curves keep the attribute's generic default. */
+  if (!existed && rna_curve_point_is_paint_curve(ptr)) {
+    radii.span.fill(PAINT_CURVE_RADIUS_DEFAULT);
+  }
+  radii.span[rna_CurvePoint_index_get_const(ptr)] = value;
   /* Not optional: a writer destroyed without it asserts in debug builds (#FinishCallChecker) and
    * leaves the attribute's change tagging undone in release ones. */
   radii.finish();
@@ -366,7 +382,7 @@ void rna_curve_geometry_update_data(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
   ID *id = ptr->owner_id;
   if (GS(id->name) == ID_PC) {
-    ED_paintcurve_geometry_update_after_edit(reinterpret_cast<PaintCurve *>(id));
+    BKE_paint_curve_update_after_edit(reinterpret_cast<PaintCurve *>(id));
     WM_main_add_notifier(NC_SCENE | ND_TOOLSETTINGS, nullptr);
     return;
   }

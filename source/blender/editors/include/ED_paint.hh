@@ -227,59 +227,9 @@ void ED_paintcurve_detach_source(bContext *C);
 /** Commit radius edits from transform (Curve Shrink/Fatten) to paint-curve data. */
 void ED_paintcurve_flush_radius_transform(bContext *C, struct PaintCurve *pc);
 
-/* `paint_curve_geometry.cc`, for callers outside this module -- the RNA layer. The geometry
- * helpers themselves live in the module-private `paint_curve_intern.hh`. */
-
-/**
- * Recompute what a control-point edit invalidates: the auto/aligned bezier handles.
- *
- * A no-op on an uninitialized or empty geometry, and on one whose handle position attributes were
- * never created. Call after changing point positions from outside the paint-curve operators; those
- * recompute for themselves.
- *
- * Pushes no undo step. A caller reached through RNA is covered by the global memfile undo, which
- * is how comparable RNA edits behave; #ED_paintcurve_undo_push_begin serves the modal operators.
- */
-void ED_paintcurve_geometry_update_after_edit(struct PaintCurve *pc);
-
-/**
- * Append one control point at the end of the active spline, starting a spline when the geometry is
- * empty, and return its point index.
- *
- * `radius` follows this codebase's paint-curve convention, where 1.0 means "full brush size" --
- * NOT #blender::bke::CurvesGeometry::radius()'s hair-oriented 0.01 default.
- *
- * The point gets AUTO bezier handles, unlike the ALIGN ones an interactive click leaves: a click
- * is the first half of a gesture that drags the handle out next, while a caller here supplies
- * positions and nothing else.
- */
-int ED_paintcurve_geometry_add_point(struct PaintCurve *pc, const float position[3], float radius);
-
-/** Drop every point and spline, leaving an empty but initialized geometry. */
-void ED_paintcurve_geometry_clear(struct PaintCurve *pc);
-
-/**
- * Replace the whole geometry with a single bezier spline built from `positions`.
- *
- * The batch counterpart of #ED_paintcurve_geometry_add_point, which recomputes the auto handles of
- * the whole curve on every call -- building an N-point curve with it costs N full recomputes. This
- * one recomputes once.
- *
- * `radii` is either empty, in which case every point gets 1.0, or the same length as `positions`.
- * The value follows this codebase's paint-curve convention, where 1.0 means "full brush size" and
- * NOT #blender::bke::CurvesGeometry::radius()'s hair-oriented 0.01 default.
- *
- * Points get AUTO handles, for the reason #ED_paintcurve_geometry_add_point gives: a caller that
- * supplies positions and nothing else has no handles to place, and ALIGNED ones sitting on top of
- * their points would make the curve a polyline.
- *
- * Replaces EVERYTHING, splines and point attributes alike -- a paint curve holding several splines
- * cannot be rebuilt spline by spline through this call.
- */
-void ED_paintcurve_geometry_points_set(struct PaintCurve *pc,
-                                       Span<float3> positions,
-                                       Span<float> radii,
-                                       bool cyclic);
+/* `paint_curve_geometry.cc`, for callers outside this module -- the RNA layer. The pure
+ * paint-curve point operations and the post-edit update moved to `BKE_paint_curve.hh` /
+ * `BKE_paint_curve_geometry.hh`; the editor-side helpers live in `paint_curve_geometry.hh`. */
 
 /**
  * One spline of a paint curve, as the Curve Patch build wants it: a standalone single-spline
@@ -688,7 +638,8 @@ void ED_image_shape_transform_gizmo_setup(wmGizmoGroupType *gzgt);
  * operator's modal yields LEFTMOUSE to the gizmo when this returns true. */
 bool ED_image_shape_transform_gizmo_hit(const bContext *C, const int mval[2]);
 
-/** Runtime "Transform" mode of the live Vector session in \a sima (cage of a parametric shape without an analytic SDF). */
+/** Runtime "Transform" mode of the live Vector session in \a sima (cage of a parametric shape
+ * without an analytic SDF). */
 bool ED_image_shape_transform_is_active(SpaceImage *sima);
 
 /** Handle-edit mode of the live Vector session in \a sima (the Image Editor shape header). */

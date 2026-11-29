@@ -29,6 +29,7 @@
 #include "BKE_attribute.h"
 #include "BKE_colorband.hh"
 #include "BKE_paint.hh"
+#include "BKE_paint_curve.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_material_sync.hh"
 
@@ -633,7 +634,7 @@ static void rna_PaintCurve_active_curve_range(
 
 static int rna_PaintCurve_add_point(PaintCurve *pc, const float position[3], const float radius)
 {
-  const int index = ED_paintcurve_geometry_add_point(pc, position, radius);
+  const int index = BKE_paint_curve_point_add(pc, position, radius);
   WM_main_add_notifier(NC_SCENE | ND_TOOLSETTINGS, nullptr);
   return index;
 }
@@ -663,15 +664,102 @@ static void rna_PaintCurve_points_set(PaintCurve *pc,
                 int(radii_span.size()));
     return;
   }
-  ED_paintcurve_geometry_points_set(
+  BKE_paint_curve_points_set(
       pc, Span(reinterpret_cast<const float3 *>(positions), points_num), radii_span, cyclic);
   WM_main_add_notifier(NC_SCENE | ND_TOOLSETTINGS, nullptr);
 }
 
 static void rna_PaintCurve_clear(PaintCurve *pc)
 {
-  ED_paintcurve_geometry_clear(pc);
+  BKE_paint_curve_clear(pc);
   WM_main_add_notifier(NC_SCENE | ND_TOOLSETTINGS, nullptr);
+}
+
+/* Per-point access to one control point, for scripts that adjust an existing curve instead of
+ * rebuilding it whole with points_set(). Every index is a GLOBAL point index -- points of every
+ * spline in storage order, the same index add_point() returns. Radius is already editable through
+ * the `points` collection (`points[i].radius`), so it is deliberately not duplicated here.
+ *
+ * The reads answer the per-attribute default when the index cannot be resolved (the same
+ * "callers may query freely" contract the stamp attributes have); the writes report an error
+ * instead, which Python turns into a RuntimeError -- a typo'd index must not look like a
+ * successful no-op. None of these needs a context: everything lives on the curve's geometry.
+ * None of them records an undo step either: a Python mutation creates none by itself, and the
+ * paint-curve undo step is the operators' (#ED_paintcurve_undo_push_begin). */
+
+static float rna_PaintCurve_point_opacity_get(PaintCurve *pc, const int index)
+{
+  return BKE_paint_curve_point_opacity_get(pc, index);
+}
+
+static bool rna_PaintCurve_point_opacity_set(PaintCurve *pc,
+                                             ReportList *reports,
+                                             const int index,
+                                             const float value)
+{
+  if (!BKE_paint_curve_point_opacity_set(pc, index, value)) {
+    BKE_reportf(reports, RPT_ERROR, "PaintCurve: point index %d is out of range", index);
+    return false;
+  }
+  WM_main_add_notifier(NC_SCENE | ND_TOOLSETTINGS, nullptr);
+  return true;
+}
+
+static float rna_PaintCurve_point_opacity_falloff_get(PaintCurve *pc, const int index)
+{
+  return BKE_paint_curve_point_opacity_falloff_get(pc, index);
+}
+
+static bool rna_PaintCurve_point_opacity_falloff_set(PaintCurve *pc,
+                                                     ReportList *reports,
+                                                     const int index,
+                                                     const float value)
+{
+  if (!BKE_paint_curve_point_opacity_falloff_set(pc, index, value)) {
+    BKE_reportf(reports, RPT_ERROR, "PaintCurve: point index %d is out of range", index);
+    return false;
+  }
+  WM_main_add_notifier(NC_SCENE | ND_TOOLSETTINGS, nullptr);
+  return true;
+}
+
+static int rna_PaintCurve_point_insert(PaintCurve *pc,
+                                       ReportList *reports,
+                                       const int index,
+                                       const float position[3],
+                                       const float radius,
+                                       const bool restamp)
+{
+  /* A clamped index is the documented behavior here (an append in the extreme), so out of range is
+   * not an error; the only failure is a null curve, which RNA cannot produce -- the report is the
+   * defensive tail of the unified error contract. */
+  const int point_index = BKE_paint_curve_point_insert(pc, index, position, radius, restamp);
+  if (point_index < 0) {
+    BKE_report(reports, RPT_ERROR, "PaintCurve: point could not be inserted");
+    return -1;
+  }
+  WM_main_add_notifier(NC_SCENE | ND_TOOLSETTINGS, nullptr);
+  return point_index;
+}
+
+static bool rna_PaintCurve_point_remove(PaintCurve *pc,
+                                        ReportList *reports,
+                                        const int index,
+                                        const bool restamp)
+{
+  if (!BKE_paint_curve_point_remove(pc, index, restamp)) {
+    /* One message for both refusals (the index is out of range, or the curve would drop below its
+     * two-point minimum): telling them apart would need the geometry accessors this file reaches
+     * only through blenkernel, and the caller can tell them apart from the curve itself. */
+    BKE_reportf(reports,
+                RPT_ERROR,
+                "PaintCurve: point index %d could not be removed (out of range, or the curve "
+                "would drop below two points)",
+                index);
+    return false;
+  }
+  WM_main_add_notifier(NC_SCENE | ND_TOOLSETTINGS, nullptr);
+  return true;
 }
 
 /* Everything both read-back functions do before they differ: resolve the brush's parameters,
@@ -2073,6 +2161,171 @@ static void rna_def_paint_curve(BlenderRNA *brna)
 
   func = RNA_def_function(srna, "clear", "rna_PaintCurve_clear");
   RNA_def_function_ui_description(func, "Remove all control points and splines");
+
+  /* Adjusting ONE control point of an existing curve, where points_set() would rebuild the whole
+   * geometry. Indices are GLOBAL point indices -- points of every spline in storage order, the
+   * same index add_point() returns. Radius is already writable through the `points` collection
+   * (`points[i].radius`), so only the attributes without an RNA counterpart get functions here.
+   * The getters answer the per-attribute default when the index cannot be resolved; the setters
+   * raise an error instead, so a typo'd index is not a successful no-op. None of these records an
+   * undo step: a Python mutation creates none by itself, only operator and UI-button invocations
+   * do. */
+
+  func = RNA_def_function(srna, "point_opacity_get", "rna_PaintCurve_point_opacity_get");
+  RNA_def_function_ui_description(
+      func,
+      "Per-point opacity multiplier of one control point, in [0, 1], layered on top of the "
+      "curve-wide opacity in both Ribbon and Stamps modes. Answers 1.0 when the point has no "
+      "opacity of its own or the index is out of range");
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "Control point index", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float(func,
+                       "opacity",
+                       1.0f,
+                       0.0f,
+                       1.0f,
+                       "Opacity",
+                       "The point's opacity multiplier, or 1.0 when it has none",
+                       0.0f,
+                       1.0f);
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "point_opacity_set", "rna_PaintCurve_point_opacity_set");
+  RNA_def_function_ui_description(
+      func,
+      "Set the per-point opacity multiplier of one control point, clamped to [0, 1]. The "
+      "attribute is created on the first write. Raises an error when the index is out of range");
+  RNA_def_function_flag(func, FUNC_USE_REPORTS);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "Control point index", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float(func,
+                       "value",
+                       1.0f,
+                       0.0f,
+                       1.0f,
+                       "Opacity",
+                       "Opacity multiplier, where 0 fades the point's stamp out entirely",
+                       0.0f,
+                       1.0f);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_boolean(
+      func, "changed", false, "Changed", "True when the point was found and written");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna,
+                          "point_opacity_falloff_get",
+                          "rna_PaintCurve_point_opacity_falloff_get");
+  RNA_def_function_ui_description(
+      func,
+      "Per-point opacity falloff of one control point, as a multiple of the curve's width -- the "
+      "arc-length reach of this point's opacity influence. Answers 1.0 when the point has no "
+      "falloff of its own or the index is out of range");
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "Control point index", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float(func,
+                       "falloff",
+                       1.0f,
+                       0.0f,
+                       100.0f,
+                       "Falloff",
+                       "The point's opacity falloff, or 1.0 when it has none",
+                       0.0f,
+                       100.0f);
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna,
+                          "point_opacity_falloff_set",
+                          "rna_PaintCurve_point_opacity_falloff_set");
+  RNA_def_function_ui_description(
+      func,
+      "Set the per-point opacity falloff of one control point, clamped to [0, 100]. The attribute "
+      "is created on the first write. Raises an error when the index is out of range");
+  RNA_def_function_flag(func, FUNC_USE_REPORTS);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "Control point index", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float(func,
+                       "value",
+                       1.0f,
+                       0.0f,
+                       100.0f,
+                       "Falloff",
+                       "Opacity falloff as a multiple of the curve's width",
+                       0.0f,
+                       100.0f);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_boolean(
+      func, "changed", false, "Changed", "True when the point was found and written");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "point_insert", "rna_PaintCurve_point_insert");
+  RNA_def_function_ui_description(
+      func,
+      "Insert a control point at the given index, on the spline that owns that point. An index at "
+      "or past the end appends to the active spline, starting one when the curve is empty; the "
+      "per-point look attributes are interpolated from the new point's neighbors. Every point at "
+      "or after the insert position shifts by one. Returns the new point's index, or -1 when it "
+      "could not be placed. Records no undo step -- a Python mutation never does; arrange one "
+      "through an operator if needed");
+  RNA_def_function_flag(func, FUNC_USE_REPORTS);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "Insert position", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float_vector(func,
+                              "position",
+                              3,
+                              nullptr,
+                              -FLT_MAX,
+                              FLT_MAX,
+                              "Position",
+                              "Control point position in object space",
+                              -FLT_MAX,
+                              FLT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float(func,
+                       "radius",
+                       1.0f,
+                       0.0f,
+                       FLT_MAX,
+                       "Radius",
+                       "Radius as a fraction of the brush size, where 1.0 is the full size",
+                       0.0f,
+                       100.0f);
+  RNA_def_boolean(func,
+                  "restamp",
+                  true,
+                  "Restamp",
+                  "Keep every point's stamp randomization stable across the insert. Disable when "
+                  "applying many edits in one pass, and materialize the seed once before them");
+  parm = RNA_def_int(func,
+                     "new_index",
+                     0,
+                     -1,
+                     INT_MAX,
+                     "Index",
+                     "Global index of the new point, or -1 when it could not be placed",
+                     -1,
+                     INT_MAX);
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "point_remove", "rna_PaintCurve_point_remove");
+  RNA_def_function_ui_description(
+      func,
+      "Remove one control point; the spline it sat on dissolves into its neighbors the same way "
+      "the interactive Delete works. Refused while the curve holds only two points -- a curve "
+      "that cannot give up a point and still describe a stroke is not truncated. Raises an error "
+      "when the index is out of range or the minimum would be undercut. Records no undo step -- "
+      "arrange one through an operator if needed");
+  RNA_def_function_flag(func, FUNC_USE_REPORTS);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "Control point index", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_boolean(func,
+                  "restamp",
+                  true,
+                  "Restamp",
+                  "Keep every point's stamp randomization stable across the removal. Disable when "
+                  "applying many edits in one pass, and materialize the seed once before them");
+  parm = RNA_def_boolean(
+      func, "removed", false, "Removed", "True when the point was removed");
+  RNA_def_function_return(func, parm);
 
   /* Reading a Curve Patch back out. Neither call stamps anything or opens an undo step; both need
    * the context only to reach the sculpt settings the brush's size is unified through, and the
@@ -4291,6 +4544,7 @@ static void rna_def_paint_shape_texture(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_TOOLSETTINGS, "rna_PaintShapeSettings_update");
 
   prop = RNA_def_property(srna, "tile_length", PROP_FLOAT, PROP_PIXEL);
+  /* The UI range covers the common tile sizes; the hard range keeps a typed value beyond it. */
   RNA_def_property_range(prop, 0.0f, 100000.0f);
   RNA_def_property_ui_range(prop, 0.0f, 4096.0f, 1.0f, 1);
   RNA_def_property_ui_text(
@@ -4927,6 +5181,7 @@ static void rna_def_paint_shape_settings(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_TOOLSETTINGS, "rna_PaintShapeSettings_update");
 
   prop = RNA_def_property(srna, "curve_pixels_per_unit", PROP_FLOAT, PROP_PIXEL);
+  /* The UI range covers sane drawing scales; the hard range keeps a typed value beyond it. */
   RNA_def_property_range(prop, 1.0f, 100000.0f);
   RNA_def_property_ui_range(prop, 1.0f, 1000.0f, 1.0f, 1);
   RNA_def_property_ui_text(
@@ -5886,6 +6141,7 @@ static void rna_def_image_paint(BlenderRNA *brna)
 
   prop = RNA_def_property(srna, "select_fill_holes_px", PROP_INT, PROP_PIXEL);
   RNA_def_property_int_sdna(prop, nullptr, "select_fill_holes_px");
+  /* Hole areas scale with the canvas resolution; the cap only guards against nonsense values. */
   RNA_def_property_range(prop, 0, 100000);
   RNA_def_property_ui_text(
       prop, "Fill Holes", "Fill unselected holes smaller than this many pixels (0 = off)");

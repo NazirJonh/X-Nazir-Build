@@ -156,6 +156,69 @@ class PaintCurveRNATest(unittest.TestCase):
         point = tuple(self.pc.points[1].position)
         self.assertNotAlmostEqual(0.0, sum((handle[i] - point[i]) ** 2 for i in range(3)))
 
+    def test_point_insert_lands_at_the_index_it_names(self):
+        # A mid-curve insert lands on the point's own spline at the index the caller named: the
+        # return value is the new point's GLOBAL index -- the same index space add_point() answers
+        # in -- and every point at or after it shifts by one.
+        self.pc.points_set((0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0))
+        self.assertEqual(1, self.pc.point_insert(1, (0.5, 1.0, 0.0)))
+        self.assertEqual(4, len(self.pc.points))
+        self.assertAlmostEqual(0.5, self.pc.points[1].position[0])
+        self.assertAlmostEqual(1.0, self.pc.points[1].position[1])
+        # The tail shifted by one rather than being overwritten.
+        self.assertAlmostEqual(1.0, self.pc.points[2].position[0])
+        self.assertAlmostEqual(2.0, self.pc.points[3].position[0])
+
+    def test_point_insert_past_the_end_appends(self):
+        # The documented extreme of the same clamp: an index at or past the end appends to the
+        # active spline instead of refusing or wrapping.
+        self.pc.points_set((0.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+        self.assertEqual(2, self.pc.point_insert(99, (2.0, 0.0, 0.0)))
+        self.assertEqual(3, len(self.pc.points))
+        self.assertAlmostEqual(2.0, self.pc.points[2].position[0])
+
+    def test_points_radius_reads_the_paint_curve_default_without_an_attribute(self):
+        # Only "position" is a required attribute on a PaintCurve, so RNA can construct the
+        # absent-attribute state directly. It reads as the paint-curve default (1.0 = full brush
+        # size), NOT CurvesGeometry::radius()'s hair-oriented 0.01 and NOT zero.
+        self.pc.points_set((0.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+        self.pc.attributes.remove(self.pc.attributes["radius"])
+        for i in range(2):
+            self.assertAlmostEqual(1.0, self.pc.points[i].radius)
+
+    def test_points_radius_set_materializes_the_paint_curve_default(self):
+        # Writing one point's radius on a curve without a radius attribute must not zero the
+        # other points: the attribute is materialized with the paint-curve default.
+        self.pc.points_set((0.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+        self.pc.attributes.remove(self.pc.attributes["radius"])
+        self.pc.points[0].radius = 0.5
+        self.assertAlmostEqual(0.5, self.pc.points[0].radius)
+        self.assertAlmostEqual(1.0, self.pc.points[1].radius)
+
+    def test_point_remove_keeps_a_two_point_curve_intact(self):
+        # A curve that cannot give up a point and still describe a stroke is refused, not
+        # truncated -- the same floor the interactive Delete enforces.
+        self.pc.points_set((0.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+        with self.assertRaises(RuntimeError):
+            self.pc.point_remove(0)
+        self.assertEqual(2, len(self.pc.points))
+
+    def test_point_write_without_a_required_argument_raises_type_error(self):
+        self.pc.add_point((0.0, 0.0, 0.0))
+        # `position` is PARM_REQUIRED: the RNA call layer refuses before the C wrapper runs.
+        with self.assertRaises(TypeError):
+            self.pc.point_insert(0)
+
+    def test_point_writes_raise_on_an_out_of_range_index(self):
+        # The setters refuse a typo'd index instead of answering a silent False; the getters stay
+        # on the "callers may query freely" side of the contract and answer their defaults.
+        self.pc.add_point((0.0, 0.0, 0.0))
+        with self.assertRaises(RuntimeError):
+            self.pc.point_opacity_set(7, 0.5)
+        with self.assertRaises(RuntimeError):
+            self.pc.point_remove(7)
+        self.assertAlmostEqual(1.0, self.pc.point_opacity_get(7))
+
     def test_position_data_reads_the_same_values_as_points(self):
         self.pc.points_set((0.0, 0.0, 0.0, 1.0, 2.0, 3.0))
         flat = [0.0] * (len(self.pc.points) * 3)
@@ -405,7 +468,15 @@ class CurvePatchResultTest(unittest.TestCase):
     def test_use_evaluated_false_follows_the_original_mesh(self):
         # The displace pushes the evaluated surface off Z = 0 while the original stays flat, so the
         # two snapshots the ribbon is shrinkwrapped onto no longer agree.
-        self.target.modifiers.new("Displace", 'DISPLACE')
+        #
+        # A texture-less Displace moves by strength * 0.5. The core shrinkwrap deliberately only
+        # pulls samples within the brush radius (`params.radius`, half the brush's unprojected
+        # size -- ~0.07 with the Essentials Draw brush) and leaves anything farther alone rather
+        # than snapping the ribbon onto distant geometry. The default strength 1.0 moves the grid
+        # by 0.5, which is far outside that reach; keep the displacement well inside it so the
+        # evaluated/original snapshots actually differ.
+        displace = self.target.modifiers.new("Displace", 'DISPLACE')
+        displace.strength = 0.01
         bpy.context.view_layer.update()
 
         evaluated = self.pc.curve_patch_to_mesh(self.brush, target=self.target)

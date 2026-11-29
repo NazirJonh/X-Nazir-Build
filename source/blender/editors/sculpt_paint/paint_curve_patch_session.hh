@@ -569,17 +569,14 @@ inline bool curve_patch_session_cancel_applies(const CurvePatchSession &session,
 /**
  * Build a Curve Patch control curve from explicit positions and radii.
  *
- * Exists as one function because the sequence it performs is unforgiving. `paintcurve_geometry_
- * init_bezier()` creates the handle TYPES but not the handle POSITION attributes, and
- * `calculate_bezier_auto_handles()` silently EARLY-OUTS when those attributes are absent -- so
- * omitting any step produces no error, just a bezier collapsed to the origin and a silently empty
- * patch. Three callers would otherwise each have to know it.
+ * Delegates to the shared blenkernel batch builder
+ * (#paintcurve_geometry_points_set): one bezier spline, paint-curve radius defaults, materialized
+ * handle positions and one auto/aligned handle recompute. That sequence is unforgiving -- omitting
+ * the handle-position attributes leaves the evaluated Bezier collapsed at the origin -- and the
+ * same primitive now backs RNA `points_set()`, so the two paths cannot drift apart.
  *
  * `radii` must match `positions` in size, and carries this codebase's paint-curve convention where
  * 1.0 means "full brush size" -- NOT `bke::CurvesGeometry::radius()`'s hair-oriented 0.01 default.
- *
- * Lives in the editor layer, not in blenkernel, only because `paintcurve_geometry_init_bezier()`
- * does (`paint_curve_intern.hh`); nothing about the curve itself needs an editor.
  */
 bke::CurvesGeometry curve_patch_control_curve_from_points(Span<float3> positions,
                                                           Span<float> radii,

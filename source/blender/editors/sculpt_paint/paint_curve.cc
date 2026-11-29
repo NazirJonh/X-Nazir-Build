@@ -170,23 +170,6 @@ bool paintcurve_update_add_index_from_selection(PaintCurve *pc, const bke::Curve
   return true;
 }
 
-/** Match #subdivide_curves.cc: preserve aligned/auto boundary handles after segment split. */
-static int8_t paintcurve_aligned_or_free_handle_type(const int8_t handle_type)
-{
-  switch (handle_type) {
-    case BEZIER_HANDLE_FREE:
-      return BEZIER_HANDLE_FREE;
-    case BEZIER_HANDLE_AUTO:
-      return BEZIER_HANDLE_ALIGN;
-    case BEZIER_HANDLE_VECTOR:
-      return BEZIER_HANDLE_FREE;
-    case BEZIER_HANDLE_ALIGN:
-      return BEZIER_HANDLE_ALIGN;
-  }
-  BLI_assert_unreachable();
-  return BEZIER_HANDLE_FREE;
-}
-
 bool paint_curve_poll(bContext *C)
 {
   Object *ob = CTX_data_active_object(C);
@@ -592,136 +575,6 @@ bool paintcurve_surface_place(bContext *C,
   return false;
 }
 
-void paintcurve_geometry_add_point(bke::CurvesGeometry &geom,
-                                   const float3 &co,
-                                   const float3 &surface_normal,
-                                   const bool create_new_spline,
-                                   int &active_curve,
-                                   int &add_index)
-{
-  int global_insert_idx;
-  int add_index_in_spline;
-
-  /* The shift loop below only covers built-in attributes, so surface normals are moved
-   * separately. Written back after the mutable spans go out of scope: adding an attribute
-   * while they are alive would invalidate them. */
-  Vector<float3> normals_shifted;
-
-  if (create_new_spline) {
-    active_curve = paintcurve_geometry_add_spline(geom, 1);
-    global_insert_idx = geom.points_num() - 1;
-    add_index_in_spline = 0;
-  }
-  else {
-    const OffsetIndices<int> pbc = geom.points_by_curve();
-    const IndexRange spline_range = pbc[active_curve];
-    add_index_in_spline = std::clamp(add_index, 0, int(spline_range.size()));
-    global_insert_idx = spline_range.start() + add_index_in_spline;
-
-    const int old_total = geom.points_num();
-
-    normals_shifted.reserve(old_total + 1);
-    for (const int i : IndexRange(old_total)) {
-      normals_shifted.append(paintcurve_geom_get_surface_normal(geom, i));
-    }
-    normals_shifted.insert(global_insert_idx, float3(0.0f, 0.0f, 1.0f));
-
-    geom.resize(old_total + 1, geom.curves_num());
-
-    /* Shift offsets for all splines that come after the active one, and the sentinel.
-     * `resize` with the same curve count skips the sentinel update, so we must do it here. */
-    MutableSpan<int> offsets = geom.offsets_for_write();
-    for (int ci = active_curve + 1; ci <= geom.curves_num(); ci++) {
-      offsets[ci]++;
-    }
-
-    /* Shift point attributes to make room at global_insert_idx. */
-    MutableSpan<float3> positions = geom.positions_for_write();
-    MutableSpan<float3> handles_left = geom.handle_positions_left_for_write();
-    MutableSpan<float3> handles_right = geom.handle_positions_right_for_write();
-    MutableSpan<int8_t> types_left = geom.handle_types_left_for_write();
-    MutableSpan<int8_t> types_right = geom.handle_types_right_for_write();
-    MutableSpan<float> radii = geom.radius_for_write();
-    for (int i = old_total; i > global_insert_idx; i--) {
-      positions[i] = positions[i - 1];
-      handles_left[i] = handles_left[i - 1];
-      handles_right[i] = handles_right[i - 1];
-      types_left[i] = types_left[i - 1];
-      types_right[i] = types_right[i - 1];
-      radii[i] = radii[i - 1];
-    }
-
-    /* Curve Patch per-point stamp attributes: shift the trailing values over and give the new
-     * point interpolated ones. Pre-insert neighbors, so the first point of a spline has neither
-     * and takes the defaults. */
-    paintcurve_geom_stamp_attrs_insert(geom,
-                                       global_insert_idx,
-                                       add_index_in_spline > 0 ? global_insert_idx - 1 : -1,
-                                       add_index_in_spline < int(spline_range.size()) ?
-                                           global_insert_idx :
-                                           -1,
-                                       0.5f);
-  }
-
-  for (const int i : IndexRange(normals_shifted.size())) {
-    paintcurve_geom_set_surface_normal(geom, i, normals_shifted[i]);
-  }
-
-  /* Set new point data. */
-  geom.positions_for_write()[global_insert_idx] = co;
-  geom.handle_positions_left_for_write()[global_insert_idx] = co;
-  geom.handle_positions_right_for_write()[global_insert_idx] = co;
-  MutableSpan<int8_t> types_left = geom.handle_types_left_for_write();
-  MutableSpan<int8_t> types_right = geom.handle_types_right_for_write();
-  types_left[global_insert_idx] = BEZIER_HANDLE_ALIGN;
-  types_right[global_insert_idx] = BEZIER_HANDLE_ALIGN;
-  geom.radius_for_write()[global_insert_idx] = 1.0f;
-  paintcurve_geom_set_surface_normal(geom, global_insert_idx, surface_normal);
-
-  /* Preserve junction handle types when extending an existing spline. */
-  if (!create_new_spline) {
-    if (add_index_in_spline > 0) {
-      const int prev_idx = global_insert_idx - 1;
-      types_right[prev_idx] = paintcurve_aligned_or_free_handle_type(types_right[prev_idx]);
-      types_left[global_insert_idx] = BEZIER_HANDLE_ALIGN;
-    }
-    else if (add_index_in_spline == 0) {
-      const OffsetIndices<int> pbc = geom.points_by_curve();
-      if (pbc[active_curve].size() > 1) {
-        const int next_idx = global_insert_idx + 1;
-        types_left[next_idx] = paintcurve_aligned_or_free_handle_type(types_left[next_idx]);
-        types_right[global_insert_idx] = BEZIER_HANDLE_ALIGN;
-      }
-    }
-  }
-
-  /* Clear all selection, then mark the new point's active handle. */
-  paintcurve_geom_set_all_selection(geom, 0);
-  {
-    const OffsetIndices<int> pbc = geom.points_by_curve();
-    const int spline_size = pbc[active_curve].size();
-    uint8_t new_sel;
-    if (add_index_in_spline != 0) {
-      /* Appending — select right handle for next placement. */
-      geom.handle_types_right_for_write()[global_insert_idx] = BEZIER_HANDLE_ALIGN;
-      new_sel = 0x04; /* bit 2 = right handle */
-    }
-    else {
-      /* Prepending — select left handle for next placement. */
-      geom.handle_types_left_for_write()[global_insert_idx] = BEZIER_HANDLE_ALIGN;
-      new_sel = 0x01; /* bit 0 = left handle */
-    }
-    paintcurve_geom_set_selection(geom, global_insert_idx, new_sel);
-
-    /* Advance add_index within the active spline for the next click. */
-    add_index = (add_index_in_spline || spline_size == 1) ? (add_index_in_spline + 1) : 0;
-  }
-
-  geom.calculate_bezier_auto_handles();
-  geom.calculate_bezier_aligned_handles();
-  geom.tag_positions_changed();
-}
-
 /**
  * Convert a screen-space paint curve to object space before an edit made in a 3D viewport.
  *
@@ -1062,7 +915,7 @@ static wmOperatorStatus paintcurve_clear_exec(bContext *C, wmOperator *op)
   }
 
   ED_paintcurve_undo_push_begin(C, op->type->name);
-  ED_paintcurve_geometry_clear(pc);
+  BKE_paint_curve_clear(pc);
   if (pc->use_3d_space) {
     paintcurve_sync_to_source_if_3d(C, pc);
   }
@@ -1707,7 +1560,6 @@ int paintcurve_geometry_insert_point_at_segment(bke::CurvesGeometry &geom,
                                                 const float edge_t)
 {
   const int point_i2 = segment_index_next;
-  const int old_tot = geom.points_num();
   const int insert_index = segment_index + 1;
   const int8_t type_prev_right = geom.handle_types_right()[segment_index];
   const int8_t type_next_left = geom.handle_types_left()[point_i2];
@@ -1726,93 +1578,43 @@ int paintcurve_geometry_insert_point_at_segment(bke::CurvesGeometry &geom,
       handles_left_opt.value()[point_i2],
       geom.positions()[point_i2],
       edge_t);
-  const float radius_a = geom.radius_for_write()[segment_index];
-  const float radius_b = geom.radius_for_write()[point_i2];
+  const MutableSpan<float> radii_before = paintcurve_geom_radius_for_write(geom);
+  const float radius_a = radii_before[segment_index];
+  const float radius_b = radii_before[point_i2];
 
-  /* The shift loop below only covers the built-in attributes it names, so surface normals are
-   * moved separately -- exactly as #paintcurve_geometry_add_point does. Without this every point
-   * from the insertion onwards keeps its predecessor's normal, which surface snapping and the
-   * patch's surface wrap then read. Gathered before the resize and written back after: adding an
-   * attribute while the mutable spans below are alive would invalidate them. */
-  Vector<float3> normals_shifted;
-  normals_shifted.reserve(old_tot + 1);
-  for (const int i : IndexRange(old_tot)) {
-    normals_shifted.append(paintcurve_geom_get_surface_normal(geom, i));
-  }
-  /* The new point sits between its two neighbors, so its normal does too. */
-  normals_shifted.insert(
-      insert_index,
-      math::interpolate(normals_shifted[segment_index], normals_shifted[point_i2], edge_t));
-
-  geom.resize(old_tot + 1, geom.curves_num());
-
-  MutableSpan<int> offsets = geom.offsets_for_write();
-  for (int ci = active_curve + 1; ci <= geom.curves_num(); ci++) {
-    offsets[ci]++;
-  }
-
-  MutableSpan<float3> pos_w = geom.positions_for_write();
-  MutableSpan<float3> hl_w = geom.handle_positions_left_for_write();
-  MutableSpan<float3> hr_w = geom.handle_positions_right_for_write();
-  MutableSpan<int8_t> tl_w = geom.handle_types_left_for_write();
-  MutableSpan<int8_t> tr_w = geom.handle_types_right_for_write();
-  MutableSpan<float> radii = geom.radius_for_write();
-  for (int i = old_tot; i > insert_index; i--) {
-    pos_w[i] = pos_w[i - 1];
-    hl_w[i] = hl_w[i - 1];
-    hr_w[i] = hr_w[i - 1];
-    tl_w[i] = tl_w[i - 1];
-    tr_w[i] = tr_w[i - 1];
-    radii[i] = radii[i - 1];
-  }
-
-  /* Index of the segment's far end after the shift above. On the closing segment of a cyclic
-   * spline that end is the spline's FIRST point, which sits before the insertion and therefore
-   * does not shift; assuming `insert_index + 1` there would write into whatever point follows
-   * the spline -- the first control point of the next spline, if any. */
-  const int point_i2_shifted = point_i2 >= insert_index ? point_i2 + 1 : point_i2;
-
-  /* Update segment boundary handles (match #subdivide_bezier_segment in subdivide_curves.cc). */
-  hr_w[segment_index] = inserted.handle_prev;
-  pos_w[insert_index] = inserted.position;
-  hl_w[insert_index] = inserted.left_handle;
-  hr_w[insert_index] = inserted.right_handle;
-  radii[insert_index] = radius_a + (radius_b - radius_a) * edge_t;
-
+  /* The segment's own geometry: the de Casteljau split positions, the interpolated radius, and a
+   * surface normal interpolated between the two neighbors' (the new point sits between them).
+   * Everything else -- the resize, the attribute shifts, the junction types on the boundary
+   * handles, the stamp attributes, the selection -- is the shared primitive's. */
+  PaintCurvePointInsertParams params;
+  params.owner_curve = active_curve;
+  params.global_index = insert_index;
+  params.position = inserted.position;
+  params.surface_normal = math::interpolate(
+      paintcurve_geom_get_surface_normal(geom, segment_index),
+      paintcurve_geom_get_surface_normal(geom, point_i2),
+      edge_t);
+  params.handle_position_left = &inserted.left_handle;
+  params.handle_position_right = &inserted.right_handle;
+  /* Splitting a vector segment keeps it vector; otherwise the boundary handles follow the
+   * #subdivide_curves.cc junction rule. */
+  PaintCurveJunctionMode junction = PaintCurveJunctionMode::AlignedOrFree;
   if (segment_is_vector) {
-    tr_w[segment_index] = BEZIER_HANDLE_VECTOR;
-    tl_w[insert_index] = BEZIER_HANDLE_VECTOR;
-    tr_w[insert_index] = BEZIER_HANDLE_VECTOR;
-    hl_w[point_i2_shifted] = inserted.handle_next;
-    tl_w[point_i2_shifted] = BEZIER_HANDLE_VECTOR;
+    junction = PaintCurveJunctionMode::Vector;
   }
-  else {
-    tr_w[segment_index] = paintcurve_aligned_or_free_handle_type(type_prev_right);
-    tl_w[insert_index] = BEZIER_HANDLE_ALIGN;
-    tr_w[insert_index] = BEZIER_HANDLE_ALIGN;
-    hl_w[point_i2_shifted] = inserted.handle_next;
-    tl_w[point_i2_shifted] = paintcurve_aligned_or_free_handle_type(type_next_left);
-  }
-
-  /* Written back only here: the mutable spans above stay valid because nothing added an attribute
-   * while they were alive. */
-  for (const int i : IndexRange(normals_shifted.size())) {
-    paintcurve_geom_set_surface_normal(geom, i, normals_shifted[i]);
-  }
-
-  /* Curve Patch per-point stamp attributes: shift trailing values over and give the new point
-   * interpolated ones (texture stays Auto). The stamp attributes were NOT touched by the shift
-   * loop above, so the pre-insert neighbor indices still name their original values. */
-  paintcurve_geom_stamp_attrs_insert(geom, insert_index, segment_index, point_i2, edge_t);
-
-  geom.calculate_bezier_auto_handles();
-  geom.calculate_bezier_aligned_handles();
-  geom.tag_positions_changed();
-
-  paintcurve_geom_set_all_selection(geom, 0);
-  paintcurve_geom_set_selection(geom, insert_index, 0x02);
-
-  return insert_index;
+  params.handle_type_left = segment_is_vector ? BEZIER_HANDLE_VECTOR : BEZIER_HANDLE_ALIGN;
+  params.handle_type_right = segment_is_vector ? BEZIER_HANDLE_VECTOR : BEZIER_HANDLE_ALIGN;
+  params.radius = radius_a + (radius_b - radius_a) * edge_t;
+  params.prev_point_index = segment_index;
+  params.next_point_index = point_i2;
+  params.stamp_t = edge_t;
+  params.prev_junction = junction;
+  params.next_junction = junction;
+  /* Update segment boundary handles (match #subdivide_bezier_segment in subdivide_curves.cc). */
+  params.prev_right_handle_position = &inserted.handle_prev;
+  params.next_left_handle_position = &inserted.handle_next;
+  params.new_point_selection = PAINT_CURVE_SEL_POINT;
+  return paintcurve_geometry_insert_point_at(geom, params);
 }
 
 static bool paintcurve_insert_point_at_segment(

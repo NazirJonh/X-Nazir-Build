@@ -315,7 +315,7 @@ static void paintcurve_geometry_to_legacy_curve(Curve &curve,
       /* Avoid writing exactly 0: legacy re-import treats radius <= 0 as "never set" and
        * remaps it to 1.0 (full brush). Clamping to FLT_EPSILON preserves near-zero intent
        * while keeping the value distinguishable from the uninitialized sentinel. */
-      bezt.radius = max_ff(src_geom.radius()[src_i], FLT_EPSILON);
+      bezt.radius = max_ff(paintcurve_geom_radius_get(src_geom, src_i), FLT_EPSILON);
     }
 
     if (cyclic[spline_i]) {

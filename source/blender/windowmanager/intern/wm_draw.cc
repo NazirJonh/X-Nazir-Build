@@ -1577,6 +1577,14 @@ static bool wm_draw_update_test_window(Main *bmain, bContext *C, wmWindow *win)
   ED_screen_areas_iter (win, screen, area) {
     for (ARegion &region : area->regionbase) {
       wm_region_test_gizmo_do_draw(C, area, &region, true);
+      /* #ED_region_tag_redraw_cursor is used for area regions (the viewport listener tags the
+       * cursor on brush edits); the screen-level loop above only sees screen regions (menus), so
+       * without this the flag was never consumed and notifier-driven cursor redraws did not
+       * happen at all. */
+      if (region.runtime->do_draw_paintcursor) {
+        screen->do_draw_paintcursor = true;
+        region.runtime->do_draw_paintcursor = false;
+      }
       wm_region_test_render_do_draw(scene, depsgraph, area, &region);
 #ifdef WITH_XR_OPENXR
       wm_region_test_xr_do_draw(wm, area, &region);

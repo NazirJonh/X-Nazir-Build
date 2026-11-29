@@ -786,7 +786,7 @@ def _draw_mask_correction(panel, brush):
 
 
 def draw_mask_texture_panel(layout, context, brush, *, is_popover=False, show_grid=True,
-                            show_invert=True):
+                            show_invert=True, show_correction=True):
     """The Mask slot's texture grid and placement settings.
 
     Shared by the stock Texture Mask panel and the PBR channels panel. The Mask clips the stroke's
@@ -796,6 +796,9 @@ def draw_mask_texture_panel(layout, context, brush, *, is_popover=False, show_gr
     With ``show_grid=False`` only the placement settings are drawn. The PBR panel needs them next
     to the slot row, but must not put the image grid there: it competed with the channel rows for
     image drops.
+
+    ``show_correction=False`` leaves the Correction sub-panel out: the PBR panel draws it higher
+    up, as its own section, instead of inside Mask Transform Settings.
 
     ``mask_texture_strength_random`` is deliberately not gated by ``show_invert``: the PBR panel
     draws Invert itself beside the slot row, but the influence random still belongs to this shared
@@ -865,7 +868,7 @@ def draw_mask_texture_panel(layout, context, brush, *, is_popover=False, show_gr
 
     # "Correction Image" for the Mask slot: the switch in the socket menu owns the block, the
     # sub-panel below only draws its parameters and the block's own Apply Correction toggle.
-    if mask_tex_slot.texture is not None and brush.mask_correction is not None:
+    if show_correction and mask_tex_slot.texture is not None and brush.mask_correction is not None:
         col.separator()
         _draw_mask_correction(col, brush)
     return col
@@ -959,12 +962,20 @@ def draw_pbr_mask_slot(layout, context, brush):
         if material_paint.mask_source_has_texture:
             layout.prop(material_paint, "use_mask_source_invert", text="Invert Source")
 
+    # Its own section above Mask Transform Settings, not nested inside it: the correction is a
+    # property of the mask's content, while the transform places the texture that feeds it.
+    if brush.mask_texture is not None and brush.mask_correction is not None:
+        layout.separator()
+        _draw_mask_correction(layout, brush)
+
     transform_col = layout.column()
     transform_col.enabled = use_mask_texture
     header, panel = transform_col.panel("pbr_paint_mask_transform", default_closed=True)
     header.label(text="Mask Transform Settings")
     if panel:
-        draw_mask_texture_panel(panel, context, brush, show_grid=False, show_invert=False)
+        draw_mask_texture_panel(
+            panel, context, brush, show_grid=False, show_invert=False, show_correction=False,
+        )
 
 
 class TextureMaskPanel(BrushPanel):
@@ -3152,7 +3163,8 @@ def _draw_material_paint_source_correction(panel, channel):
     channel menu - so the panel never sits there with nothing to show. The header's button
     switches the effects off without removing the block, so the parameters stay put.
     Hue/Saturation/Value applies to the color channels only; a scalar channel's texture has no hue
-    to shift.
+    to shift. Curve applies to every channel (per RGB component for color); Smoothstep, Threshold
+    and Clamp apply to the scalar channels only.
     """
     correction = channel.correction
     if correction is None:
@@ -3205,6 +3217,33 @@ def _draw_material_paint_source_correction(panel, channel):
             box.prop(correction, "hue", text="Hue")
             box.prop(correction, "saturation", text="Saturation")
             box.prop(correction, "value", text="Value")
+
+    if channel.supports_scalar_correction:
+        col.separator()
+        col.prop(correction, "use_smoothstep", text="Smoothstep", toggle=True)
+        if correction.use_smoothstep:
+            box = col.box().column(align=True)
+            box.prop(correction, "smoothstep_min", text="Min")
+            box.prop(correction, "smoothstep_max", text="Max")
+            box.prop(correction, "smoothstep_softness", text="Softness")
+
+    col.separator()
+    col.prop(correction, "use_curve", text="Curve", toggle=True)
+    if correction.use_curve:
+        col.template_curve_mapping(correction, "curve", type='NONE')
+
+    if channel.supports_scalar_correction:
+        col.separator()
+        col.prop(correction, "use_threshold", text="Threshold", toggle=True)
+        if correction.use_threshold:
+            col.prop(correction, "threshold", text="Threshold")
+
+        col.separator()
+        col.prop(correction, "use_clamp", text="Clamp", toggle=True)
+        if correction.use_clamp:
+            box = col.box().column(align=True)
+            box.prop(correction, "clamp_min", text="Minimum")
+            box.prop(correction, "clamp_max", text="Maximum")
 
 
 def _draw_material_paint_source_texture(panel, context, channel, *, enabled=True):

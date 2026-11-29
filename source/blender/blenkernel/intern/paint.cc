@@ -44,6 +44,8 @@
 #include "BLI_resource_scope.hh"
 #include "BLI_set.hh"
 #include "BLI_string.h"
+/* For #BLI_time_now_seconds, the clock the correction preview window is measured against. */
+#include "BLI_time.h"
 #include "BLI_utildefines.h"
 #include "BLI_uuid.h"
 #include "BLI_vector.hh"
@@ -897,6 +899,164 @@ static void paint_apply_session_texture_overlay(Paint *paint, Brush *brush)
   BKE_brush_tag_unsaved_changes(brush);
 }
 
+/* -------------------------------------------------------------------- */
+/** \name Correction Preview Window
+ * \{ */
+
+/**
+ * Session-only state of the screen-space Correction preview: the window that opens when a
+ * #BrushMaterialPaintCorrection / #BrushMaskCorrection parameter is edited.
+ *
+ * Like #PaintRuntime::session_use_texture_overlay this describes the live paint session, not brush
+ * data, so a save/load or a restart must not resurrect a preview for an edit the file cannot
+ * represent. Every field lives in one object so #reset cannot leave one behind. The animation
+ * timer itself belongs to the editors (see paint_cursor.cc): this module only owns the time-based
+ * state, so #blenkernel does not depend on the window manager to notify.
+ */
+struct CorrectionPreviewWindow {
+  /** When the last edit happened; 0 keeps the window closed. */
+  double stamp = 0.0;
+  /** When the overlay appeared (first edit of this burst), for the fade-in. */
+  double opened_at = 0.0;
+  /** The brush whose correction was edited last; the window belongs to that brush only. */
+  const Brush *brush = nullptr;
+  /** True after a Material Paint channel correction edit, false after a Mask one. */
+  bool prefer_material = false;
+  /** The edited #eMaterialPaintChannel, or -1 when the last edit was not a channel. */
+  int channel = -1;
+  /** Monotonic cache key: bumped on every edit, never reused after a reset. */
+  uint64_t generation = 0;
+
+  /** Keep the preview visible this long after the last edit. */
+  static constexpr double hold_seconds = 3.0;
+  /** The overlay fades in this fast when it appears. */
+  static constexpr double fade_in_seconds = 0.15;
+  /** And fades out this fast once the hold elapsed. */
+  static constexpr double fade_out_seconds = 0.3;
+  /** Hold plus fade-out: how long the window can still be on screen. */
+  static constexpr double visible_seconds = hold_seconds + fade_out_seconds;
+
+  bool is_open() const;
+  float alpha() const;
+  double redraw_interval() const;
+  void reset();
+};
+
+static CorrectionPreviewWindow preview_window;
+
+bool CorrectionPreviewWindow::is_open() const
+{
+  /* The stamp is only compared, never dereferenced, so a window opened for a brush that was freed
+   * in the meantime cannot crash this check. */
+  return stamp != 0.0 && (BLI_time_now_seconds() - stamp) < visible_seconds;
+}
+
+float CorrectionPreviewWindow::alpha() const
+{
+  if (stamp == 0.0) {
+    return 0.0f;
+  }
+  const double now = BLI_time_now_seconds();
+  const double age = now - stamp;
+  const double since_open = now - opened_at;
+  if (since_open < fade_in_seconds) {
+    return float(since_open / fade_in_seconds);
+  }
+  if (age < hold_seconds) {
+    return 1.0f;
+  }
+  const double fade = (age - hold_seconds) / fade_out_seconds;
+  if (fade >= 1.0) {
+    return 0.0f;
+  }
+  return float(1.0 - fade);
+}
+
+double CorrectionPreviewWindow::redraw_interval() const
+{
+  if (stamp == 0.0) {
+    return 0.0;
+  }
+  const double now = BLI_time_now_seconds();
+  const double since_open = now - opened_at;
+  if (since_open < fade_in_seconds) {
+    return 1.0 / 60.0;
+  }
+  const double age = now - stamp;
+  if (age < hold_seconds) {
+    /* A single redraw when the hold expires starts the fade-out. */
+    return hold_seconds - age;
+  }
+  if (age < visible_seconds) {
+    return 1.0 / 60.0;
+  }
+  return 0.0;
+}
+
+void CorrectionPreviewWindow::reset()
+{
+  /* #generation stays monotonic: a preview cache keyed on it must never match a reopened window
+   * by coincidence. */
+  const uint64_t kept_generation = generation;
+  *this = CorrectionPreviewWindow{};
+  generation = kept_generation;
+}
+
+void BKE_paint_correction_preview_touch(const Brush &brush,
+                                        const bool prefer_material,
+                                        const int material_channel)
+{
+  const double now = BLI_time_now_seconds();
+  if (!preview_window.is_open()) {
+    preview_window.opened_at = now;
+  }
+  /* Stamp last: the hold is measured from the last edit, so a held slider keeps extending it. */
+  preview_window.brush = &brush;
+  preview_window.prefer_material = prefer_material;
+  preview_window.channel = material_channel;
+  preview_window.stamp = now;
+  /* The cache keys on this, so every edit that opens or extends the window shows its result. */
+  preview_window.generation++;
+}
+
+bool BKE_paint_correction_preview_active(const Brush &brush)
+{
+  /* Pointer comparison only: a window opened for another brush must not preview this one. */
+  return preview_window.brush == &brush && preview_window.is_open();
+}
+
+bool BKE_paint_correction_preview_material_preferred()
+{
+  return preview_window.prefer_material;
+}
+
+int BKE_paint_correction_preview_material_channel()
+{
+  return preview_window.channel;
+}
+
+float BKE_paint_correction_preview_alpha()
+{
+  return preview_window.alpha();
+}
+
+double BKE_paint_correction_preview_redraw_interval()
+{
+  return preview_window.redraw_interval();
+}
+
+uint64_t BKE_paint_correction_preview_generation()
+{
+  return preview_window.generation;
+}
+
+void BKE_paint_correction_preview_clear()
+{
+  preview_window.reset();
+}
+
+/** \} */
+
 static bool material_brush_preset_matches(const PaintMaterialBrushPreset &preset,
                                           const Brush &brush)
 {
@@ -1097,6 +1257,9 @@ bool BKE_paint_brush_set(Main *bmain,
 
   /* Invalidate overlay when brush changes to force texture reload. */
   if (brush_changed) {
+    /* The preview belongs to the correction parameters of the brush being left, so its window goes
+     * down with it; the new brush shows nothing until its own correction is edited. */
+    BKE_paint_correction_preview_clear();
     BKE_paint_invalidate_overlay_all();
     paint_apply_session_texture_overlay(paint, brush);
     BKE_paint_brush_group_overrides_apply(paint, previous_brush, brush);
@@ -1127,6 +1290,8 @@ bool BKE_paint_brush_set(Paint *paint, Brush *brush)
 
   /* Invalidate overlay when brush changes to force texture reload. */
   if (brush_changed) {
+    /* Same as the asset-reference overload: the preview belongs to the brush being left. */
+    BKE_paint_correction_preview_clear();
     BKE_paint_invalidate_overlay_all();
     paint_apply_session_texture_overlay(paint, brush);
     BKE_paint_brush_group_overrides_apply(paint, previous_brush, brush);

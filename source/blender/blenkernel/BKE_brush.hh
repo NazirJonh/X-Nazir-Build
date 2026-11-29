@@ -31,6 +31,9 @@ namespace blender {
 
 enum class PaintMode : int8_t;
 enum ePaintMaterialEraseMode : int8_t;
+/** Opaque here: `DNA_scene_types.h` defines it, and this header deliberately does not include it.
+ * The underlying type matches, so the preview slot below can hold one by value. */
+enum eMaterialPaintChannel : int8_t;
 struct Brush;
 struct BrushCurvePatchSlotChannel;
 struct BrushCurvePatchTextureSlot;
@@ -809,13 +812,76 @@ void BKE_brush_face_sets_texture_mode_set(Brush &brush, eBrushTextureDataMode mo
  * no channel has a #Tex for #RE_texture_evaluate to sample. Passed in rather than resolved here
  * because the bake it comes from lives in the editors, which blenkernel must not reach into.
  * \param material_source_mtex: Placement for \a material_source_ibuf; required alongside it.
+ * \param object_mode: The mode the preview stands in for. The Mode's Mask slot and the PBR Mask
+ * layer are resolved from it, so a corrected Mask previews the same coverage the stroke samples.
  */
 ImBuf *BKE_brush_gen_radial_control_imbuf(Brush *br,
+                                          eObjectMode object_mode,
                                           bool secondary,
                                           bool display_gradient,
                                           bool *r_is_color = nullptr,
                                           const ImBuf *material_source_ibuf = nullptr,
                                           const MTex *material_source_mtex = nullptr);
+
+/** Which slot the Correction preview resolves to; see #BKE_brush_correction_preview_slot_get. */
+struct BrushCorrectionPreviewSlot {
+  /** Null when there is nothing to preview. Otherwise points at DNA or at the caller's storage. */
+  const MTex *mtex = nullptr;
+  bool is_mask = false;
+  /** Mask sampling rules, valid when #is_mask. */
+  eBrushTextureSlot mask_slot = eBrushTextureSlot::Mask;
+  bool mask_invert = false;
+  /**
+   * The Material Paint channel when #is_mask is false. Zero is
+   * `PAINT_MATERIAL_CHANNEL_BASE_COLOR`: this header declares the enum opaquely, so the enumerator
+   * is not nameable here -- brush.cc asserts the correspondence.
+   */
+  eMaterialPaintChannel channel = eMaterialPaintChannel(0);
+};
+
+/**
+ * Resolve the slot the Correction preview should show for \a brush in \a object_mode:
+ *
+ * - An active Mask correction rides the Mask texture the stroke applies: the mode's Mask slot from
+ *   #BKE_brush_mask_slot_view_get (a PBR brush's #Brush.mask_mtex layer where the mode's own slot
+ *   has no texture). It is skipped when the stroke would not apply that texture either (Mask slot
+ *   switched off in the PBR settings); the coverage pipeline takes the slot's own invert.
+ * - Otherwise the first channel in #BKE_paint_material_channel_preview_order() whose "Correction
+ *   Image" is switched on and has a usable texture. A channel source never takes the brush
+ *   texture's invert.
+ *
+ * \param prefer_material: When true only a Material channel is previewed, otherwise only the Mask.
+ * Only the system the user edited is previewed; the other is never substituted, so editing a
+ * channel can never surface the Mask (and vice versa).
+ * \param preferred_channel: The channel whose correction was just edited; tried first, then the
+ * usual preview order. -1 = no preference.
+ * \param r_storage: Storage for the resolved channel #MTex; #BrushCorrectionPreviewSlot.mtex may
+ * point at it.
+ */
+BrushCorrectionPreviewSlot BKE_brush_correction_preview_slot_get(const Brush &brush,
+                                                                 eObjectMode object_mode,
+                                                                 bool prefer_material,
+                                                                 int preferred_channel,
+                                                                 MTex &r_storage);
+
+/**
+ * Bake the brush's corrected texture into a screen-space preview image (see the Correction
+ * preview window in `BKE_paint.hh`). Builds the texture the corrected stroke would read from the
+ * resolved slot, with the corrections applied, and bakes the brush falloff into alpha so the
+ * preview reads as one dab. Returns null when there is nothing to preview; free with
+ * #IMB_freeImBuf.
+ *
+ * \param prefer_material: See #BKE_brush_correction_preview_slot_get.
+ * \param preferred_channel: The channel whose correction was just edited; tried first, then the
+ * usual preview order. -1 = no preference.
+ * \param r_is_color: When non-null, set true when the preview stores RGB rather than a single
+ * intensity channel (mirrors #BKE_brush_gen_radial_control_imbuf).
+ */
+ImBuf *BKE_brush_gen_correction_preview_imbuf(Brush &br,
+                                              eObjectMode object_mode,
+                                              bool prefer_material,
+                                              int preferred_channel,
+                                              bool *r_is_color = nullptr);
 
 /* Unified strength size and color. */
 

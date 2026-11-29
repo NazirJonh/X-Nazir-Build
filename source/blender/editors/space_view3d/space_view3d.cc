@@ -1855,6 +1855,9 @@ void ED_spacetype_view3d()
   art->regionid = RGN_TYPE_WINDOW;
   art->keymapflag = ED_KEYMAP_GIZMO | ED_KEYMAP_TOOL | ED_KEYMAP_GPENCIL;
   art->draw = view3d_main_region_draw;
+  /* Screen-space brush Correction preview (paint_cursor.cc): a region overlay, not a paint cursor,
+   * so it also draws while the mouse edits the N-panel. */
+  art->draw_overlay = ED_paint_correction_preview_overlay_draw;
   art->init = view3d_main_region_init;
   art->exit = view3d_main_region_exit;
   art->free = view3d_main_region_free;

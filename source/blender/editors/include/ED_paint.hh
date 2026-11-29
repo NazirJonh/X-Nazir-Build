@@ -973,6 +973,17 @@ void ED_paint_image_select_view3d_draw_cb_register(ARegionType *art);
 /** Free the global overlay cache (mask outline GPU batch), e.g. when a 3D Viewport closes. */
 void ED_paint_image_select_view3d_overlay_free();
 
+/* `paint_cursor.cc` - screen-space Correction preview overlay. */
+
+/**
+ * Draw the Correction preview in \a region. Registered as #ARegionType.draw_overlay for the 3D
+ * Viewport and Image Editor main regions: that pass runs for every visible region, so the preview
+ * stays visible while the user edits a Correction parameter from a panel (where no paint cursor is
+ * drawn). The dab is drawn at the region's center at a fixed screen size, since it answers "what
+ * will this correction look like", not "where will it land".
+ */
+void ED_paint_correction_preview_overlay_draw(const bContext *C, ARegion *region);
+
 /* `mesh/paint_hide.cc` */
 
 namespace ed::sculpt_paint::hide {

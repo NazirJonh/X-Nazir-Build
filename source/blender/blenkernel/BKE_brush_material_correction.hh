@@ -6,7 +6,8 @@
  * \ingroup bke
  *
  * Source-image correction ("Correction Image") of a material paint channel: the pointwise
- * Levels / Hue-Saturation-Value / Invert stack, the answers every consumer needs about it
+ * Levels / Smoothstep / Curve / Threshold / Clamp / Hue-Saturation-Value / Invert stack, the
+ * answers every consumer needs about it
  * (whether a channel has one, its identity hash), the batch entry points, and the ownership
  * helpers that keep one copy per owner.
  *
@@ -29,6 +30,7 @@ struct BlendWriter;
 struct BrushMaterialPaint;
 struct BrushMaterialPaintChannel;
 struct BrushMaterialPaintCorrection;
+struct CurveMapping;
 
 enum eMaterialPaintChannel : int8_t;
 
@@ -82,8 +84,19 @@ struct BrushMaterialPaintCorrectionPrepared {
   float hsv_hue_shift = 0.0f;
   float hsv_saturation = 1.0f;
   float hsv_value = 1.0f;
+  float smoothstep_min = 0.0f;
+  float smoothstep_inv_span = 0.0f;
+  float smoothstep_softness = 1.0f;
+  float threshold = 0.5f;
+  float clamp_min = 0.0f;
+  float clamp_max = 1.0f;
+  const CurveMapping *curve = nullptr;
   bool use_levels = false;
   bool use_hsv = false;
+  bool use_smoothstep = false;
+  bool use_curve = false;
+  bool use_threshold = false;
+  bool use_clamp = false;
   bool invert = false;
   bool enabled = false;
 };
@@ -93,7 +106,8 @@ BrushMaterialPaintCorrectionPrepared BKE_brush_material_paint_correction_prepare
 
 /**
  * Applies the correction to an RGB sample in scene-linear space. No-op while the correction is
- * disabled. Fixed order: Levels, then Hue/Saturation/Value, then Invert.
+ * disabled. Fixed order: Levels, then Hue/Saturation/Value, then Curve, then Invert. The
+ * scalar-only stages (Smoothstep, Threshold, Clamp) are skipped.
  */
 void BKE_brush_material_paint_correction_apply_rgb(const BrushMaterialPaintCorrection &correction,
                                                    float rgb[3]);
@@ -119,8 +133,9 @@ void BKE_brush_material_paint_correction_apply_prepared_rgb_batch(
 
 /**
  * Applies the correction to a scalar sample in the channel's [value_min, value_max] range:
- * Levels through the range-relative t, then Invert. Hue/Saturation/Value has no meaning for a
- * scalar and is skipped. No-op while the correction is disabled.
+ * Levels, Smoothstep, Curve, Threshold, Clamp through the range-relative t, then Invert.
+ * Hue/Saturation/Value has no meaning for a scalar and is skipped. No-op while the correction is
+ * disabled.
  */
 float BKE_brush_material_paint_correction_apply_value(
     const BrushMaterialPaintCorrection &correction,

@@ -13,6 +13,7 @@
 #include "BKE_brush.hh"
 #include "BKE_global.hh"
 #include "BKE_brush_material_correction.hh"
+#include "BKE_colortools.hh"
 #include "BKE_gtest_base.hh"
 #include "BKE_idtype.hh"
 #include "BKE_image.hh"
@@ -3618,6 +3619,79 @@ TEST(paint_material_correction, scalar_levels_and_invert_use_the_channel_range)
   EXPECT_NEAR(BKE_brush_material_paint_correction_apply_value(correction, -1.0f, 1.0f, 0.5f),
               -0.5f,
               1e-6f);
+}
+
+TEST(paint_material_correction, scalar_smoothstep_threshold_clamp)
+{
+  BrushMaterialPaintCorrection correction;
+  correction.flag |= BRUSH_MATERIAL_PAINT_CORRECTION_ENABLED;
+
+  /* Smoothstep over 0..1 with full softness: 0.25 -> 0.15625 (the smoothstep of 0.25). */
+  correction.flag |= BRUSH_MATERIAL_PAINT_CORRECTION_SMOOTHSTEP;
+  correction.smoothstep_min = 0.0f;
+  correction.smoothstep_max = 1.0f;
+  correction.smoothstep_softness = 1.0f;
+  EXPECT_NEAR(BKE_brush_material_paint_correction_apply_value(correction, 0.0f, 1.0f, 0.25f),
+              0.15625f,
+              1e-6f);
+
+  /* Threshold at 0.5: below reads 0, at or above reads 1. */
+  correction.flag = short(BRUSH_MATERIAL_PAINT_CORRECTION_ENABLED |
+                          BRUSH_MATERIAL_PAINT_CORRECTION_THRESHOLD);
+  correction.threshold = 0.5f;
+  EXPECT_FLOAT_EQ(BKE_brush_material_paint_correction_apply_value(correction, 0.0f, 1.0f, 0.25f),
+                  0.0f);
+  EXPECT_FLOAT_EQ(BKE_brush_material_paint_correction_apply_value(correction, 0.0f, 1.0f, 0.75f),
+                  1.0f);
+
+  /* Clamp into 0.25..0.75. */
+  correction.flag = short(BRUSH_MATERIAL_PAINT_CORRECTION_ENABLED |
+                          BRUSH_MATERIAL_PAINT_CORRECTION_CLAMP);
+  correction.clamp_min = 0.25f;
+  correction.clamp_max = 0.75f;
+  EXPECT_NEAR(BKE_brush_material_paint_correction_apply_value(correction, 0.0f, 1.0f, 0.1f),
+              0.25f,
+              1e-6f);
+  EXPECT_NEAR(BKE_brush_material_paint_correction_apply_value(correction, 0.0f, 1.0f, 0.9f),
+              0.75f,
+              1e-6f);
+}
+
+TEST(paint_material_correction, curve_applies_to_rgb_and_scalar)
+{
+  BrushMaterialPaintCorrection correction;
+  correction.flag |= BRUSH_MATERIAL_PAINT_CORRECTION_ENABLED;
+  correction.flag |= BRUSH_MATERIAL_PAINT_CORRECTION_CURVE;
+  CurveMapping *curve = BKE_curvemapping_add(1, 0.0f, 0.0f, 1.0f, 1.0f);
+  correction.curve = curve;
+
+  /* The fresh curve is the identity, so both paths must return the input unchanged. */
+  float rgb[3] = {0.25f, 0.5f, 0.75f};
+  BKE_brush_material_paint_correction_apply_rgb(correction, rgb);
+  EXPECT_NEAR(rgb[0], 0.25f, 1e-4f);
+  EXPECT_NEAR(rgb[1], 0.5f, 1e-4f);
+  EXPECT_NEAR(rgb[2], 0.75f, 1e-4f);
+  EXPECT_NEAR(BKE_brush_material_paint_correction_apply_value(correction, 0.0f, 1.0f, 0.25f),
+              0.25f,
+              1e-4f);
+
+  BKE_curvemapping_free(curve);
+}
+
+TEST(paint_material_correction, curve_without_mapping_is_skipped)
+{
+  BrushMaterialPaintCorrection correction;
+  correction.flag |= BRUSH_MATERIAL_PAINT_CORRECTION_ENABLED;
+  correction.flag |= BRUSH_MATERIAL_PAINT_CORRECTION_CURVE;
+  correction.curve = nullptr;
+
+  EXPECT_FLOAT_EQ(BKE_brush_material_paint_correction_apply_value(correction, 0.0f, 1.0f, 0.25f),
+                  0.25f);
+  float rgb[3] = {0.25f, 0.5f, 0.75f};
+  BKE_brush_material_paint_correction_apply_rgb(correction, rgb);
+  EXPECT_FLOAT_EQ(rgb[0], 0.25f);
+  EXPECT_FLOAT_EQ(rgb[1], 0.5f);
+  EXPECT_FLOAT_EQ(rgb[2], 0.75f);
 }
 
 }  // namespace blender

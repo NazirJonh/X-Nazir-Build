@@ -1778,6 +1778,8 @@ void ED_spacetype_image()
   art->keymapflag = ED_KEYMAP_GIZMO | ED_KEYMAP_TOOL | ED_KEYMAP_FRAMES | ED_KEYMAP_GPENCIL;
   art->init = image_main_region_init;
   art->draw = image_main_region_draw;
+  /* Screen-space brush Correction preview (paint_cursor.cc), see the 3D Viewport registration. */
+  art->draw_overlay = ED_paint_correction_preview_overlay_draw;
   art->listener = image_main_region_listener;
   art->lock = REGION_DRAW_LOCK_BAKING;
   BLI_addhead(&st->regiontypes, art);

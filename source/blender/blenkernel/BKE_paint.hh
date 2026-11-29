@@ -177,6 +177,49 @@ uint64_t BKE_paint_get_overlay_texture_edit_count();
 void BKE_paint_reset_overlay_invalid(ePaintOverlayControlFlags flag);
 void BKE_paint_set_overlay_override(eOverlayFlags flag);
 
+/* -------------------------------------------------------------------- */
+/** \name Correction Preview Window
+ * \{ */
+
+/**
+ * Correction preview window (session-only, never saved): the screen-space overlay that shows the
+ * corrected brush texture after the user edits a Correction parameter
+ * (#BrushMaterialPaintCorrection / #BrushMaskCorrection).
+ *
+ * Each edit restarts the hold, so a held slider keeps the preview alive. The overlay fades in,
+ * holds for three seconds after the last edit and then fades out; the timer that drives the
+ * animation lives in the editors (see paint_cursor.cc): this module only owns the time-based
+ * state, so #blenkernel does not depend on the window manager to notify.
+ */
+
+/**
+ * Note that a correction parameter of \a brush was edited and re-open the preview window.
+ *
+ * \param prefer_material: Which correction system the overlay shows: true after a Material Paint
+ * channel correction was edited, false after a Mask correction.
+ * \param material_channel: The edited #eMaterialPaintChannel index, or -1 when the edit was not a
+ * Material Paint channel. The preview shows this channel instead of the first corrected one.
+ */
+void BKE_paint_correction_preview_touch(const Brush &brush,
+                                        bool prefer_material,
+                                        int material_channel);
+/** Whether the preview window is live for \a brush (including the fade-out). */
+bool BKE_paint_correction_preview_active(const Brush &brush);
+/** Whether the last edited correction belongs to Material Paint (else Mask). */
+bool BKE_paint_correction_preview_material_preferred();
+/** The edited Material Paint channel index, or -1 when the last edit was not a channel. */
+int BKE_paint_correction_preview_material_channel();
+/** Fade-in / hold / fade-out opacity in [0, 1]; 0 when the window is closed. */
+float BKE_paint_correction_preview_alpha();
+/** Seconds until the preview needs its next redraw (fade animation); 0 when it is done. */
+double BKE_paint_correction_preview_redraw_interval();
+/** Monotonic counter bumped on every #touch: the preview cache rebuilds when it changes. */
+uint64_t BKE_paint_correction_preview_generation();
+/** Reset the window state (brush switch, file load, exit). */
+void BKE_paint_correction_preview_clear();
+
+/** \} */
+
 /* Palettes. */
 
 Palette *BKE_palette_add(Main *bmain, const char *name);

@@ -262,13 +262,22 @@ enum eBrushMaterialPaintCorrectionFlag {
   BRUSH_MATERIAL_PAINT_CORRECTION_LEVELS = (1 << 2),
   /** Hue/Saturation/Value adjustment like the Hue/Saturation/Value shader node. */
   BRUSH_MATERIAL_PAINT_CORRECTION_HSV = (1 << 3),
+  /** Scalar channels: remap `Min..Max` with a smoothstep (Softness mixes linear/smooth). */
+  BRUSH_MATERIAL_PAINT_CORRECTION_SMOOTHSTEP = (1 << 4),
+  /** Pointwise curve on the channel's [0,1] t; color channels evaluate it per RGB component. */
+  BRUSH_MATERIAL_PAINT_CORRECTION_CURVE = (1 << 5),
+  /** Scalar channels: hard 0/1 at Threshold. */
+  BRUSH_MATERIAL_PAINT_CORRECTION_THRESHOLD = (1 << 6),
+  /** Scalar channels: clamp the [0,1] t. */
+  BRUSH_MATERIAL_PAINT_CORRECTION_CLAMP = (1 << 7),
 };
 
 /**
  * Pointwise correction of a channel's source image ("Correction Image"): adjustments applied to
  * every sampled texel of #BrushMaterialPaintChannel.source_mtex before the stroke uses it, so
- * the texture arrives prepared for projection. The order is fixed: Levels, then
- * Hue/Saturation/Value (color channels only), then Invert. Parameters are kept when
+ * the texture arrives prepared for projection. The order is fixed: Levels, Smoothstep, Curve,
+ * Threshold, Clamp, then Invert. Hue/Saturation/Value applies to color channels only;
+ * Smoothstep/Threshold/Clamp apply to scalar channels only. Parameters are kept when
  * #BRUSH_MATERIAL_PAINT_CORRECTION_ENABLED is cleared, so switching the feature off and back on
  * restores them.
  */
@@ -287,6 +296,16 @@ struct BrushMaterialPaintCorrection {
   float hsv_hue = 0.5f;
   float hsv_saturation = 1.0f;
   float hsv_value = 1.0f;
+  /** Keeps #curve 8-byte aligned without implicit padding. */
+  char _pad_tail[4] = {};
+  /** Curve on the channel's [0,1] t; color channels evaluate it per RGB component. */
+  struct CurveMapping *curve = nullptr;
+  float smoothstep_min = 0.0f;
+  float smoothstep_max = 1.0f;
+  float smoothstep_softness = 1.0f;
+  float threshold = 0.5f;
+  float clamp_min = 0.0f;
+  float clamp_max = 1.0f;
 };
 
 /**

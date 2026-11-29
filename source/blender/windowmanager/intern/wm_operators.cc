@@ -66,6 +66,7 @@
 #include "BKE_library.hh"
 #include "BKE_main.hh"
 #include "BKE_material.hh"
+#include "BKE_paint.hh"
 #include "BKE_preview_image.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
@@ -2692,7 +2693,7 @@ static void radial_control_set_initial_mouse(RadialControl *rc, const wmEvent *e
   rc->initial_radial_center[1] -= d[1];
 }
 
-static void radial_control_set_tex(RadialControl *rc)
+static void radial_control_set_tex(bContext *C, RadialControl *rc)
 {
   ImBuf *ibuf;
 
@@ -2732,21 +2733,20 @@ static void radial_control_set_tex(RadialControl *rc)
                                                          radial_bake);
         }
       }
-      if ((ibuf = BKE_brush_gen_radial_control_imbuf(radial_brush,
-                                                     rc->use_secondary_tex,
-                                                     !ELEM(rc->subtype,
-                                                           PROP_NONE,
-                                                           PROP_PIXEL,
-                                                           PROP_PIXEL_DIAMETER,
-                                                           PROP_DISTANCE,
-                                                           PROP_DISTANCE_DIAMETER),
-                                                     &is_color,
-                                                     material_preview.usable ?
-                                                         material_preview.ibuf :
-                                                         nullptr,
-                                                     material_preview.usable ?
-                                                         &material_preview.mtex :
-                                                         nullptr)))
+      if ((ibuf = BKE_brush_gen_radial_control_imbuf(
+               radial_brush,
+               BKE_paint_object_mode_from_paintmode(
+                   BKE_paintmode_get_active_from_context(C)),
+               rc->use_secondary_tex,
+               !ELEM(rc->subtype,
+                     PROP_NONE,
+                     PROP_PIXEL,
+                     PROP_PIXEL_DIAMETER,
+                     PROP_DISTANCE,
+                     PROP_DISTANCE_DIAMETER),
+               &is_color,
+               material_preview.usable ? material_preview.ibuf : nullptr,
+               material_preview.usable ? &material_preview.mtex : nullptr)))
       {
         /* UNORM_8_8_8_8 is not a float texture: passing #ImBuf float pixels into
          * #GPU_texture_create_2d uploads them as raw bytes (IEEE 0.x floats start with 0 on
@@ -3326,7 +3326,7 @@ static wmOperatorStatus radial_control_invoke(bContext *C, wmOperator *op, const
 
   rc->current_value = rc->initial_value;
   radial_control_set_initial_mouse(rc, event);
-  radial_control_set_tex(rc);
+  radial_control_set_tex(C, rc);
 
   rc->init_event = WM_userdef_event_type_from_keymap_type(event->type);
 

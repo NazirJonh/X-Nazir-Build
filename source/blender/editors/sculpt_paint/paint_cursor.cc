@@ -22,6 +22,7 @@
 #include "BLI_rect.h"
 #include "BLI_task.h"
 #include "BLI_time.h"
+#include "BLI_timer.h"
 #include "BLI_utildefines.h"
 
 #include "DNA_brush_enums.h"
@@ -40,6 +41,7 @@
 #include "DNA_workspace_types.h"
 
 #include "BKE_brush.hh"
+#include "BKE_brush_mask_correction.hh"
 #include "BKE_brush_material_correction.hh"
 #include "BKE_colortools.hh"
 #include "BKE_context.hh"
@@ -62,6 +64,7 @@
 #include "wm_cursors.hh"
 
 #include "IMB_colormanagement.hh"
+#include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
 #include "IMB_interp.hh"
 
@@ -71,6 +74,7 @@
 #include "ED_image_paint_symmetry.hh"
 #include "ED_brush_layer_source.hh"
 #include "ED_material_bake.hh"
+#include "ED_paint.hh"
 #include "ED_paint_curve_draw.hh"
 #include "ED_screen.hh"
 #include "ED_view3d.hh"
@@ -166,9 +170,52 @@ struct CursorSnapshot {
   eBrushTextureClipShape texture_clip_shape;
 };
 
+/** Cached GPU copy of the screen-space Correction preview: one full dab with the brush's active
+ * channel-source corrections applied and the falloff already baked into the alpha by
+ * #BKE_brush_gen_correction_preview_imbuf, drawn at a fixed 400 px diameter in the center of the
+ * Area while the Correction preview window is open (#BKE_paint_correction_preview_active).
+ *
+ * Unlike the overlay snapshots above it never resamples the source per redraw and never resizes
+ * with the viewport: the bake is a fixed 512x512 buffer and the GPU quad scales it to the fixed
+ * HUD size, so identity only tracks *which corrections* were baked, not where it is sampled. */
+struct CorrectionPreviewSnapshot {
+  gpu::Texture *texture;
+  /** Which correction system the bake was resolved for, see
+   * #BKE_paint_correction_preview_touch. */
+  bool prefer_material;
+  /** The Material Paint channel the bake was resolved for, or -1 (see #touch). */
+  int preferred_channel;
+  /* Identity of the cached bake. #TexSnapshot tracks a dozen placement axes because its overlay is
+   * resampled per redraw; the Correction preview bakes everything that shapes it -- falloff
+   * included -- into the pixels once, so only the inputs of that bake invalidate it. */
+  /** Pointer to detect when the brush changes. */
+  Brush *brush_ptr;
+  /** The Mask slot the bake reads differs per object mode, so the bake follows it. */
+  int object_mode;
+  /** Bumped by every correction edit; one rebuild per edit, none on plain mouse moves. */
+  uint64_t old_generation;
+  /** Primary/Mask texture identities. Pointer equality is safe here (unlike
+   * #TexSnapshot.old_tex): the preview reads #Brush.mtex/#Brush.mask_mtex directly and never sees
+   * the rebuilt stack #MTex of a Material Paint preview. */
+  const Tex *old_primary_tex;
+  const Tex *old_mask_tex;
+  /** Sampled image identities, so swapping/editing the image behind a #Tex invalidates the bake
+   * (the #Tex pointer itself does not move when only its image changes). */
+  const Image *old_primary_image;
+  const Image *old_mask_image;
+  /** The bake applies the correction stacks themselves (Mask filters, material pointwise
+   * corrections); an edit made outside RNA (a curve point, a preset applied in C) changes them
+   * without bumping the generation, so hash them too. */
+  uint64_t old_mask_correction_stamp;
+  uint64_t old_material_correction_stamp;
+  /** The Mask layer's application switch; off removes the cut from a channel preview. */
+  bool old_mask_texture_active;
+};
+
 static TexSnapshot primary_snap = {nullptr};
 static TexSnapshot secondary_snap = {nullptr};
 static CursorSnapshot cursor_snap = {nullptr};
+static CorrectionPreviewSnapshot preview_snap = {nullptr};
 
 /* Exit-path alias for #ed::sculpt_paint::paint_cursor_delete_textures(): this fork already frees
  * the cursor overlay snapshots on mode exit via #ED_paint_cursor_delete_textures(); PBR's grid
@@ -226,6 +273,146 @@ static uint64_t paint_correction_stamp(const Brush *brush)
   return brush != nullptr && brush->material_paint != nullptr ?
              BKE_brush_material_paint_corrections_hash(*brush->material_paint) :
              0;
+}
+
+/** Address of this is the preview timer's uuid, shared with no other #BLI_timer user. */
+static char paint_correction_preview_timer_tag = 0;
+
+static uintptr_t paint_correction_preview_timer_uuid()
+{
+  return reinterpret_cast<uintptr_t>(&paint_correction_preview_timer_tag);
+}
+
+/** A timer is no event: without a notifier nothing redraws and the fade would stall. NC_BRUSH |
+ * NA_EDITED lands in #ED_region_tag_redraw_cursor, so the paint cursor and the overlay redraw; the
+ * returned interval keeps the animation going until #BKE_paint_correction_preview_redraw_interval
+ * reports the fade is over. */
+static double paint_correction_preview_timer_tick(uintptr_t /*uuid*/, void * /*user_data*/)
+{
+  WM_main_add_notifier(NC_BRUSH | NA_EDITED, nullptr);
+  const double interval = BKE_paint_correction_preview_redraw_interval();
+  return interval > 0.0 ? interval : -1.0;
+}
+
+/**
+ * (Re)arm the animation redraw for the open preview window. Called from the draw path: the RNA
+ * update that opens the window also redraws the cursor, so the last edit arms the countdown, and
+ * each later draw only re-syncs the interval towards the same fade schedule (the stamp does not
+ * move on plain mouse moves).
+ */
+static void paint_correction_preview_timer_arm()
+{
+  const uintptr_t uuid = paint_correction_preview_timer_uuid();
+  const double interval = BKE_paint_correction_preview_redraw_interval();
+  if (BLI_timer_is_registered(uuid)) {
+    BLI_timer_unregister(uuid);
+  }
+  if (interval <= 0.0) {
+    return;
+  }
+  BLI_timer_register(uuid, paint_correction_preview_timer_tick, nullptr, nullptr, interval, false);
+}
+
+/**
+ * Refresh the cached Correction preview texture when the brush's bake identity changed.
+ *
+ * Only reached while the preview window is open (the draw path gates on
+ * #BKE_paint_correction_preview_active first), so identity churn is bounded by the window's
+ * lifetime and never paid on mouse moves that happen with the window closed -- that is why the
+ * texture may stay cached after the window closes, exactly like the overlay snapshots above stay
+ * cached after their toggle is switched off.
+ *
+ * A bake that reports "nothing to preview" clears the snapshot entirely, so the identity is only
+ * stamped for builds that produced a texture. The null case is an early flag check in BKE (no
+ * enabled correction with a usable texture), cheaper than hashing a known-empty identity would be.
+ */
+static void paint_correction_preview_snap_update(Brush &brush,
+                                                 const eObjectMode object_mode,
+                                                 const bool prefer_material,
+                                                 const int preferred_channel)
+{
+  /* Any Material Paint / Mask correction property edit re-opens the window and bumps the
+   * generation, which also covers the identity gaps (channel choice, shared mapping, mask invert)
+   * without hashing every field. */
+  const uint64_t generation = BKE_paint_correction_preview_generation();
+  const uint64_t mask_correction_stamp = BKE_brush_mask_correction_hash_for_brush(brush);
+  const uint64_t material_correction_stamp = paint_correction_stamp(&brush);
+  const Image *primary_image = paint_tex_sampled_image(brush.mtex.tex);
+  const Image *mask_image = paint_tex_sampled_image(brush.mask_mtex.tex);
+  const bool mask_texture_active = BKE_brush_material_mask_texture_active(brush);
+
+  if (preview_snap.texture != nullptr && preview_snap.brush_ptr == &brush &&
+      preview_snap.object_mode == int(object_mode) &&
+      preview_snap.prefer_material == prefer_material &&
+      preview_snap.preferred_channel == preferred_channel &&
+      preview_snap.old_generation == generation &&
+      preview_snap.old_primary_tex == brush.mtex.tex &&
+      preview_snap.old_mask_tex == brush.mask_mtex.tex &&
+      preview_snap.old_primary_image == primary_image &&
+      preview_snap.old_mask_image == mask_image &&
+      preview_snap.old_mask_correction_stamp == mask_correction_stamp &&
+      preview_snap.old_material_correction_stamp == material_correction_stamp &&
+      preview_snap.old_mask_texture_active == mask_texture_active)
+  {
+    return;
+  }
+
+  /* New identity: drop the old texture before baking, so a failed bake below cannot leave a
+   * texture from a previous identity behind (the draw gate only checks non-null). */
+  GPU_TEXTURE_FREE_SAFE(preview_snap.texture);
+
+  /* The preview draws untinted either way, so whether the bake stores RGB or an intensity ramp is
+   * not part of its identity. */
+  ImBuf *ibuf = BKE_brush_gen_correction_preview_imbuf(
+      brush, object_mode, prefer_material, preferred_channel);
+  if (ibuf == nullptr) {
+    /* Nothing to preview: no enabled correction with a usable texture. */
+    preview_snap = {};
+    return;
+  }
+
+  /* UNORM_8_8_8_8 is not a float texture: uploading #ImBuf float pixels directly would hand raw
+   * IEEE bytes to a byte format and render the preview solid black (same trap the radial control
+   * documents in wm_operators.cc). Convert to uchar and upload with #GPU_DATA_UBYTE. */
+  const int pixel_num = ibuf->x * ibuf->y;
+  uchar *bytes = MEM_new_array_uninitialized<uchar>(size_t(pixel_num) * 4, __func__);
+  const float *fp = ibuf->float_data();
+  for (int i = 0; i < pixel_num; i++) {
+    const float *src = &fp[i * 4];
+    uchar *dst = &bytes[i * 4];
+    dst[0] = unit_float_to_uchar_clamp(src[0]);
+    dst[1] = unit_float_to_uchar_clamp(src[1]);
+    dst[2] = unit_float_to_uchar_clamp(src[2]);
+    dst[3] = unit_float_to_uchar_clamp(src[3]);
+  }
+
+  preview_snap.texture = GPU_texture_create_2d("paint_correction_preview",
+                                               ibuf->x,
+                                               ibuf->y,
+                                               1,
+                                               gpu::TextureFormat::UNORM_8_8_8_8,
+                                               GPU_TEXTURE_USAGE_SHADER_READ,
+                                               nullptr);
+  GPU_texture_update(preview_snap.texture, GPU_DATA_UBYTE, bytes);
+  MEM_delete(bytes);
+  /* Linear filtering: the bake is fixed 512x512 while the preview quad is the fixed HUD size, so
+   * the texture is always resampled; the falloff edge stays smooth like the radial control's. */
+  GPU_texture_filter_mode(preview_snap.texture, true);
+
+  preview_snap.prefer_material = prefer_material;
+  preview_snap.preferred_channel = preferred_channel;
+  preview_snap.brush_ptr = &brush;
+  preview_snap.object_mode = int(object_mode);
+  preview_snap.old_generation = generation;
+  preview_snap.old_primary_tex = brush.mtex.tex;
+  preview_snap.old_mask_tex = brush.mask_mtex.tex;
+  preview_snap.old_primary_image = primary_image;
+  preview_snap.old_mask_image = mask_image;
+  preview_snap.old_mask_correction_stamp = mask_correction_stamp;
+  preview_snap.old_material_correction_stamp = material_correction_stamp;
+  preview_snap.old_mask_texture_active = mask_texture_active;
+
+  IMB_freeImBuf(ibuf);
 }
 
 /**
@@ -2146,6 +2333,131 @@ static void paint_cursor_draw_shift_line(PaintCursorContext &pcontext, const int
   GPU_line_smooth(false);
 }
 
+/**
+ * Screen-space Correction preview: the corrected dab from #BKE_brush_gen_correction_preview_imbuf
+ * drawn as a textured quad at a fixed 400 px diameter, centered on the Area.
+ *
+ * Drawn from the region overlay pass (#ARegionType::draw_overlay): unlike a paint cursor this runs
+ * for every visible region, even when the mouse is over the N-panel, so the user can edit a
+ * Correction parameter and watch the result. The overlay holds for three seconds after the last
+ * edit, then fades out (and fades in when it appears); #BKE_paint_correction_preview_alpha drives
+ * the blend and the timer re-arms the next animation frame.
+ *
+ * Modeled on the radial control's textured pass (radial_control_paint_tex in wm_operators.cc), but
+ * in plain region-local space -- the overlay pass leaves a region-local ortho projection active,
+ * like the other cursor-space overlays. Unlike the 3D texture overlay there is no rotation to
+ * apply: the preview answers "what will this correction look like", not "where exactly will it
+ * land".
+ *
+ * It belongs to the Correction preview window, not to the brush outline, so the user turning the
+ * outline off must not hide it. That is also why the curve-overlay check -- which
+ * #paint_draw_cursor only applies after its enabled gate -- is repeated here: while the
+ * Curve/Curve Patch overlay engines own the cursor, the preview must stay hidden with the rest of
+ * the brush feedback.
+ */
+static void paint_correction_preview_overlay_draw(const bContext *C, ARegion *region)
+{
+  const wmWindow *win = CTX_wm_window(C);
+  if (win == nullptr || region == nullptr) {
+    return;
+  }
+  Paint *paint = BKE_paint_get_active_from_context(C);
+  if (paint == nullptr) {
+    return;
+  }
+  Brush *brush = BKE_paint_brush(paint);
+  if (brush == nullptr) {
+    return;
+  }
+  /* The feature's own window: without it the preview would draw permanently, since the cache below
+   * is deliberately kept alive outside the window (see #paint_correction_preview_snap_update). */
+  if (!BKE_paint_correction_preview_active(*brush)) {
+    return;
+  }
+  const float alpha = BKE_paint_correction_preview_alpha();
+  if (alpha <= 0.0f) {
+    return;
+  }
+  /* Re-arm the next animation frame for the window that is still open; the stamp itself does not
+   * move on a plain mouse move, so this only re-syncs towards the same fade schedule. */
+  paint_correction_preview_timer_arm();
+  /* Hidden mid-stroke: the real dab is on the canvas, and an uncorrected-stale preview floating
+   * under it would only compete with it. */
+  const bke::PaintRuntime *paint_runtime = paint->runtime;
+  if (paint_runtime != nullptr && paint_runtime->stroke_active) {
+    return;
+  }
+  /* Same tool gate as #paint_draw_tex_overlay_3d: a non-brush tool with a live preview window has
+   * no brush radius to show the bake at. */
+  if (!WM_toolsystem_active_tool_is_brush(C)) {
+    return;
+  }
+  /* The Curve overlay engines (Curve, Curve Patch, Roll, Curve Edit) suppress the whole brush
+   * cursor in #paint_draw_cursor -- after the enabled gate this preview bypasses -- so gate their
+   * state here directly instead of reordering #paint_draw_cursor. */
+  const ScrArea *area = CTX_wm_area(C);
+  const bool is_space_v3d = area && area->spacetype == SPACE_VIEW3D;
+  const bool is_space_image = area && area->spacetype == SPACE_IMAGE;
+  const bToolRef *tref = WM_toolsystem_ref_from_context(C);
+  if (ED_paint_curve_overlay_is_relevant(
+          brush, tref ? tref->idname : nullptr, is_space_v3d, is_space_image))
+  {
+    return;
+  }
+
+  paint_correction_preview_snap_update(
+      *brush,
+      BKE_paint_object_mode_from_paintmode(BKE_paintmode_get_active_from_context(C)),
+      BKE_paint_correction_preview_material_preferred(),
+      BKE_paint_correction_preview_material_channel());
+  gpu::Texture *texture = preview_snap.texture;
+  if (texture == nullptr) {
+    return;
+  }
+
+  PaintCursorGPUStateGuard gpu_state_guard;
+
+  GPU_color_mask(true, true, true, true);
+  GPU_depth_test(GPU_DEPTH_NONE);
+  /* Straight alpha, like the radial control: the bake keeps RGB and fades only alpha with the
+   * falloff, so premultiplied blending would add the unattenuated RGB and wash the pattern out. */
+  GPU_blend(GPU_BLEND_ALPHA);
+
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  const uint texCoord = GPU_vertformat_attr_add(
+      format, "texCoord", gpu::VertAttrType::SFLOAT_32_32);
+
+  immBindBuiltinProgram(GPU_SHADER_3D_IMAGE_COLOR);
+  /* Clamp to border: the quad covers the whole texture, but border color (transparent black)
+   * keeps a half-texel edge from bleeding when the radius is not an even multiple of the bake. */
+  immBindTextureSampler("image",
+                        texture,
+                        {GPU_SAMPLER_FILTERING_LINEAR,
+                         GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER,
+                         GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER});
+  /* Untinted white: the bake already carries the corrected colors (or the intensity ramp the user
+   * edits), tinting it would misrepresent what the stroke applies. Faded by the window's alpha. */
+  immUniformColor4f(1.0f, 1.0f, 1.0f, alpha);
+
+  const float2 center = float2(float(region->winx) * 0.5f, float(region->winy) * 0.5f);
+  /* Fixed screen-space size: the preview is a HUD, not the footprint. 400 px diameter. */
+  const float radius = 200.0f * UI_SCALE_FAC;
+  immBegin(GPU_PRIM_TRI_FAN, 4);
+  immAttr2f(texCoord, 0.0f, 0.0f);
+  immVertex2f(pos, center.x - radius, center.y - radius);
+  immAttr2f(texCoord, 1.0f, 0.0f);
+  immVertex2f(pos, center.x + radius, center.y - radius);
+  immAttr2f(texCoord, 1.0f, 1.0f);
+  immVertex2f(pos, center.x + radius, center.y + radius);
+  immAttr2f(texCoord, 0.0f, 1.0f);
+  immVertex2f(pos, center.x - radius, center.y + radius);
+  immEnd();
+
+  GPU_texture_unbind(texture);
+  immUnbindProgram();
+}
+
 static void paint_draw_cursor(bContext *C, const int2 &xy, const float2 &tilt, void * /*unused*/)
 {
   PRF_scope(ProfileCategory::Default);
@@ -2474,10 +2786,21 @@ void paint_cursor_delete_textures()
   if (cursor_snap.overlay_texture) {
     GPU_texture_free(cursor_snap.overlay_texture);
   }
+  if (preview_snap.texture) {
+    GPU_texture_free(preview_snap.texture);
+  }
 
   memset(&primary_snap, 0, sizeof(TexSnapshot));
   memset(&secondary_snap, 0, sizeof(TexSnapshot));
   memset(&cursor_snap, 0, sizeof(CursorSnapshot));
+  memset(&preview_snap, 0, sizeof(CorrectionPreviewSnapshot));
+
+  if (BLI_timer_is_registered(paint_correction_preview_timer_uuid())) {
+    BLI_timer_unregister(paint_correction_preview_timer_uuid());
+  }
+  /* The overlay is being torn down with the cursor, so do not let its window resurrect on the
+   * next paint-mode entry with the same brush. */
+  BKE_paint_correction_preview_clear();
 
   BKE_paint_invalidate_overlay_all();
 }
@@ -2489,6 +2812,11 @@ void paint_cursor_delete_textures()
 void ED_paint_cursor_delete_textures()
 {
   ed::sculpt_paint::paint_cursor_delete_textures();
+}
+
+void ED_paint_correction_preview_overlay_draw(const bContext *C, ARegion *region)
+{
+  ed::sculpt_paint::paint_correction_preview_overlay_draw(C, region);
 }
 
 namespace {

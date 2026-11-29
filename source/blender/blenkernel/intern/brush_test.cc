@@ -4,6 +4,8 @@
 #include "testing/testing.h"
 
 #include "BKE_brush.hh"
+#include "BKE_brush_mask_correction.hh"
+#include "BKE_brush_material_correction.hh"
 #include "BKE_colortools.hh"
 #include "BKE_gtest_base.hh"
 #include "BKE_idtype.hh"
@@ -11,9 +13,12 @@
 #include "BKE_lib_remap.hh"
 #include "BKE_main.hh"
 #include "BKE_main_namemap.hh"
+#include "BKE_paint.hh"
 
 #include "BLI_ghash.h"
 #include "BLI_listbase.h"
+
+#include "MEM_guardedalloc.h"
 
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
@@ -22,6 +27,7 @@
 #include "DNA_brush_types.h"
 #include "DNA_material_types.h"
 #include "DNA_node_types.h"
+#include "DNA_texture_types.h"
 
 namespace blender {
 
@@ -575,5 +581,124 @@ TEST(BrushAspect, fixed_footprint_mappings_and_missing_buffer_are_neutral)
 }
 
 /** \} */
+
+TEST_F(BrushTest, correction_preview_slot_prefers_the_edited_system)
+{
+  Brush brush{};
+  brush.material_paint = BKE_brush_material_paint_create_default();
+  Tex mask_tex{};
+  Tex roughness_tex{};
+  brush.mask_mtex.tex = &mask_tex;
+  brush.mask_correction = MEM_new<BrushMaskCorrection>(__func__);
+  brush.mask_correction->flag = BRUSH_MASK_CORRECTION_ENABLED;
+
+  BrushMaterialPaintChannel &roughness =
+      brush.material_paint->channels[PAINT_MATERIAL_CHANNEL_ROUGHNESS];
+  roughness.use = 1;
+  roughness.source_mtex.tex = &roughness_tex;
+  roughness.correction = MEM_new<BrushMaterialPaintCorrection>(__func__);
+  roughness.correction->flag = BRUSH_MATERIAL_PAINT_CORRECTION_ENABLED;
+
+  MTex storage{};
+  {
+    const BrushCorrectionPreviewSlot slot = BKE_brush_correction_preview_slot_get(
+        brush,
+        OB_MODE_TEXTURE_PAINT,
+        /*prefer_material=*/false,
+        /*preferred_channel=*/-1,
+        storage);
+    EXPECT_TRUE(slot.is_mask);
+    EXPECT_EQ(slot.mtex, &brush.mask_mtex);
+    EXPECT_FALSE(slot.mask_invert);
+  }
+  {
+    const BrushCorrectionPreviewSlot slot = BKE_brush_correction_preview_slot_get(
+        brush,
+        OB_MODE_TEXTURE_PAINT,
+        /*prefer_material=*/true,
+        /*preferred_channel=*/-1,
+        storage);
+    EXPECT_FALSE(slot.is_mask);
+    EXPECT_EQ(slot.channel, PAINT_MATERIAL_CHANNEL_ROUGHNESS);
+    EXPECT_EQ(slot.mtex, &storage);
+  }
+  /* Sculpt: the mode's legacy Mask slot (#Brush.mtex) is empty on a PBR brush, so the preview
+   * must sample the Mask layer the brush paints with (#Brush.mask_mtex). */
+  {
+    const BrushCorrectionPreviewSlot slot = BKE_brush_correction_preview_slot_get(
+        brush, OB_MODE_SCULPT, /*prefer_material=*/false, /*preferred_channel=*/-1, storage);
+    EXPECT_TRUE(slot.is_mask);
+    EXPECT_EQ(slot.mtex, &brush.mask_mtex);
+  }
+  /* Mask slot switched off by the PBR settings: the Mask is unavailable and is never substituted
+   * by Material when the Mask is what the user edited. */
+  brush.material_paint->mask_texture_disabled = 1;
+  {
+    const BrushCorrectionPreviewSlot slot = BKE_brush_correction_preview_slot_get(
+        brush,
+        OB_MODE_TEXTURE_PAINT,
+        /*prefer_material=*/false,
+        /*preferred_channel=*/-1,
+        storage);
+    EXPECT_EQ(slot.mtex, nullptr);
+  }
+  /* Editing a Material correction still previews the Material channel. */
+  {
+    const BrushCorrectionPreviewSlot slot = BKE_brush_correction_preview_slot_get(
+        brush,
+        OB_MODE_TEXTURE_PAINT,
+        /*prefer_material=*/true,
+        /*preferred_channel=*/-1,
+        storage);
+    EXPECT_FALSE(slot.is_mask);
+    EXPECT_EQ(slot.channel, PAINT_MATERIAL_CHANNEL_ROUGHNESS);
+  }
+  /* The channel the user just edited wins over the preview order: a correction on Base Color too
+   * must not shadow Roughness when Roughness is the preferred channel (nor the reverse). */
+  Tex base_color_tex{};
+  BrushMaterialPaintChannel &base_color =
+      brush.material_paint->channels[PAINT_MATERIAL_CHANNEL_BASE_COLOR];
+  base_color.use = 1;
+  base_color.source_mtex.tex = &base_color_tex;
+  base_color.correction = MEM_new<BrushMaterialPaintCorrection>(__func__);
+  base_color.correction->flag = BRUSH_MATERIAL_PAINT_CORRECTION_ENABLED;
+  {
+    const BrushCorrectionPreviewSlot slot = BKE_brush_correction_preview_slot_get(
+        brush,
+        OB_MODE_TEXTURE_PAINT,
+        /*prefer_material=*/true,
+        /*preferred_channel=*/PAINT_MATERIAL_CHANNEL_ROUGHNESS,
+        storage);
+    EXPECT_FALSE(slot.is_mask);
+    EXPECT_EQ(slot.channel, PAINT_MATERIAL_CHANNEL_ROUGHNESS);
+    EXPECT_EQ(slot.mtex, &storage);
+  }
+  {
+    const BrushCorrectionPreviewSlot slot = BKE_brush_correction_preview_slot_get(
+        brush,
+        OB_MODE_TEXTURE_PAINT,
+        /*prefer_material=*/true,
+        /*preferred_channel=*/PAINT_MATERIAL_CHANNEL_BASE_COLOR,
+        storage);
+    EXPECT_FALSE(slot.is_mask);
+    EXPECT_EQ(slot.channel, PAINT_MATERIAL_CHANNEL_BASE_COLOR);
+    EXPECT_EQ(slot.mtex, &storage);
+  }
+  /* Nothing corrected -> nothing to preview. */
+  BKE_brush_mask_correction_free(brush.mask_correction);
+  brush.mask_correction = nullptr;
+  BKE_brush_material_paint_free(brush.material_paint);
+  brush.material_paint = nullptr;
+  brush.mask_mtex.tex = nullptr;
+  {
+    const BrushCorrectionPreviewSlot slot = BKE_brush_correction_preview_slot_get(
+        brush,
+        OB_MODE_TEXTURE_PAINT,
+        /*prefer_material=*/false,
+        /*preferred_channel=*/-1,
+        storage);
+    EXPECT_EQ(slot.mtex, nullptr);
+  }
+}
 
 }  // namespace blender

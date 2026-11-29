@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <optional>
 
@@ -101,8 +102,10 @@ static void material_paint_corrections_deep_copy(BrushMaterialPaint &material_pa
 {
   for (BrushMaterialPaintChannel &channel : material_paint.channels) {
     if (channel.correction != nullptr) {
+      const BrushMaterialPaintCorrection *src = channel.correction;
       channel.correction = MEM_new<BrushMaterialPaintCorrection>(
-          __func__, dna::shallow_copy(*channel.correction));
+          __func__, dna::shallow_copy(*src));
+      channel.correction->curve = BKE_curvemapping_copy(src->curve);
     }
   }
 }
@@ -111,6 +114,9 @@ static void material_paint_corrections_deep_copy(BrushMaterialPaint &material_pa
 static void material_paint_corrections_free(BrushMaterialPaint &material_paint)
 {
   for (BrushMaterialPaintChannel &channel : material_paint.channels) {
+    if (channel.correction != nullptr) {
+      BKE_curvemapping_free(channel.correction->curve);
+    }
     MEM_SAFE_DELETE(channel.correction);
   }
 }
@@ -790,6 +796,9 @@ void BKE_brush_system_exit()
   /* Clear before the RNG early-out: the cache's static buffers must not outlive the guarded
    * allocator even in a headless context that never created the RNG. */
   BKE_brush_mask_correction_cache_clear();
+  /* The preview window's stamp is session-static state like the cache, so it must go down with the
+   * brush data it refers to. */
+  BKE_paint_correction_preview_clear();
   if (brush_rng == nullptr) {
     return;
   }
@@ -3467,8 +3476,16 @@ float BKE_brush_curve_strength_clamped(const Brush *br, float p, const float len
 
 static const MTex *brush_radial_preview_mtex(const Brush *br,
                                              const bool use_secondary,
-                                             MTex &r_storage)
+                                             MTex &r_storage,
+                                             eMaterialPaintChannel *r_channel = nullptr,
+                                             bool *r_is_channel = nullptr)
 {
+  if (r_channel != nullptr) {
+    *r_channel = PAINT_MATERIAL_CHANNEL_BASE_COLOR;
+  }
+  if (r_is_channel != nullptr) {
+    *r_is_channel = false;
+  }
   /* Image Paint F / Shift+F set #RadialControl.use_secondary_tex because the keymap also binds
    * mask-texture rotation (Ctrl+Alt+F). With no mask texture that would preview an empty slot
    * (solid black). Fall through to the primary / Material Paint source, matching Ctrl+F. */
@@ -3485,8 +3502,11 @@ static const MTex *brush_radial_preview_mtex(const Brush *br,
   /* Radial control only has the Brush, so there is no #Paint to take a visibility set from. */
   const PaintModeSettings mode_settings{};
   if (BKE_paint_material_preview_mtex_get(
-          brush_paint, mode_settings, PAINT_MATERIAL_CHANNELS_VISIBLE_ALL, r_storage))
+          brush_paint, mode_settings, PAINT_MATERIAL_CHANNELS_VISIBLE_ALL, r_storage, r_channel))
   {
+    if (r_is_channel != nullptr) {
+      *r_is_channel = true;
+    }
     return &r_storage;
   }
   /* Same priority as the cursor overlay, but ignore canvas/visibility so F still previews a
@@ -3497,6 +3517,12 @@ static const MTex *brush_radial_preview_mtex(const Brush *br,
       continue;
     }
     BKE_paint_material_channel_effective_mtex(brush_paint, paint_channel, r_storage);
+    if (r_channel != nullptr) {
+      *r_channel = channel;
+    }
+    if (r_is_channel != nullptr) {
+      *r_is_channel = true;
+    }
     return &r_storage;
   }
   return &br->mtex;
@@ -3519,6 +3545,21 @@ static const MTex *brush_radial_stroke_mask_mtex(const Brush *br,
   return &br->mask_mtex;
 }
 
+/**
+ * Optional inputs of the texture preview that only the corrected previews need -- the Correction
+ * preview and the radial control's channel preview. Left at their defaults, #brush_gen_texture
+ * previews the radial-control priority slot exactly like the stock bake did.
+ */
+struct BrushTexturePreviewExtra {
+  /** Pin the previewed slot instead of #brush_radial_preview_mtex's priority. */
+  const MTex *mtex = nullptr;
+  /** The channel #mtex belongs to, when it is a Material Paint channel source. Two channels can
+   * share one #Tex, so the channel cannot be found back from the texture. */
+  const eMaterialPaintChannel *channel = nullptr;
+  /** Apply the channel's "Correction Image" to every sampled texel. */
+  bool apply_corrections = false;
+};
+
 /* TODO: should probably be unified with BrushPainter stuff? */
 static bool brush_gen_texture(const Brush *br,
                               const int side,
@@ -3526,16 +3567,19 @@ static bool brush_gen_texture(const Brush *br,
                               float *rect,
                               bool *r_is_color,
                               const ImBuf *material_source_ibuf,
-                              const MTex *material_source_mtex)
+                              const MTex *material_source_mtex,
+                              const BrushTexturePreviewExtra &extra = {})
 {
   MTex material_preview = {};
   /* In Source Mode: Material no channel has a #Tex, so the caller resolves the pixels from the
    * bake and hands them over; the #MTex then carries placement only. */
   const bool use_material_source = material_source_ibuf != nullptr &&
                                    material_source_mtex != nullptr;
-  const MTex *mtex = use_material_source ?
-                         material_source_mtex :
-                         brush_radial_preview_mtex(br, use_secondary, material_preview);
+  const MTex *mtex = extra.mtex;
+  if (mtex == nullptr) {
+    mtex = use_material_source ? material_source_mtex :
+                                 brush_radial_preview_mtex(br, use_secondary, material_preview);
+  }
   if (!use_material_source && mtex->tex == nullptr) {
     return false;
   }
@@ -3599,6 +3643,16 @@ static bool brush_gen_texture(const Brush *br,
                                                                                     nullptr) :
                                                     float2(1.0f);
 
+  /* The previewed channel's "Correction Image", resolved once for the whole buffer like the
+   * stroke and the cursor overlay resolve theirs: preparing the stack per texel would redo the
+   * divisions every sample. Null when the channel must not be corrected (Source Mode: Material,
+   * the tangent-space Normal map, the stage switched off) and the preview stays uncorrected. */
+  const BrushMaterialPaintCorrection *channel_correction = nullptr;
+  if (extra.apply_corrections && extra.channel != nullptr && br->material_paint != nullptr) {
+    channel_correction = BKE_brush_material_paint_correction_for_channel(*br->material_paint,
+                                                                         *extra.channel);
+  }
+
   const float step = 2.0f / side;
   int ix, iy;
   float x, y;
@@ -3646,6 +3700,14 @@ static bool brush_gen_texture(const Brush *br,
       if (has_rgb && is_color_preview) {
         if (convert_to_linear && colorspace != nullptr && !colorspace_is_data) {
           IMB_colormanagement_colorspace_to_scene_linear_v3(rgba, colorspace);
+        }
+        /* "Correction Image" of the previewed channel, applied in the same linear state the
+         * stroke's #finish_color_sample corrects: after the decode, before the single encode for
+         * the GPU (the cursor overlay keeps the same order). */
+        if (channel_correction != nullptr) {
+          BKE_brush_material_paint_correction_apply_rgb(*channel_correction, rgba);
+        }
+        if (convert_to_linear && colorspace != nullptr && !colorspace_is_data) {
           linearrgb_to_srgb_v3_v3(rgba, rgba);
         }
         else if (!convert_to_linear) {
@@ -3658,6 +3720,22 @@ static bool brush_gen_texture(const Brush *br,
         px[3] = source_alpha;
       }
       else {
+        if (channel_correction != nullptr) {
+          /* The cursor overlay and the scalar stroke samplers add #texture_sample_bias before the
+           * channel correction; without it the preview drifts from what the stroke writes. */
+          intensity += br->texture_sample_bias;
+          /* The scalar correction through the channel's own stored range, the same order the
+           * stroke's scalar sources and the cursor's intensity overlay keep: correction, then
+           * clamp. */
+          const MaterialPaintChannelInfo &info = BKE_paint_material_channel_info(*extra.channel);
+          intensity = BKE_brush_material_paint_correction_apply_value(
+              *channel_correction,
+              BKE_paint_material_channel_value_encode(*extra.channel, info.value_min),
+              BKE_paint_material_channel_value_encode(*extra.channel, info.value_max),
+              intensity);
+          /* Clamp to avoid precision overflow. */
+          CLAMP(intensity, 0.0f, 1.0f);
+        }
         /* Classic intensity preview. #radial_control_paint_tex tints this with the brush fill
          * color, which is black for brushes without a color property (any deform brush), so the
          * pattern has to live in alpha -- what the "111r" swizzle used to do. In RGB it would be
@@ -3680,55 +3758,314 @@ static bool brush_gen_texture(const Brush *br,
   return true;
 }
 
+/* Bake the brush's distance falloff into the alpha of an already-filled preview ImBuf: with a
+ * texture the filled RGB is kept and alpha fades with the curve, so the region outside it is
+ * transparent instead of opaque black; without one the falloff alone carries the shape (tinted
+ * white, the alpha-carries-the-shape rule #brush_gen_texture keeps for intensity previews). */
+static void brush_imbuf_falloff_bake(const Brush *br,
+                                     float *float_data,
+                                     const int side,
+                                     const bool have_texture,
+                                     const bool display_gradient)
+{
+  if (!(display_gradient || have_texture)) {
+    return;
+  }
+
+  const int half = side / 2;
+  for (int i = 0; i < side; i++) {
+    for (int j = 0; j < side; j++) {
+      const float magn = sqrtf(pow2f(i - half) + pow2f(j - half));
+      const float strength = BKE_brush_curve_strength_clamped(br, magn, half);
+      float *px = &float_data[(i * side + j) * 4];
+      if (have_texture) {
+        /* Keep source RGB; fade with falloff in alpha so the region outside the curve is
+         * transparent instead of opaque black. */
+        px[3] *= strength;
+      }
+      else {
+        /* Falloff-only preview, tinted by the brush fill color: same alpha-carries-the-shape
+         * rule as the texture case above. */
+        px[0] = 1.0f;
+        px[1] = 1.0f;
+        px[2] = 1.0f;
+        px[3] = strength;
+      }
+    }
+  }
+}
+
+/* Fill \a im with the Mask slot's corrected coverage (RGB = 1, alpha = coverage), resolved once
+ * for the whole image. */
+static void brush_fill_mask_coverage_preview(const Brush &br,
+                                             const BrushMaskSlotView &view,
+                                             const int side,
+                                             ImBuf &im)
+{
+  BLI_assert(view.mtex != nullptr);
+  ImagePool *pool = BKE_image_pool_new();
+  /* Resolved once for the whole preview -- the hot-path contract of the coverage function: the
+   * pointwise stack is prepared once, and the corrected spatial map (when any filter stage is
+   * on) is looked up once instead of per texel. */
+  const BrushMaskCorrectionSampler sampler = BrushMaskCorrectionSampler::resolve(
+      br, *view.mtex, pool);
+  /* Acquiring the image buffer is expensive; hoisted out of the texel loop like the cursor
+   * overlay does. */
+  const float2 aspect = BKE_brush_get_aspect_correction(view.mtex, pool);
+
+  float *float_data = im.float_data_for_write();
+  const float step = 2.0f / side;
+  int ix, iy;
+  float x, y;
+
+  /* Normalized canonical view coords, the same [-1, 1] range #load_tex_mask_coverage hands the
+   * coverage function. */
+  for (y = -1.0, iy = 0; iy < side; iy++, y += step) {
+    for (x = -1.0, ix = 0; ix < side; ix++, x += step) {
+      /* The stroke's whole coverage pipeline in one call: placement, the slot's flip, the
+       * engine or the corrected spatial map, channel select, then the pointwise stack after
+       * the slot's invert. No #Paint here, so no pressure or rake/random state: the preview
+       * shows the Mask's static shape, like the texture previews do. */
+      const float coverage = BKE_brush_mask_tex_area_coverage_slot(br,
+                                                                   *view.mtex,
+                                                                   view.slot,
+                                                                   view.invert,
+                                                                   /*paint=*/nullptr,
+                                                                   float2(x, y),
+                                                                   /*rake_rotation=*/0.0f,
+                                                                   aspect,
+                                                                   /*thread=*/0,
+                                                                   pool,
+                                                                   /*lut=*/nullptr,
+                                                                   /*apply_influence_random=*/
+                                                                       false,
+                                                                   &sampler);
+      /* Scalar preview: the pattern lives in alpha, RGB carries the fill the radial control
+       * tints with (see #brush_gen_texture's intensity branch). */
+      float *px = &float_data[(iy * side + ix) * 4];
+      px[0] = 1.0f;
+      px[1] = 1.0f;
+      px[2] = 1.0f;
+      px[3] = coverage;
+    }
+  }
+
+  BKE_image_pool_free(pool);
+}
+
 ImBuf *BKE_brush_gen_radial_control_imbuf(Brush *br,
-                                          bool secondary,
-                                          bool display_gradient,
+                                          const eObjectMode object_mode,
+                                          const bool secondary,
+                                          const bool display_gradient,
                                           bool *r_is_color,
                                           const ImBuf *material_source_ibuf,
                                           const MTex *material_source_mtex)
 {
-  int side = 512;
-  int half = side / 2;
+  const int side = 512;
 
   BKE_curvemapping_init(br->curve_distance_falloff);
 
   ImBuf *im = IMB_allocImBuf(side, side, ImBufFlags::FloatData);
 
+  const bool use_material_source = material_source_ibuf != nullptr &&
+                                   material_source_mtex != nullptr;
+  /* Source Mode: Material previews the bake, which has no channel #Tex and carries no channel
+   * correction: resolve the radial-control slot only for the other modes. */
+  MTex preview_storage = {};
+  eMaterialPaintChannel preview_channel = PAINT_MATERIAL_CHANNEL_BASE_COLOR;
+  bool preview_is_channel = false;
+  const MTex *preview_mtex = nullptr;
+  if (!use_material_source) {
+    preview_mtex = brush_radial_preview_mtex(
+        br, secondary, preview_storage, &preview_channel, &preview_is_channel);
+  }
+
+  /* A corrected Mask slot previews the same coverage pipeline the stroke samples. */
+  const BrushMaskSlotView mask_view = BKE_brush_mask_slot_view_get(*br, object_mode);
+  if (preview_mtex != nullptr && BKE_brush_mask_correction_active(*br) &&
+      preview_mtex == mask_view.mtex)
+  {
+    brush_fill_mask_coverage_preview(*br, mask_view, side, *im);
+    if (r_is_color != nullptr) {
+      *r_is_color = false;
+    }
+    brush_imbuf_falloff_bake(br, im->float_data_for_write(), side, true, display_gradient);
+    return im;
+  }
+
   bool is_color = false;
+  BrushTexturePreviewExtra preview_extra;
+  preview_extra.mtex = preview_mtex;
+  preview_extra.channel = preview_is_channel ? &preview_channel : nullptr;
+  preview_extra.apply_corrections = true;
   const bool have_texture = brush_gen_texture(br,
                                               side,
                                               secondary,
                                               im->float_data_for_write(),
                                               &is_color,
                                               material_source_ibuf,
-                                              material_source_mtex);
+                                              material_source_mtex,
+                                              preview_extra);
   if (r_is_color != nullptr) {
     *r_is_color = have_texture && is_color;
   }
+  brush_imbuf_falloff_bake(br, im->float_data_for_write(), side, have_texture, display_gradient);
+  return im;
+}
 
-  if (display_gradient || have_texture) {
-    float *float_data = im->float_data_for_write();
-    for (int i = 0; i < side; i++) {
-      for (int j = 0; j < side; j++) {
-        const float magn = sqrtf(pow2f(i - half) + pow2f(j - half));
-        const float strength = BKE_brush_curve_strength_clamped(br, magn, half);
-        float *px = &float_data[(i * side + j) * 4];
-        if (have_texture) {
-          /* Keep source RGB; fade with falloff in alpha so the region outside the curve is
-           * transparent instead of opaque black. */
-          px[3] *= strength;
-        }
-        else {
-          /* Falloff-only preview, tinted by the brush fill color: same alpha-carries-the-shape
-           * rule as the texture case above. */
-          px[0] = 1.0f;
-          px[1] = 1.0f;
-          px[2] = 1.0f;
-          px[3] = strength;
-        }
+/* #BrushCorrectionPreviewSlot.channel's default initializer cannot name the enumerator: BKE_brush.hh
+ * declares the enum opaquely. Keep the two definitions tied. */
+static_assert(int(PAINT_MATERIAL_CHANNEL_BASE_COLOR) == 0,
+              "BrushCorrectionPreviewSlot.channel defaults to eMaterialPaintChannel(0)");
+
+BrushCorrectionPreviewSlot BKE_brush_correction_preview_slot_get(const Brush &brush,
+                                                                 const eObjectMode object_mode,
+                                                                 const bool prefer_material,
+                                                                 const int preferred_channel,
+                                                                 MTex &r_storage)
+{
+  /* Value-initialized so #BrushCorrectionPreviewSlot.channel is the Base Color default on the Mask
+   * path, which never assigns it. */
+  BrushCorrectionPreviewSlot slot{};
+  const BrushMaskSlotView mask_view = BKE_brush_mask_slot_view_get(brush, object_mode);
+  /* The slot the stroke samples in this mode: the legacy Sculpt slot (#Brush.mtex) or the Mask
+   * slot (#Brush.mask_mtex). A Mask slot switched off by the PBR settings is not applied by the
+   * stroke, so it must not win the preview either. */
+  const bool mode_mask_usable = mask_view.mtex->tex != nullptr &&
+                                (mask_view.mtex != &brush.mask_mtex ||
+                                 BKE_brush_material_mask_texture_active(brush));
+  /* PBR brushes paint their Mask layer even where the mode's legacy slot is empty -- Sculpt's
+   * #Brush.mtex usually is on such brushes -- so fall back to that layer when the mode's own slot
+   * has no texture. The mode's slot wins when both are set: that is the one the stroke reads. */
+  const bool pbr_mask_fallback = !mode_mask_usable && brush.material_paint != nullptr &&
+                                 brush.mask_mtex.tex != nullptr &&
+                                 BKE_brush_material_mask_texture_active(brush);
+  const bool mask_active = BKE_brush_mask_correction_active(brush);
+  const bool mask_usable = mask_active && (mode_mask_usable || pbr_mask_fallback);
+
+  const auto try_mask = [&]() -> bool {
+    if (!mask_usable) {
+      return false;
+    }
+    if (mode_mask_usable) {
+      slot.mtex = mask_view.mtex;
+      slot.mask_slot = mask_view.slot;
+      slot.mask_invert = mask_view.invert;
+    }
+    else {
+      slot.mtex = &brush.mask_mtex;
+      slot.mask_slot = eBrushTextureSlot::Mask;
+      slot.mask_invert = BKE_brush_mask_texture_invert_get(brush);
+    }
+    slot.is_mask = true;
+    return true;
+  };
+
+  /* One channel, with this preview's own gate: only a channel whose "Correction Image" is
+   * switched on is what the user just edited, so a corrected Roughness is shown even when an
+   * uncorrected Base Color comes first. No #Paint is in context, so every enabled channel counts
+   * as visible. */
+  const auto try_channel = [&](const eMaterialPaintChannel channel) -> bool {
+    if (brush.material_paint == nullptr) {
+      return false;
+    }
+    const BrushMaterialPaintChannel &paint_channel = brush.material_paint->channels[channel];
+    if (paint_channel.use == 0 || !BKE_paint_material_channel_has_source(paint_channel)) {
+      return false;
+    }
+    /* The enabled gate: rules out switched-off corrections, the Source Mode: Material bake (no
+     * #Tex to correct) and the tangent-space Normal map in one call. */
+    if (BKE_brush_material_paint_correction_for_channel(*brush.material_paint, channel) == nullptr)
+    {
+      return false;
+    }
+    BKE_paint_material_channel_effective_mtex(*brush.material_paint, paint_channel, r_storage);
+    if (r_storage.tex == nullptr) {
+      return false;
+    }
+    slot.mtex = &r_storage;
+    slot.is_mask = false;
+    slot.channel = channel;
+    return true;
+  };
+
+  if (prefer_material) {
+    if (preferred_channel >= 0 && preferred_channel < PAINT_MATERIAL_CHANNEL_NUM &&
+        try_channel(eMaterialPaintChannel(preferred_channel)))
+    {
+      return slot;
+    }
+    for (const eMaterialPaintChannel channel : BKE_paint_material_channel_preview_order()) {
+      if (try_channel(channel)) {
+        return slot;
       }
     }
+    return {};
   }
+  return try_mask() ? slot : BrushCorrectionPreviewSlot{};
+}
+
+ImBuf *BKE_brush_gen_correction_preview_imbuf(Brush &br,
+                                              const eObjectMode object_mode,
+                                              const bool prefer_material,
+                                              const int preferred_channel,
+                                              bool *r_is_color)
+{
+  const int side = 512;
+
+  /* Correction-oriented slot choice, not the radial control's: the preview must show the slot the
+   * corrected stroke actually samples, and the system the user just edited when both are live. */
+  MTex channel_storage = {};
+  const BrushCorrectionPreviewSlot slot = BKE_brush_correction_preview_slot_get(
+      br, object_mode, prefer_material, preferred_channel, channel_storage);
+
+  if (slot.mtex == nullptr) {
+    /* Nothing correction-related with a usable texture: the caller shows no overlay. */
+    return nullptr;
+  }
+
+  /* The falloff below reads the curve's compiled table. */
+  BKE_curvemapping_init(br.curve_distance_falloff);
+  ImBuf *im = IMB_allocImBuf(side, side, ImBufFlags::FloatData);
+
+  bool is_color = false;
+  /* True for the Mask preview, and for a channel preview only when the shared pipeline really
+   * found a texture to sample. */
+  bool have_texture = true;
+  if (slot.is_mask) {
+    BrushMaskSlotView view;
+    view.mtex = slot.mtex;
+    view.slot = slot.mask_slot;
+    view.invert = slot.mask_invert;
+    brush_fill_mask_coverage_preview(br, view, side, *im);
+  }
+  else {
+    /* A PBR channel source goes through the shared texture-preview pipeline: flip, the invert
+     * contract (a channel source never takes the brush texture's invert), colorspace handling
+     * and the Mask cut are the radial control's, and the channel's correction applies inside. The
+     * channel needs a non-const pointer, so hand over a local copy of the resolved slot. */
+    eMaterialPaintChannel preview_channel = slot.channel;
+    BrushTexturePreviewExtra extra;
+    extra.mtex = slot.mtex;
+    extra.channel = &preview_channel;
+    extra.apply_corrections = true;
+    have_texture = brush_gen_texture(&br,
+                                     side,
+                                     /*use_secondary=*/false,
+                                     im->float_data_for_write(),
+                                     &is_color,
+                                     /*material_source_ibuf=*/nullptr,
+                                     /*material_source_mtex=*/nullptr,
+                                     extra);
+    is_color = have_texture && is_color;
+  }
+
+  if (r_is_color != nullptr) {
+    *r_is_color = is_color;
+  }
+
+  /* One dab: the distance falloff bakes into alpha exactly like the radial-control texture. */
+  brush_imbuf_falloff_bake(&br, im->float_data_for_write(), side, have_texture, false);
 
   return im;
 }

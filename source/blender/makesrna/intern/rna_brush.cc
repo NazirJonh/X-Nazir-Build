@@ -1910,6 +1910,31 @@ static void rna_BrushMaterialPaint_update(Main * /*bmain*/, Scene * /*scene*/, P
   WM_main_add_notifier(NC_BRUSH | NA_EDITED, br);
 }
 
+/** The #BrushMaterialPaintChannel index owning \a data (a channel or its correction), or -1. */
+static int rna_BrushMaterialPaintCorrection_channel_find(const Brush *brush, const void *data)
+{
+  if (brush == nullptr || brush->material_paint == nullptr) {
+    return -1;
+  }
+  for (int i = 0; i < PAINT_MATERIAL_CHANNEL_NUM; i++) {
+    const BrushMaterialPaintChannel &channel = brush->material_paint->channels[i];
+    if (data == channel.correction || data == &channel) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Correction edits restart the screen-space preview window, preferring the Material channel
+ * system; the other brush/texture settings must not open it. */
+static void rna_BrushMaterialPaintCorrection_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  Brush *br = reinterpret_cast<Brush *>(ptr->owner_id);
+  const int channel = rna_BrushMaterialPaintCorrection_channel_find(br, ptr->data);
+  BKE_paint_correction_preview_touch(*br, /*prefer_material=*/true, channel);
+  rna_BrushMaterialPaint_update(bmain, scene, ptr);
+}
+
 /* Changing the Mask Source invert changes the coverage the cursor overlay previews, so the
  * overlay's cached texture has to be rebuilt before the usual panel update. */
 static void rna_BrushMaterialPaint_mask_source_invert_update(Main *bmain,
@@ -2336,6 +2361,9 @@ static void rna_BrushMaskCorrection_update(Main * /*bmain*/, Scene * /*scene*/, 
   /* The cursor overlay previews the corrected coverage, so its cached texture has to be released
    * before the usual brush notifier. */
   BKE_paint_invalidate_overlay_all();
+  /* Each Mask correction edit restarts the preview window, preferring the Mask system over the
+   * Material channels while both are live. */
+  BKE_paint_correction_preview_touch(*br, /*prefer_material=*/false, /*material_channel=*/-1);
   BKE_brush_tag_unsaved_changes(br);
   WM_main_add_notifier(NC_BRUSH | NA_EDITED, br);
 }
@@ -2966,6 +2994,13 @@ static bool rna_BrushMaterialPaintChannel_supports_hsv_correction_get(PointerRNA
   const std::optional<eMaterialPaintChannel> channel_id =
       rna_BrushMaterialPaintChannel_channel_get(ptr);
   return channel_id && BKE_paint_material_channel_info(*channel_id).is_color;
+}
+
+static bool rna_BrushMaterialPaintChannel_supports_scalar_correction_get(PointerRNA *ptr)
+{
+  const std::optional<eMaterialPaintChannel> channel_id =
+      rna_BrushMaterialPaintChannel_channel_get(ptr);
+  return channel_id && !BKE_paint_material_channel_info(*channel_id).is_color;
 }
 
 /* The Levels input range is only meaningful ordered: a zero span is handled (the stage reads it as
@@ -5542,7 +5577,7 @@ static void rna_def_brush_material_paint(BlenderRNA *brna)
                            "Apply Correction",
                            "Apply this correction to the sampled source; switching it off keeps "
                            "the block and its parameters");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "invert", PROP_BOOLEAN, PROP_NONE);
   /* The four stage switches share one `flag` word, one bit each: the struct keeps its size, so a
@@ -5552,7 +5587,7 @@ static void rna_def_brush_material_paint(BlenderRNA *brna)
                            "Invert",
                            "Invert the sampled source (1 - v over the channel range; color "
                            "channels invert each component)");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "use_levels", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", BRUSH_MATERIAL_PAINT_CORRECTION_LEVELS);
@@ -5560,7 +5595,7 @@ static void rna_def_brush_material_paint(BlenderRNA *brna)
                            "Levels",
                            "Remap Input Black..Input White through Gamma onto Output Black.."
                            "Output White");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "levels_in_black", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "levels_in_black");
@@ -5569,7 +5604,7 @@ static void rna_def_brush_material_paint(BlenderRNA *brna)
   RNA_def_property_float_funcs(
       prop, nullptr, "rna_BrushMaterialPaintCorrection_levels_in_black_set", nullptr);
   RNA_def_property_ui_text(prop, "Input Black", "Input level treated as black");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "levels_in_white", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "levels_in_white");
@@ -5578,28 +5613,28 @@ static void rna_def_brush_material_paint(BlenderRNA *brna)
   RNA_def_property_float_funcs(
       prop, nullptr, "rna_BrushMaterialPaintCorrection_levels_in_white_set", nullptr);
   RNA_def_property_ui_text(prop, "Input White", "Input level treated as white");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "levels_gamma", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "levels_gamma");
   RNA_def_property_range(prop, 0.01f, 10.0f);
   RNA_def_property_ui_range(prop, 0.01f, 10.0f, 0.01, 3);
   RNA_def_property_ui_text(prop, "Gamma", "Gamma applied between the input levels");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "levels_out_black", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "levels_out_black");
   RNA_def_property_range(prop, 0.0f, 1.0f);
   RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01, 3);
   RNA_def_property_ui_text(prop, "Output Black", "Output level for a black input");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "levels_out_white", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "levels_out_white");
   RNA_def_property_range(prop, 0.0f, 1.0f);
   RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01, 3);
   RNA_def_property_ui_text(prop, "Output White", "Output level for a white input");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "use_hsv", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", BRUSH_MATERIAL_PAINT_CORRECTION_HSV);
@@ -5607,28 +5642,109 @@ static void rna_def_brush_material_paint(BlenderRNA *brna)
                            "Hue / Saturation / Value",
                            "Shift the sampled color's hue, saturation and value (color channels "
                            "only)");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "hue", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "hsv_hue");
   RNA_def_property_range(prop, 0.0f, 1.0f);
   RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01, 3);
   RNA_def_property_ui_text(prop, "Hue", "Hue rotation (0.5 leaves the hue unchanged)");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "saturation", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "hsv_saturation");
   RNA_def_property_range(prop, 0.0f, 2.0f);
   RNA_def_property_ui_range(prop, 0.0f, 2.0f, 0.01, 3);
   RNA_def_property_ui_text(prop, "Saturation", "Saturation multiplier (1 leaves it unchanged)");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   prop = RNA_def_property(srna, "value", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "hsv_value");
   RNA_def_property_range(prop, 0.0f, 2.0f);
   RNA_def_property_ui_range(prop, 0.0f, 2.0f, 0.01, 3);
   RNA_def_property_ui_text(prop, "Value", "Value multiplier (1 leaves it unchanged)");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "use_smoothstep", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", BRUSH_MATERIAL_PAINT_CORRECTION_SMOOTHSTEP);
+  RNA_def_property_ui_text(prop,
+                           "Smoothstep",
+                           "Remap Min..Max with a smoothstep (scalar channels only)");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "smoothstep_min", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "smoothstep_min");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01, 3);
+  RNA_def_property_ui_text(prop, "Smoothstep Min", "Value that maps to the bottom of the range");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "smoothstep_max", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "smoothstep_max");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01, 3);
+  RNA_def_property_ui_text(prop, "Smoothstep Max", "Value that maps to the top of the range");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "smoothstep_softness", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "smoothstep_softness");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01, 3);
+  RNA_def_property_ui_text(prop,
+                           "Smoothstep Softness",
+                           "Mix between the linear ramp and the smoothstep");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "use_curve", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", BRUSH_MATERIAL_PAINT_CORRECTION_CURVE);
+  RNA_def_property_ui_text(prop,
+                           "Curve",
+                           "Apply a curve to the sampled value (color channels: per component)");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "curve", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "curve");
+  RNA_def_property_struct_type(prop, "CurveMapping");
+  RNA_def_property_ui_text(prop,
+                           "Curve",
+                           "Curve applied to the sampled value (color channels: per component)");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "use_threshold", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", BRUSH_MATERIAL_PAINT_CORRECTION_THRESHOLD);
+  RNA_def_property_ui_text(prop,
+                           "Threshold",
+                           "Turn the value into a hard on/off at Threshold (scalar channels only)");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "threshold", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "threshold");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01, 3);
+  RNA_def_property_ui_text(prop, "Threshold", "Values at or above this become 1");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "use_clamp", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", BRUSH_MATERIAL_PAINT_CORRECTION_CLAMP);
+  RNA_def_property_ui_text(prop,
+                           "Clamp",
+                           "Clamp the value into Minimum..Maximum (scalar channels only)");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "clamp_min", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "clamp_min");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01, 3);
+  RNA_def_property_ui_text(prop, "Clamp Minimum", "Lowest value the clamp allows");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
+
+  prop = RNA_def_property(srna, "clamp_max", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "clamp_max");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01, 3);
+  RNA_def_property_ui_text(prop, "Clamp Maximum", "Highest value the clamp allows");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   srna = RNA_def_struct(brna, "BrushMaterialPaintChannel", nullptr);
   RNA_def_struct_sdna(srna, "BrushMaterialPaintChannel");
@@ -5875,8 +5991,9 @@ static void rna_def_brush_material_paint(BlenderRNA *brna)
   RNA_def_property_ui_text(
       prop,
       "Correction Image",
-      "Show this channel's source-image correction (Levels, Hue/Saturation/Value, Invert)");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaint_update");
+      "Show this channel's source-image correction (Levels, Smoothstep, Curve, Threshold, "
+      "Clamp, Hue/Saturation/Value, Invert)");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaterialPaintCorrection_update");
 
   /* Read-only: whether this channel can carry a "Correction Image" block at all. The engine
    * corrects every channel but the tangent-space Normal map, whose green-flip toggle is its own
@@ -5902,6 +6019,17 @@ static void rna_def_brush_material_paint(BlenderRNA *brna)
                            "Supports Hue/Saturation/Value",
                            "Whether this channel's Correction Image has a Hue/Saturation/Value "
                            "stage (the color channels)");
+
+  /* Read-only: whether the scalar-only correction stages (Smoothstep, Threshold, Clamp) apply
+   * here. The engine skips them on color channels, so the UI gates them on this instead of
+   * naming channels. */
+  prop = RNA_def_property(srna, "supports_scalar_correction", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_boolean_funcs(
+      prop, "rna_BrushMaterialPaintChannel_supports_scalar_correction_get", nullptr);
+  RNA_def_property_ui_text(prop,
+                           "Supports Scalar Correction",
+                           "Whether the scalar-only correction stages apply to this channel");
 
   prop = RNA_def_property(srna, "correction", PROP_POINTER, PROP_NONE);
   RNA_def_property_struct_type(prop, "BrushMaterialPaintCorrection");
@@ -8426,7 +8554,7 @@ static void rna_def_brush(BlenderRNA *brna)
       prop,
       "Correction Image",
       "Show the Mask slot's extended correction (channel, pointwise stack, spatial filters)");
-  RNA_def_property_update(prop, NC_TEXTURE, "rna_Brush_update");
+  RNA_def_property_update(prop, NC_TEXTURE, "rna_BrushMaskCorrection_update");
 
   prop = RNA_def_property(srna, "mask_correction", PROP_POINTER, PROP_NONE);
   RNA_def_property_struct_type(prop, "BrushMaskCorrection");

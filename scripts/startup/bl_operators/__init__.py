@@ -33,6 +33,7 @@ _modules = [
     "object_align",
     "object_quick_effects",
     "object_randomize_transform",
+    "paint_layer_types",
     "presets",
     "render",
     "rigidbody",
@@ -71,6 +72,7 @@ def register():
         copy_global_transform,
         material_mesh_maps,
         material_paint_layers,
+        paint_layer_types,
         sculpt_insert_asset,
         sculpt_mask,
         userpref_sync,
@@ -86,6 +88,7 @@ def register():
     copy_global_transform.register()
     material_mesh_maps.register()
     material_paint_layers.register()
+    paint_layer_types.register()
     sculpt_insert_asset.register()
     sculpt_mask.register()
 
@@ -97,6 +100,7 @@ def unregister():
         copy_global_transform,
         material_mesh_maps,
         material_paint_layers,
+        paint_layer_types,
         sculpt_insert_asset,
         sculpt_mask,
     )
@@ -105,6 +109,7 @@ def unregister():
     copy_global_transform.unregister()
     material_mesh_maps.unregister()
     material_paint_layers.unregister()
+    paint_layer_types.unregister()
     sculpt_insert_asset.unregister()
     sculpt_mask.unregister()
 

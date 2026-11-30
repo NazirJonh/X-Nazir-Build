@@ -10,6 +10,8 @@ from bpy.app.translations import (
     pgettext_iface as iface_,
 )
 
+from bpy_extras import paint_layers as plt
+
 
 def has_selected_ids_in_context(context):
     if getattr(context, "id", None) is not None:
@@ -313,6 +315,65 @@ class OUTLINER_MT_stack_layer_add(Menu):
         # entries make the template tree and the row in one go; the definition is edited in the
         # Shader Editor afterwards.
         layout.menu("OUTLINER_MT_stack_layer_node_group_add", text="Custom", icon='NODETREE')
+        # Layers whose whole subtree comes from a Python type an add-on registered.
+        layout.menu("OUTLINER_MT_stack_layer_custom_type_add",
+                    text="Custom Layer Types", icon='PRESET')
+
+
+class OUTLINER_MT_stack_layer_custom_type_add(Menu):
+    """The layer types registered from Python: one entry per type, built on add."""
+
+    bl_label = "Custom Layer Types"
+
+    def draw(self, _context):
+        layout = self.layout
+        types = [t for t in plt.layer_types() if 'LAYER' in t.roles]
+        if not types:
+            layout.label(text="No custom layer types registered", icon='INFO')
+            layout.label(text="An add-on registers one with bpy_extras.paint_layers")
+            return
+        for layer_type in types:
+            op = layout.operator("material.paint_layer_type_add",
+                                 text=layer_type.label, icon=layer_type.icon)
+            op.type_id = layer_type.idname
+
+
+class OUTLINER_MT_stack_layer_custom_type_effect_add(Menu):
+    """The registered layer types that build a content correction, one entry per type."""
+
+    bl_label = "Custom Layer Types"
+
+    def draw(self, _context):
+        layout = self.layout
+        types = [t for t in plt.layer_types() if 'EFFECT' in t.roles]
+        if not types:
+            layout.label(text="No custom effect types registered", icon='INFO')
+            layout.label(text="An add-on registers one with bpy_extras.paint_layers")
+            return
+        for layer_type in types:
+            op = layout.operator("material.paint_layer_type_add",
+                                 text=layer_type.label, icon=layer_type.icon)
+            op.type_id = layer_type.idname
+            op.role = 'EFFECT'
+
+
+class OUTLINER_MT_stack_layer_custom_type_mask_add(Menu):
+    """The registered layer types that build a mask item, one entry per type."""
+
+    bl_label = "Custom Layer Types"
+
+    def draw(self, _context):
+        layout = self.layout
+        types = [t for t in plt.layer_types() if 'MASK_ITEM' in t.roles]
+        if not types:
+            layout.label(text="No custom mask types registered", icon='INFO')
+            layout.label(text="An add-on registers one with bpy_extras.paint_layers")
+            return
+        for layer_type in types:
+            op = layout.operator("material.paint_layer_type_add",
+                                 text=layer_type.label, icon=layer_type.icon)
+            op.type_id = layer_type.idname
+            op.role = 'MASK_ITEM'
 
 
 class OUTLINER_MT_stack_layer_node_group_add(Menu):
@@ -360,6 +421,9 @@ class OUTLINER_MT_stack_layer_effect_add(Menu):
         # The effects the user built themselves, as in the root menu: the entry makes the template
         # tree and the correction in one go, and the definition is edited in the Shader Editor.
         layout.menu("OUTLINER_MT_stack_layer_node_group_add", text="Custom", icon='NODETREE')
+        # Corrections whose whole configuration comes from a Python type an add-on registered.
+        layout.menu("OUTLINER_MT_stack_layer_custom_type_effect_add",
+                    text="Custom Layer Types", icon='PRESET')
 
 
 # The map-driven mask filters: they only exist in a mask, so the Add Mask menus offer them instead of
@@ -395,6 +459,10 @@ class OUTLINER_MT_stack_layer_mask_add(Menu):
             props = layout.operator("outliner.stack_layer_add", text=label, icon=icon)
             props.type = kind
             props.label = label
+        # Mask items whose whole configuration comes from a Python type an add-on registered.
+        layout.separator()
+        layout.menu("OUTLINER_MT_stack_layer_custom_type_mask_add",
+                    text="Custom Layer Types", icon='PRESET')
 
 
 class OUTLINER_OT_stack_layer_mask_add(bpy.types.Operator):
@@ -1322,6 +1390,9 @@ classes = (
     OUTLINER_MT_stack_layer_add,
     OUTLINER_MT_stack_layer_effect_add,
     OUTLINER_MT_stack_layer_node_group_add,
+    OUTLINER_MT_stack_layer_custom_type_add,
+    OUTLINER_MT_stack_layer_custom_type_effect_add,
+    OUTLINER_MT_stack_layer_custom_type_mask_add,
     OUTLINER_MT_stack_layer_mask_add,
     OUTLINER_OT_stack_layer_mask_add,
     OUTLINER_MT_stack_layer_advanced,

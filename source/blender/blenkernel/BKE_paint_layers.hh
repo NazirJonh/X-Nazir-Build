@@ -825,6 +825,13 @@ MaterialPaintLayer *BKE_paint_layers_id_color_owner(Material &ma,
 MaterialPaintLayer *BKE_paint_layers_active_mask_item_get(Material &ma);
 
 /**
+ * The content correction the active marker names, or null when it names a row, a mask item or
+ * nothing. #BKE_paint_layers_active_layer_get answers a correction as itself; this asks for one
+ * alone, the way #BKE_paint_layers_active_mask_item_get asks for the mask item.
+ */
+MaterialPaintLayer *BKE_paint_layers_active_effect_get(Material &ma);
+
+/**
  * Add a content correction to \a owner: a #MA_PAINT_LAYER_ROLE_EFFECT row linked on top of \a owner's
  * #MaterialPaintLayer::effects.
  *

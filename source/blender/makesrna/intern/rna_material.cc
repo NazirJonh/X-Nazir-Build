@@ -1758,6 +1758,17 @@ static PointerRNA rna_Material_paint_layers_active_mask_item_get(PointerRNA *ptr
   return RNA_pointer_create_with_parent(*ptr, RNA_MaterialPaintLayer, item);
 }
 
+/** The active content correction, or null when the active marker names a row or a mask item. */
+static PointerRNA rna_Material_paint_layers_active_effect_get(PointerRNA *ptr)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  MaterialPaintLayer *effect = BKE_paint_layers_active_effect_get(*ma);
+  if (effect == nullptr) {
+    return PointerRNA_NULL;
+  }
+  return RNA_pointer_create_with_parent(*ptr, RNA_MaterialPaintLayer, effect);
+}
+
 static void rna_Material_paint_layers_active_set(PointerRNA *ptr,
                                                  PointerRNA value,
                                                  ReportList *reports)
@@ -2469,6 +2480,58 @@ static void rna_Material_paint_layers_remove(Material *ma,
     return;
   }
   layer_ptr->invalidate();
+  /* The row is gone, so records naming its marker are orphans: drop them now instead of carrying
+   * them to the next save. */
+  BKE_paint_layer_object_masks_cleanup_all(*bmain);
+  WM_main_add_notifier(NC_MATERIAL | ND_SHADING, &ma->id);
+}
+
+/**
+ * Remove any row the material owns: a stack row, a content correction or a mask item. Unlike
+ * #rna_Material_paint_layers_remove, which is the stack's own removal, this one dispatches to the
+ * list the row lives in, so a script that builds an instance of a correction role can undo it.
+ */
+static void rna_Material_paint_layers_remove_row(Material *ma,
+                                                 Main *bmain,
+                                                 ReportList *reports,
+                                                 PointerRNA *row_ptr)
+{
+  MaterialPaintLayer *row = static_cast<MaterialPaintLayer *>(row_ptr->data);
+  if (row == nullptr) {
+    return;
+  }
+  if (rna_paint_layer_is_definition_member(*ma, *row)) {
+    BKE_report(reports,
+               RPT_ERROR,
+               "That layer is a saved member of a Smart Filter definition and cannot be removed");
+    return;
+  }
+  bool removed;
+  if (BKE_paint_layers_correction_owner(*ma, *row) != nullptr) {
+    removed = BKE_paint_layers_correction_remove(*ma, row);
+  }
+  else if (row->role == MA_PAINT_LAYER_ROLE_MASK_ITEM) {
+    /* The base mask is the layer's own mask, not a removable item of its own: the BKE refuses it,
+     * and the generic "does not contain" message below would misname the reason. */
+    if ((row->flag & MA_PAINT_LAYER_MASK_BASE) != 0) {
+      BKE_report(reports,
+                 RPT_ERROR,
+                 "The base mask is removed with its layer's mask, not on its own");
+      return;
+    }
+    removed = BKE_paint_layers_mask_item_remove(*ma, row);
+  }
+  else {
+    removed = BKE_paint_layers_remove(*ma, row);
+  }
+  if (!removed) {
+    BKE_reportf(reports,
+                RPT_ERROR,
+                "Material '%s' does not contain the given row",
+                ma->id.name + 2);
+    return;
+  }
+  row_ptr->invalidate();
   /* The row is gone, so records naming its marker are orphans: drop them now instead of carrying
    * them to the next save. */
   BKE_paint_layer_object_masks_cleanup_all(*bmain);
@@ -4835,11 +4898,14 @@ static void rna_MaterialPaintLayer_mask_items_begin(CollectionPropertyIterator *
  * \{ */
 
 /** Kind parameters are the row's own scalars; the binding-marker group a smart-asset import
- * stores beside them is not one, and a group has no value a parameter could draw. */
+ * stores beside them is not one, and a group has no value a parameter could draw. The `_pl_`
+ * prefix is reserved for a Python layer type's own metadata and parameters (see
+ * `bpy_extras.paint_layers`): they are the row's, not its kind's, and no kind reads them. */
 static bool rna_MaterialPaintLayerKindParam_group_skip(CollectionPropertyIterator * /*iter*/,
                                                        void *data)
 {
-  return static_cast<const IDProperty *>(data)->type == IDP_GROUP;
+  const IDProperty *prop = static_cast<const IDProperty *>(data);
+  return prop->type == IDP_GROUP || strncmp(prop->name, "_pl_", 4) == 0;
 }
 
 static void rna_MaterialPaintLayer_kind_params_begin(CollectionPropertyIterator *iter,
@@ -10297,6 +10363,16 @@ static void rna_def_material_paint_layers(BlenderRNA *brna, PropertyRNA *cprop)
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED | PARM_RNAPTR);
   RNA_def_parameter_clear_flags(parm, PROP_THICK_WRAP, ParameterFlag(0));
 
+  func = RNA_def_function(srna, "remove_row", "rna_Material_paint_layers_remove_row");
+  RNA_def_function_ui_description(
+      func,
+      "Remove any row the material owns: a layer of the stack, a content correction or a mask "
+      "item");
+  RNA_def_function_flag(func, FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_pointer(func, "row", "MaterialPaintLayer", "Row", "The row to remove");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED | PARM_RNAPTR);
+  RNA_def_parameter_clear_flags(parm, PROP_THICK_WRAP, ParameterFlag(0));
+
   func = RNA_def_function(srna, "find", "rna_Material_paint_layers_find");
   RNA_def_function_ui_description(func, "Find a paint layer by its marker");
   parm = RNA_def_string(func, "marker", nullptr, 0, "Marker", "Marker of the layer to find");
@@ -10405,6 +10481,17 @@ static void rna_def_material_paint_layers(BlenderRNA *brna, PropertyRNA *cprop)
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(
       prop, "Active Mask Correction", "Active mask correction of the active layer, if one is active");
+
+  /* A content correction is answered as itself by `active`: this asks for it alone, the companion
+   * of `active_mask_item` for the tab and for scripts. */
+  prop = RNA_def_property(srna, "active_effect", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "MaterialPaintLayer");
+  RNA_def_property_pointer_funcs(
+      prop, "rna_Material_paint_layers_active_effect_get", nullptr, nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop,
+                           "Active Effect",
+                           "Active content correction of the active layer, if one is active");
 }
 
 static void rna_def_material_display(StructRNA *srna)

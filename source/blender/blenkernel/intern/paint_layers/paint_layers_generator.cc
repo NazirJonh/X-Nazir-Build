@@ -17,6 +17,7 @@
 #include "BLI_math_base.h"
 #include "BLI_math_constants.h"
 #include "BLI_math_vector.h"
+#include "BLI_string_ref.hh"
 #include "BLI_utildefines.h"
 
 #include "BKE_colorband.hh"
@@ -171,6 +172,13 @@ static void generator_kind_params_prune(MaterialPaintLayer &row)
         }
       }
       if (!in_schema) {
+        /* The Python layer type's own metadata and parameters (`_pl_*`, see
+         * `bpy_extras.paint_layers`) belong to the row, not to its kind: a kind switch must not
+         * drop the type identity or the user's values. */
+        if (blender::StringRef(prop->name).startswith("_pl_")) {
+          prop = next;
+          continue;
+        }
         IDP_RemoveFromGroup(group, prop);
         IDP_FreeProperty(prop);
       }

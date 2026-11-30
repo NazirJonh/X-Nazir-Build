@@ -402,6 +402,33 @@ static bool paint_layer_row_is_adjustment_view(const MaterialPaintLayer &layer)
   return layer.source == MA_PAINT_LAYER_SOURCE_FILTER && layer.role == MA_PAINT_LAYER_ROLE_LAYER;
 }
 
+/**
+ * The icon a custom layer type asked its rows to show, or \a fallback when it asks for none.
+ *
+ * The type writes its icon name into the row's system properties from Python, so the Outliner can
+ * draw it without running the add-on that owns the type. An absent or unknown name leaves the
+ * kind icon the row already chose.
+ */
+static int paint_layer_custom_icon(const MaterialPaintLayer &row, const int fallback)
+{
+  const IDProperty *group = row.system_properties;
+  if (group == nullptr || group->type != IDP_GROUP) {
+    return fallback;
+  }
+  const IDProperty *prop = IDP_GetPropertyFromGroup(group, "_pl_icon");
+  if (prop == nullptr || prop->type != IDP_STRING) {
+    return fallback;
+  }
+  const char *name = IDP_string_get(prop);
+  int icon = fallback;
+  if (name != nullptr && name[0] != '\0' &&
+      RNA_enum_value_from_id(rna_enum_icon_items, name, &icon))
+  {
+    return icon;
+  }
+  return fallback;
+}
+
 /** The row of one content correction, hung off the row \a owner_ordinal names. */
 StackRow paint_correction_row_build(const Material &material,
                                     const MaterialPaintLayer &effect,
@@ -465,6 +492,7 @@ StackRow paint_correction_row_build(const Material &material,
     row.icon = reader_look.icon;
     row.glyph = reader_look.glyph;
   }
+  row.icon = paint_layer_custom_icon(effect, row.icon);
   /* A correction reads as a setting of its layer rather than as a member of the stack. */
   row.compact = true;
 
@@ -601,6 +629,7 @@ StackRow paint_mask_item_row_build(const Material &material,
     row.icon = reader_look.icon;
     row.glyph = reader_look.glyph;
   }
+  row.icon = paint_layer_custom_icon(item, row.icon);
   /* A correction reads as a setting of its mask rather than as a member of the stack. */
   row.compact = true;
 
@@ -881,6 +910,8 @@ void paint_stack_rows_append(const Material &material,
       row.icon = reader_look.icon;
       row.glyph = reader_look.glyph;
     }
+    /* A custom type's own icon wins over the kind icon, which stays the fallback. */
+    row.icon = paint_layer_custom_icon(layer, row.icon);
     /* Only layers and folders limit where they show; an adjustment acts on what is below it for
      * every object alike, and corrections and mask items are not rows of this list. */
     if (!adjustment && layer.role == MA_PAINT_LAYER_ROLE_LAYER) {

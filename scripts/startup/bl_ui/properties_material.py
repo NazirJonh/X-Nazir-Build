@@ -8,6 +8,7 @@ from bpy.types import Menu, Panel, UIList
 from bpy.app.translations import contexts as i18n_contexts
 from rna_prop_ui import PropertyPanel
 from bpy_extras.node_utils import find_node_input
+from bpy_extras import paint_layers as plt
 
 from bl_ui.space_properties import PropertiesAnimationMixin
 
@@ -2731,6 +2732,66 @@ class LAYER_MATERIAL_PT_object_mask(LayerMaterialButtonsPanel, Panel):
                     box.label(text="Tiles above {:d} cannot be masked".format(_OBJECT_MASK_TILE_LAST), icon='INFO')
 
 
+class LAYER_MT_custom_type_script(Menu):
+    """The Text datablocks that can be bound to the active custom row.
+
+    The row is resolved like the panel's: an active content correction is answered by itself and an
+    active mask item by the item, not by the row it hangs on, so the menu binds the script to the
+    row the panel is drawing.
+    """
+
+    bl_label = "Layer Script"
+
+    def draw(self, context):
+        layout = self.layout
+        row = plt.active_row(context)
+        marker = "" if row is None else str(row.marker)
+        op = layout.operator("material.paint_layer_type_script_new", text="New Text", icon='ADD')
+        op.marker = marker
+        layout.separator()
+        for text in bpy.data.texts:
+            op = layout.operator("material.paint_layer_type_script_bind", text=text.name, icon='TEXT')
+            op.script = text.name
+            op.marker = marker
+        if row is not None and plt.script_name(row):
+            layout.separator()
+            op = layout.operator("material.paint_layer_type_script_bind", text="Unbind", icon='X')
+            op.script = ""
+            op.marker = marker
+
+
+class LAYER_MATERIAL_PT_custom_type(LayerMaterialButtonsPanel, Panel):
+    """The user-created layer type of the active row: its parameters, its own widgets and the
+    script bound to it.
+
+    The row is an ordinary folder; the type only says how the folder was built and which values
+    the add-on's callbacks read. A type that is not registered still leaves a working stack, so
+    this panel only warns and offers to remove the mark.
+    """
+
+    bl_idname = "LAYER_MATERIAL_PT_custom_type"
+    bl_label = "Custom Layer"
+    bl_parent_id = "LAYER_MATERIAL_PT_layers"
+
+    @classmethod
+    def poll(cls, context):
+        if cls._object_mask_editing(context):
+            return False
+        owner, _layer = cls._active_layer(context)
+        # `paint_layers.active` answers the owning row for a mask item and the correction itself
+        # for an effect, so ask the shared resolver for the row the tab actually edits.
+        row = plt.active_row(context)
+        return owner is not None and row is not None and bool(plt.type_id(row))
+
+    def draw(self, context):
+        layout = self.layout
+        owner, _layer = self._active_layer(context)
+        row = plt.active_row(context)
+        if owner is None or row is None:
+            return
+        plt.draw_layer_type_ui(layout, context, row)
+
+
 classes = (
     MATERIAL_MT_context_menu,
     MATERIAL_MT_layered,
@@ -2761,6 +2822,8 @@ classes = (
     LAYER_MATERIAL_PT_curve_patch,
     LAYER_MATERIAL_PT_fill_source,
     LAYER_MATERIAL_PT_layers,
+    LAYER_MATERIAL_PT_custom_type,
+    LAYER_MT_custom_type_script,
     LAYER_MATERIAL_PT_mapping,
     LAYER_MATERIAL_PT_decal,
     LAYER_MATERIAL_PT_text_decal,

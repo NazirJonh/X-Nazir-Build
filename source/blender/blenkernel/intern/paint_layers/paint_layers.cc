@@ -3341,6 +3341,19 @@ MaterialPaintLayer *BKE_paint_layers_active_mask_item_get(Material &ma)
   return nullptr;
 }
 
+MaterialPaintLayer *BKE_paint_layers_active_effect_get(Material &ma)
+{
+  const bUUID marker = BKE_paint_layers_active_get(ma);
+  if (BLI_uuid_is_nil(marker)) {
+    return nullptr;
+  }
+  MaterialPaintLayer *layer = BKE_paint_layers_find(ma, marker);
+  if (layer != nullptr && layer->role == MA_PAINT_LAYER_ROLE_EFFECT) {
+    return layer;
+  }
+  return nullptr;
+}
+
 MaterialPaintLayer *BKE_paint_layers_active_curve_patch_row_get(Material &ma)
 {
   if (MaterialPaintLayer *item = BKE_paint_layers_active_mask_item_get(ma)) {

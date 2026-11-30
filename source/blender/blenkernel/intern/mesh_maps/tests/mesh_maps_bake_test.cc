@@ -1861,6 +1861,38 @@ TEST_F(MeshMapBakeTest, restrict_to_material_clears_foreign_faces)
   EXPECT_EQ(pixels[1].primitive_id, 1);
 }
 
+TEST_F(MeshMapBakeTest, restrict_to_faces_clears_faces_outside_the_set)
+{
+  Mesh *mesh = add_pair_mesh("Pair");
+  /* Two triangles, so triangle 0 is face 0 and triangle 1 is face 1. */
+  BakePixel pixels[4] = {};
+  pixels[0].primitive_id = 0;
+  pixels[1].primitive_id = 1;
+  pixels[2].primitive_id = -1;
+  pixels[3].primitive_id = 7;
+  const int faces[1] = {1};
+
+  BKE_mesh_maps_bake_restrict_to_faces(pixels, 4, *mesh, Span<int>(faces, 1));
+  EXPECT_EQ(pixels[0].primitive_id, -1);
+  EXPECT_EQ(pixels[1].primitive_id, 1);
+  /* A miss and an out-of-range triangle are left alone, not "fixed" into a hit. */
+  EXPECT_EQ(pixels[2].primitive_id, -1);
+  EXPECT_EQ(pixels[3].primitive_id, 7);
+
+  /* Selecting nothing filters nothing: an empty set is a no-op, not a full clear. */
+  pixels[0].primitive_id = 0;
+  pixels[1].primitive_id = 1;
+  BKE_mesh_maps_bake_restrict_to_faces(pixels, 4, *mesh, Span<int>());
+  EXPECT_EQ(pixels[0].primitive_id, 0);
+  EXPECT_EQ(pixels[1].primitive_id, 1);
+
+  /* Out-of-range face indices inside the set are ignored rather than indexing the mask. */
+  const int bad_faces[2] = {-1, 99};
+  BKE_mesh_maps_bake_restrict_to_faces(pixels, 4, *mesh, Span<int>(bad_faces, 2));
+  EXPECT_EQ(pixels[0].primitive_id, -1);
+  EXPECT_EQ(pixels[1].primitive_id, -1);
+}
+
 TEST_F(MeshMapBakeTest, fill_id_material_pixels_per_face)
 {
   Mesh *mesh = add_pair_mesh("Pair");
@@ -2055,8 +2087,15 @@ TEST_F(MeshMapBakeTest, state_transition_error)
   ASSERT_NE(state, nullptr);
 
   BKE_mesh_maps_bake_state_begin(*state);
-  BKE_mesh_maps_bake_state_fail(*state);
+  BKE_mesh_maps_bake_state_fail(*state, "The atlas could not be created");
   EXPECT_EQ(state->status, OB_MESH_MAP_STATUS_ERROR);
+  EXPECT_STREQ(state->error, "The atlas could not be created");
+  /* A new bake clears the previous failure, and so does a cancel. */
+  BKE_mesh_maps_bake_state_begin(*state);
+  EXPECT_EQ(state->error[0], '\0');
+  BKE_mesh_maps_bake_state_fail(*state, "Second failure");
+  BKE_mesh_maps_bake_state_cancel(*state, OB_MESH_MAP_STATUS_NONE);
+  EXPECT_EQ(state->error[0], '\0');
 }
 
 TEST_F(MeshMapBakeTest, state_transition_hash_change_is_stale)
@@ -2622,7 +2661,7 @@ TEST_F(MeshMapBakeTest, error_of_one_pair_leaves_the_others_alone)
   BKE_mesh_maps_bake_state_begin(*sc);
 
   const uint32_t hash[2] = {0x12345678u, 0x9ABCDEF0u};
-  BKE_mesh_maps_bake_state_fail(*sb);
+  BKE_mesh_maps_bake_state_fail(*sb, "Bake failed");
   BKE_mesh_maps_bake_state_commit(*sa, hash, hash, 1);
   BKE_mesh_maps_bake_state_commit(*sc, hash, hash, 2);
 

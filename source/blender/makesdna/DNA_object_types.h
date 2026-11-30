@@ -495,7 +495,9 @@ struct ObjectMeshMapState {
   int8_t type = 0;
   /** #eObjectMeshMapStatus. */
   int8_t status = OB_MESH_MAP_STATUS_NONE;
-  /** Explicit tail padding: keeps the struct a multiple of 8 with the copy uid above. */
+  /** The last bake failure's message, or empty; cleared when a new bake starts. */
+  char error[192] = {};
+  /** Explicit tail padding: keeps the struct a multiple of 8 with the fields above. */
   char _pad[6] = {};
 };
 

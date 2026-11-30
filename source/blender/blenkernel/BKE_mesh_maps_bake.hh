@@ -220,6 +220,17 @@ void BKE_mesh_maps_bake_restrict_to_material(BakePixel *pixels,
                                              const Material &ma);
 
 /**
+ * Drop every pixel whose triangle belongs to a face outside \a faces, exactly as
+ * #BKE_mesh_maps_bake_restrict_to_material drops faces of other materials. A localized bake
+ * filters the raster down to the selected faces first, so the commit rewrites only their texels
+ * and the atlas pixels of everything else survive untouched.
+ */
+void BKE_mesh_maps_bake_restrict_to_faces(BakePixel *pixels,
+                                          size_t pixels_num,
+                                          const Mesh &mesh,
+                                          Span<int> faces);
+
+/**
  * Fill the RGBA result of a CPU ID map: every covered texel gets the object colour (ID_OBJECT) or
  * the colour of its face's `material_index` (ID_MATERIAL). Uncovered texels are left alone.
  */
@@ -692,15 +703,20 @@ bool BKE_mesh_maps_bake_commit_is_current(const uint32_t start_hash[2], const ui
 
 /**
  * Enter #OB_MESH_MAP_STATUS_BAKING, returning the status to restore on cancel.
- * The prior status is kept so a cancelled bake can put it back instead of forcing an error.
+ * The prior status is kept so a cancelled bake can put it back instead of forcing an error. The
+ * failure message is cleared here, as the DNA doc promises: a new bake must not inherit the
+ * previous one's error.
  */
 int8_t BKE_mesh_maps_bake_state_begin(ObjectMeshMapState &state);
 
 /** Restore the status a bake had before #BKE_mesh_maps_bake_state_begin. */
 void BKE_mesh_maps_bake_state_cancel(ObjectMeshMapState &state, int8_t previous_status);
 
-/** Mark \a state #OB_MESH_MAP_STATUS_ERROR. */
-void BKE_mesh_maps_bake_state_fail(ObjectMeshMapState &state);
+/**
+ * Mark \a state #OB_MESH_MAP_STATUS_ERROR and store \a message as the failure the UI reads back.
+ * An empty message keeps whatever the previous failure wrote.
+ */
+void BKE_mesh_maps_bake_state_fail(ObjectMeshMapState &state, const char *message);
 
 /**
  * Commit a finished bake: when the content hash still matches, record it as valid

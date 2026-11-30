@@ -10,7 +10,7 @@ operators; everything goes through the layered material's active slot, the same 
 and the C++ bake job pick."""
 
 import bpy
-from bpy.props import EnumProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import EnumProperty, IntProperty, StringProperty
 from bpy.types import Operator
 
 from bl_operators.material_paint_layers import context_material
@@ -217,8 +217,7 @@ class MATERIAL_OT_mesh_map_id_color_remove(Operator):
     bl_label = "Remove Object ID Color"
     bl_options = {'REGISTER', 'UNDO'}
 
-    object: PointerProperty(name="Object", type=bpy.types.Object,
-                            description="The object whose colour record is removed")
+    index: IntProperty(name="Index", default=0)
 
     @classmethod
     def poll(cls, context):
@@ -226,9 +225,16 @@ class MATERIAL_OT_mesh_map_id_color_remove(Operator):
 
     def execute(self, context):
         mat = mesh_map_owner(context)
-        if self.object is None:
+        # The operator cannot carry the object itself: an Operator's RNA has no data-block
+        # storage, so an ID PointerProperty is refused at registration. The panel passes the
+        # record's index in the collection instead and the object is read back from it.
+        records = list(mat.mesh_map_id_colors)
+        if self.index < 0 or self.index >= len(records):
             return {'CANCELLED'}
-        if not mat.mesh_map_id_colors.remove(object=self.object):
+        record = records[self.index]
+        if record.object is None:
+            return {'CANCELLED'}
+        if not mat.mesh_map_id_colors.remove(object=record.object):
             return {'CANCELLED'}
         return {'FINISHED'}
 

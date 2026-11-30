@@ -90,6 +90,8 @@
 #include "DNA_space_types.h"
 #include "DNA_windowmanager_types.h"
 
+#include "GPU_context.hh"
+
 #include "IMB_colormanagement.hh"
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
@@ -942,6 +944,13 @@ static bool bake_requests_render(Main &bmain,
                                  const BakeRenderTile tile = {})
 {
   BLI_assert(r_images.size() == requests.size());
+  /* The engine binds its own GPU context below, which needs a GPU backend to exist: a session
+   * without one (a headless machine's background run) would only fail inside the render, after the
+   * whole bake scene was built for it. The failure is reported here instead, where it reads the
+   * same to the caller -- a row that could not be rendered, left stale for what it has. */
+  if (GPU_backend_get_type() == GPU_BACKEND_NONE) {
+    return false;
+  }
   Scene *scene = BKE_scene_add(&bmain, "PBR Paint Bake Scene");
   ViewLayer *view_layer = static_cast<ViewLayer *>(scene->view_layers.first);
   STRNCPY(scene->r.engine, RE_engine_id_BLENDER_EEVEE);

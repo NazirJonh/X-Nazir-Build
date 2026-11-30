@@ -47,6 +47,13 @@ int rna_Material_mesh_map_id_colors_length(PointerRNA *ptr);
 MaterialMeshMapIdColor *rna_Material_mesh_map_id_colors_ensure(Material *ma, Object *ob);
 bool rna_Material_mesh_map_id_colors_remove(Material *ma, Object *ob);
 PointerRNA rna_Material_mesh_map_settings_get(PointerRNA *ptr);
+bool rna_Material_mesh_map_bake_running_get(PointerRNA *ptr);
+int rna_Material_mesh_map_bake_done_get(PointerRNA *ptr);
+int rna_Material_mesh_map_bake_total_get(PointerRNA *ptr);
+float rna_Material_mesh_map_bake_elapsed_get(PointerRNA *ptr);
+float rna_Material_mesh_map_bake_eta_get(PointerRNA *ptr);
+void rna_Material_mesh_map_bake_active_map_get(PointerRNA *ptr, char *value);
+int rna_Material_mesh_map_bake_active_map_length(PointerRNA *ptr);
 
 #endif
 

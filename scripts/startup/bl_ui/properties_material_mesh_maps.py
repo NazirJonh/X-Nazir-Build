@@ -257,16 +257,17 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
         # The Object ID map's custom colours: one record names one object of the
         # material; every other object keeps its stable name-hash colour.
         if map_type == 'ID_OBJECT':
-            for record in mat.mesh_map_id_colors:
+            for record_index, record in enumerate(mat.mesh_map_id_colors):
                 # A record whose object was removed is inert: it names nothing, so it is skipped
-                # here and dropped the next time a record is added.
+                # here and dropped the next time a record is added. The true collection index is
+                # still what the remove operator takes, so the skipped entries do not shift it.
                 if record.object is None:
                     continue
                 row = baker.row(align=True)
                 row.label(text=record.object.name, icon='OUTLINER_OB_MESH')
                 row.prop(record, "color", text="")
                 row.operator("material.mesh_map_id_color_remove",
-                             text="", icon='X').object = record.object
+                             text="", icon='X').index = record_index
             baker.operator("material.mesh_map_id_color_add",
                            text="Add Active Object", icon='ADD')
 

@@ -4189,6 +4189,12 @@ static void rna_def_object_mesh_maps(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop, "Status", "Bake state of this map");
 
+  prop = RNA_def_property(srna, "error", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "error");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Error", "The last bake failure's message, or empty while the bake is healthy");
+
   prop = RNA_def_property(srna, "slot_uid", PROP_INT, PROP_NONE);
   RNA_def_property_int_sdna(prop, nullptr, "slot_uid");
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);

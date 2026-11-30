@@ -48,6 +48,7 @@
 #include "ED_material_bake.hh"
 #include "ED_material_combined.hh"
 #include "ED_mesh.hh"
+#include "ED_mesh_map_bake.hh"
 #include "ED_object.hh"
 #include "ED_paint.hh"
 #include "ED_paint_layers_bake.hh"
@@ -308,6 +309,10 @@ void ED_editors_exit(Main *bmain, bool do_undo_system)
      * leave the rows with a CPU-computed effect deferred in the next file. */
     BKE_paint_layers_bake_stroke_active_set(false);
     material_bake::paint_layers_bake_debounce_reset();
+    /* The mesh map bake's progress snapshots name materials by session uid too: a replaced file's
+     * entries are unreachable, and the job that would have cleared its own entry is gone with it.
+     * A memfile undo keeps its materials, so its records stay there (a running job reads them). */
+    object::ED_mesh_map_bake_progress_reset();
     /* The correction preview window is process-static state like the debounce: a stale stamp
      * would keep the old brush's overlay "active" for up to five more seconds. The editors'
      * timer that ends the window is dropped with the cursor textures on mode exit. */

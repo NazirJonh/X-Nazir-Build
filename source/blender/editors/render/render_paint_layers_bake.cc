@@ -255,6 +255,12 @@ bool paint_layers_bake_job_start(wmWindowManager &wm,
   if (win == nullptr) {
     return false;
   }
+  /* The mesh map bake holds a GPU context of its own, and this job binds one too: starting the two
+   * beside each other would race for it. The debounce tick defers a scheduled bake instead of
+   * dropping it (#paint_layers_bake_debounce_tick), so this is the backstop for a direct call. */
+  if (WM_jobs_test(&wm, &ma, WM_JOB_TYPE_MESH_MAP_BAKE)) {
+    return false;
+  }
   /* The scene and view layer of the window are the objects an Object or Generated row is baked for:
    * the job rasterizes their surfaces here, on the main thread, and the worker only reads them. */
   const Scene *scene = WM_window_get_active_scene(win);
@@ -455,6 +461,15 @@ double paint_layers_bake_debounce_tick(uintptr_t /*uuid*/, void * /*user_data*/)
     /* A material deleted while waiting is simply absent from \a found. The same calls a scene
      * update makes (#paint_layers_bake_jobs_ensure), now for the material that waited. */
     material_bake_layered_rows_ensure(bmain, *ma);
+    /* A mesh map bake of this material holds a GPU context of its own: defer, do not drop. The
+     * material stays scheduled and the timer looks again, so the bake lands when that run is over
+     * instead of being silently cancelled. */
+    if (WM_jobs_test(&wm, ma, WM_JOB_TYPE_MESH_MAP_BAKE)) {
+      BKE_paint_layers_bake_scheduled_set(*ma, true);
+      pending.add_overwrite(ma->id.session_uid, now + 0.5);
+      next_wait = (next_wait < 0.0) ? 0.5 : std::min(next_wait, 0.5);
+      continue;
+    }
     paint_layers_bake_job_start(wm, win, bmain, *ma);
     if (win != nullptr && paint_layers_source_cache_wanted(*win, *ma) &&
         BKE_paint_layers_source_cache_bake_due(*ma, /*manual=*/false))
@@ -811,6 +826,11 @@ wmOperatorStatus paint_layer_row_result_exec(bContext *C, wmOperator *op)
 /** \} */
 
 }  // namespace
+
+bool ED_paint_layers_bake_jobs_in_flight(const wmWindowManager &wm, const Material &ma)
+{
+  return paint_layers_bake_jobs_in_flight(wm, ma);
+}
 
 /**
  * Register the GPU owned-effect and mask-effect providers of the Combined preview with BKE, once.

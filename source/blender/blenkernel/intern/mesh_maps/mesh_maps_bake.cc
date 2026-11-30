@@ -103,8 +103,12 @@ BLI_STATIC_ASSERT(MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_ID_MATERIAL].emit_tree_bu
  * breaks the rule also fails every normal compile of the bake bookkeeping. */
 BLI_STATIC_ASSERT(sizeof(MaterialMeshMapSlot) == 120, "MaterialMeshMapSlot DNA 8-byte alignment");
 BLI_STATIC_ASSERT(sizeof(ObjectMeshMapSource) == 72, "ObjectMeshMapSource DNA 8-byte alignment");
-BLI_STATIC_ASSERT(sizeof(ObjectMeshMapState) == 48, "ObjectMeshMapState DNA 8-byte alignment");
+BLI_STATIC_ASSERT(sizeof(ObjectMeshMapState) == 240, "ObjectMeshMapState DNA 8-byte alignment");
 BLI_STATIC_ASSERT(offsetof(ObjectMeshMapState, slot_uid) == 36,
+                  "ObjectMeshMapState DNA layout changed");
+BLI_STATIC_ASSERT(offsetof(ObjectMeshMapState, error) == 42,
+                  "ObjectMeshMapState DNA layout changed");
+BLI_STATIC_ASSERT(offsetof(ObjectMeshMapState, _pad) == 234,
                   "ObjectMeshMapState DNA layout changed");
 BLI_STATIC_ASSERT(offsetof(ObjectMeshMapSource, max_rear_ray_distance) == 56,
                   "ObjectMeshMapSource DNA layout changed");
@@ -559,6 +563,35 @@ void BKE_mesh_maps_bake_restrict_to_material(BakePixel *pixels,
   for (const int face : IndexRange(mesh.faces_num)) {
     const int index = material_indices.is_empty() ? 0 : material_indices[face];
     face_allows[face] = BKE_object_material_get(ob_mutable, short(index + 1)) == &ma;
+  }
+  for (size_t i = 0; i < pixels_num; i++) {
+    const int primitive = pixels[i].primitive_id;
+    if (primitive < 0 || primitive >= tri_faces.size()) {
+      continue;
+    }
+    if (!face_allows[tri_faces[primitive]]) {
+      pixels[i].primitive_id = -1;
+    }
+  }
+}
+
+void BKE_mesh_maps_bake_restrict_to_faces(BakePixel *pixels,
+                                          const size_t pixels_num,
+                                          const Mesh &mesh,
+                                          const Span<int> faces)
+{
+  if (pixels == nullptr || mesh.faces_num == 0 || faces.is_empty()) {
+    return;
+  }
+  const Span<int> tri_faces = mesh.corner_tri_faces();
+  if (tri_faces.is_empty()) {
+    return;
+  }
+  Array<bool> face_allows(mesh.faces_num, false);
+  for (const int face : faces) {
+    if (face >= 0 && face < mesh.faces_num) {
+      face_allows[face] = true;
+    }
   }
   for (size_t i = 0; i < pixels_num; i++) {
     const int primitive = pixels[i].primitive_id;
@@ -1878,12 +1911,12 @@ const char *BKE_mesh_maps_bake_uv_resolve_or_fail(ObjectMeshMapState &state,
     }
   }
   if (mesh == nullptr) {
-    BKE_mesh_maps_bake_state_fail(state);
+    BKE_mesh_maps_bake_state_fail(state, "The object has no evaluated mesh");
     return nullptr;
   }
   const char *name = BKE_mesh_maps_uv_resolve(*mesh);
   if (name == nullptr) {
-    BKE_mesh_maps_bake_state_fail(state);
+    BKE_mesh_maps_bake_state_fail(state, "The object has no UV map");
     return nullptr;
   }
   return name;
@@ -1932,17 +1965,22 @@ int8_t BKE_mesh_maps_bake_state_begin(ObjectMeshMapState &state)
 {
   const int8_t previous = state.status;
   state.status = OB_MESH_MAP_STATUS_BAKING;
+  state.error[0] = '\0';
   return previous;
 }
 
 void BKE_mesh_maps_bake_state_cancel(ObjectMeshMapState &state, const int8_t previous_status)
 {
   state.status = previous_status;
+  state.error[0] = '\0';
 }
 
-void BKE_mesh_maps_bake_state_fail(ObjectMeshMapState &state)
+void BKE_mesh_maps_bake_state_fail(ObjectMeshMapState &state, const char *message)
 {
   state.status = OB_MESH_MAP_STATUS_ERROR;
+  if (message != nullptr && message[0] != '\0') {
+    BLI_strncpy(state.error, message, sizeof(state.error));
+  }
 }
 
 int8_t BKE_mesh_maps_bake_state_commit(ObjectMeshMapState &state,
@@ -1952,9 +1990,11 @@ int8_t BKE_mesh_maps_bake_state_commit(ObjectMeshMapState &state,
 {
   if (!BKE_mesh_maps_bake_commit_is_current(start_hash, now_hash)) {
     state.status = OB_MESH_MAP_STATUS_STALE;
+    BLI_strncpy(state.error, "The object changed while the bake was running", sizeof(state.error));
     return state.status;
   }
   BKE_mesh_maps_object_state_mark_baked(state, start_hash, baked_time);
+  state.error[0] = '\0';
   return state.status;
 }
 
@@ -2122,6 +2162,7 @@ int BKE_mesh_maps_bake_clear_type(Main &bmain, Material &ma, const int8_t type)
       state.hash[0] = 0;
       state.hash[1] = 0;
       state.baked_time = 0;
+      state.error[0] = '\0';
       states_reset++;
     }
   }

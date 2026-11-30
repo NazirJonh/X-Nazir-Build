@@ -6,7 +6,8 @@
  * \ingroup RNA
  *
  * The mesh maps RNA of a Material, split out of `rna_material.cc`: the shared atlas slots with
- * their per-map overrides, the custom Object ID colours, the shared bake and viewport settings.
+ * their per-map overrides, the custom Object ID colours, the shared bake and viewport settings,
+ * and the read-only progress of a running mesh map bake.
  *
  * Unlike `rna_material_projection.hh`, which is included by `rna_material.cc`, this file is
  * compiled on its own, twice: without #RNA_RUNTIME into the `makesrna` generator (the definition
@@ -21,6 +22,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cstring>
 
 #include "DNA_material_types.h"
 
@@ -72,12 +74,15 @@ const EnumPropertyItem rna_enum_material_mesh_map_type_items[] = {
 #  include "DNA_object_types.h"
 
 #  include "BLI_listbase.h"
+#  include "BLI_string.h"
 #  include "BLI_vector.hh"
 
 #  include "BKE_global.hh"
 #  include "BKE_main.hh"
 #  include "BKE_mesh_maps.hh"
 #  include "BKE_mesh_maps_bake.hh"
+
+#  include "ED_mesh_map_bake.hh"
 
 #  include "MEM_guardedalloc.h"
 
@@ -218,6 +223,71 @@ PointerRNA rna_Material_mesh_map_settings_get(PointerRNA *ptr)
   Material *ma = id_cast<Material *>(ptr->owner_id);
   return RNA_pointer_create_with_parent(
       *ptr, RNA_MaterialMeshMapSettings, &ma->mesh_map_settings);
+}
+
+/* The running mesh map bake's own accounting (the job counts its pairs, elapsed and ETA; the
+ * editor keeps a main-thread snapshot the job's callbacks refresh), read through the read-only
+ * mesh_map_bake_* properties the struct definition registers below. Every getter answers
+ * zero/empty when no bake of this material is running, so a status line tests
+ * `mesh_map_bake_running` and skips itself. */
+bool rna_Material_mesh_map_bake_running_get(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  ed::object::MeshMapBakeProgress progress;
+  return ed::object::ED_mesh_map_bake_progress_get(*ma, &progress);
+}
+
+int rna_Material_mesh_map_bake_done_get(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  ed::object::MeshMapBakeProgress progress;
+  ed::object::ED_mesh_map_bake_progress_get(*ma, &progress);
+  return progress.done;
+}
+
+int rna_Material_mesh_map_bake_total_get(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  ed::object::MeshMapBakeProgress progress;
+  ed::object::ED_mesh_map_bake_progress_get(*ma, &progress);
+  return progress.total;
+}
+
+float rna_Material_mesh_map_bake_elapsed_get(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  ed::object::MeshMapBakeProgress progress;
+  ed::object::ED_mesh_map_bake_progress_get(*ma, &progress);
+  return float(progress.elapsed_sec);
+}
+
+float rna_Material_mesh_map_bake_eta_get(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  ed::object::MeshMapBakeProgress progress;
+  ed::object::ED_mesh_map_bake_progress_get(*ma, &progress);
+  return float(progress.eta_sec);
+}
+
+void rna_Material_mesh_map_bake_active_map_get(PointerRNA *ptr, char *value)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  ed::object::MeshMapBakeProgress progress;
+  if (ed::object::ED_mesh_map_bake_progress_get(*ma, &progress)) {
+    BLI_strncpy(value, progress.active_map, sizeof(progress.active_map));
+  }
+  else {
+    value[0] = '\0';
+  }
+}
+
+int rna_Material_mesh_map_bake_active_map_length(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  ed::object::MeshMapBakeProgress progress;
+  return ed::object::ED_mesh_map_bake_progress_get(*ma, &progress) ?
+             int(strlen(progress.active_map)) :
+             0;
 }
 
 /** \} */
@@ -409,6 +479,52 @@ void rna_def_material_mesh_maps(BlenderRNA *brna, StructRNA *srna)
       prop,
       "Bake Target Objects",
       "The objects a 'Bake All Objects' run over this material covers, sources excluded");
+
+  /* The running bake's progress: the C++ job counts done/total/elapsed/ETA itself (its update
+   * callback folds the pair in flight's engine progress in), and the read-only getters below read
+   * the editor-side snapshot the job's main-thread callbacks keep. No DNA: nothing is stored on
+   * the material and a material with no bake running simply reads zero, so the line works the
+   * same for a bake started by calling the C++ operator directly, without the wrapper operators. */
+  prop = RNA_def_property(srna, "mesh_map_bake_running", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop, "rna_Material_mesh_map_bake_running_get", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop,
+                           "Mesh Map Baking",
+                           "Whether a mesh map bake job of this material is running right now");
+
+  prop = RNA_def_property(srna, "mesh_map_bake_done", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop, "rna_Material_mesh_map_bake_done_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Mesh Map Baked", "Pairs of the running mesh map bake finished so far");
+
+  prop = RNA_def_property(srna, "mesh_map_bake_total", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop, "rna_Material_mesh_map_bake_total_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Mesh Map Bake Total", "Pairs the running mesh map bake plans");
+
+  prop = RNA_def_property(srna, "mesh_map_bake_elapsed", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_funcs(prop, "rna_Material_mesh_map_bake_elapsed_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Mesh Map Bake Elapsed", "Seconds since the running mesh map bake began");
+
+  prop = RNA_def_property(srna, "mesh_map_bake_eta", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_funcs(prop, "rna_Material_mesh_map_bake_eta_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Mesh Map Bake ETA", "Estimated seconds left of the running mesh map bake");
+
+  prop = RNA_def_property(srna, "mesh_map_bake_active_map", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_Material_mesh_map_bake_active_map_get",
+                                "rna_Material_mesh_map_bake_active_map_length",
+                                nullptr);
+  RNA_def_property_string_maxlength(prop, 64);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop,
+                           "Mesh Map Bake Active",
+                           "The map the running bake's pair in flight is baking, or empty");
 
   /* slot */
   /* `srna` stays the Material: the settings below belong to it, not to the slot. */

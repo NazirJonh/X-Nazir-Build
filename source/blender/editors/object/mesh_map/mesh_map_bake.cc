@@ -30,6 +30,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -38,6 +39,7 @@
 #include "BLI_array.hh"
 #include "BLI_index_range.hh"
 #include "BLI_listbase_iterator.hh"
+#include "BLI_map.hh"
 #include "BLI_math_matrix.h"
 #include "BLI_math_matrix_types.hh"
 #include "BLI_math_vector.h"
@@ -50,8 +52,10 @@
 
 #include "MEM_guardedalloc.h"
 
+#include "BKE_attribute.hh"
 #include "BKE_context.hh"
 #include "BKE_collection.hh"
+#include "BKE_editmesh.hh"
 #include "BKE_global.hh"
 #include "BKE_image.hh"
 #include "BKE_lib_id.hh"
@@ -79,6 +83,9 @@
 #include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
+
+#include "ED_mesh_map_bake.hh"
+#include "ED_paint_layers_bake.hh"
 
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
@@ -240,6 +247,8 @@ struct MeshMapBakePairState {
   int margin_pixels = 0;
   /** The atlas copy the pair bakes into (#MaterialMeshMapSlot::uid); zero is the primary. */
   int32_t slot_uid = 0;
+  /** Face indices of this object the localized bake covers; empty means the whole mesh. */
+  Vector<int> face_filter;
   /** Whether #BKE_mesh_maps_bake_state_begin ran for this pair, so a cancel must restore it. */
   bool begun = false;
   uint32_t start_hash[2] = {0, 0};
@@ -259,7 +268,14 @@ struct MeshMapBakeJob {
   Vector<MeshMapBakePairState> pairs;
   /** Index of the pair the world belongs to, or `pairs.size()` when the run is done. */
   int current = 0;
-  bool stop_requested = false;
+  /**
+   * Set by the worker when a stop reached it, and by the synchronous path on #G.is_break; read by
+   * the main thread's update and `end`, and by the engine's test-break hook from the render
+   * threads. Atomic with relaxed ordering: it is a pure stop signal -- no payload is published
+   * through it, and every consumer only acts on the value it reads -- so the handshake mutex
+   * chain and the thread joins stay the owners of the happens-before edges around them.
+   */
+  std::atomic<bool> stop_requested = false;
   MeshMapBakeWorld world;
   /** The worker's status, kept so `end` can tell a kill from a normal finish. Set by the worker. */
   wmJobWorkerStatus *worker_status = nullptr;
@@ -272,24 +288,85 @@ struct MeshMapBakeJob {
   int stale_num = 0;
   int error_num = 0;
   int cancelled_num = 0;
+  /**
+   * The pair in flight's own engine progress in [0, 1], written by the worker thread (the engine's
+   * progress callback fires from inside the render) and read by the main thread's update for the
+   * status bar. Atomic with relaxed ordering: the value is a progress hint that carries no other
+   * data, so no acquire/release is needed on top of the handshake the phases already use.
+   */
+  std::atomic<float> pair_progress = 0.0f;
 };
 
 /**
- * Progress and break hooks the render layer would call from inside Cycles. This build does not
- * wire them through #RE_bake_engine (the private Render inherits its own break check via
- * #G.is_break, which the synchronous exec path and #WM_jobs_setting_kill set for us). They stay
- * here so a future engine-side hook can drop in without touching the surrounding code.
+ * One run's UI-facing progress snapshot: the pair counts and pacing the status lines read through
+ * the RNA properties on #Material, keyed by `Material::id.session_uid` -- not by pointer, since a
+ * material may be deleted (or belong to a file that gets closed) while its bake flies, and the
+ * end callback clears the entry either way.
+ *
+ * Only the main thread touches this: the job's start, update, end and free callbacks all run there
+ * (`wm_job_end` asserts it), and so do the RNA getters that read it. No atomics are needed: the
+ * worker's #MeshMapBakeJob::pair_progress lands on the job first, and folding it into the record
+ * is an ordinary main-thread read of the atomic.
  */
-[[maybe_unused]] void mesh_map_bake_progress_cb(void *handle, const float progress)
+struct MeshMapBakeProgressRecord {
+  /** Pairs committed, failed or skipped so far: the job's `current` index. */
+  int done = 0;
+  /** Pairs the run planned. */
+  int total = 0;
+  /** When the run began, on the same #BLI_time_now_seconds clock the getter reads. */
+  double start_time = 0.0;
+  /** The pair in flight's engine progress at the last update; folded into the ETA. */
+  float pair_progress = 0.0f;
+  /** The pair in flight's map type, or -1 when the run is over its pairs. */
+  int8_t active_type = -1;
+};
+
+Map<uint32_t, MeshMapBakeProgressRecord> &mesh_map_bake_progress_records()
 {
-  wmJobWorkerStatus *worker_status = static_cast<wmJobWorkerStatus *>(handle);
-  worker_status->progress = progress;
-  worker_status->do_update = true;
+  static Map<uint32_t, MeshMapBakeProgressRecord> records;
+  return records;
 }
 
-[[maybe_unused]] bool mesh_map_bake_test_break_cb(void *handle)
+/** Fold the job's current counts into its material's progress record. Main thread only. */
+void mesh_map_bake_progress_record_update(const MeshMapBakeJob &job)
 {
-  return static_cast<wmJobWorkerStatus *>(handle)->stop;
+  MeshMapBakeProgressRecord *record =
+      mesh_map_bake_progress_records().lookup_ptr(job.material_session_uid);
+  if (record == nullptr) {
+    return;
+  }
+  record->done = std::min(job.current, int(job.pairs.size()));
+  record->pair_progress = job.pair_progress.load(std::memory_order_relaxed);
+  record->active_type = job.current < job.pairs.size() ? job.pairs[job.current].type : int8_t(-1);
+}
+
+/**
+ * Progress and break hooks the private Render calls from inside the bake engine. The engine's
+ * progress callback runs on a render thread, so the run's bar is written from there (the worker's
+ * own thread family is the only writer of `worker_status->progress`; the main thread only reads
+ * it, in `wm_jobs_update_progress_bars`), and a break asks the job to stop, which a WM kill or the
+ * synchronous path set for us.
+ */
+void mesh_map_bake_progress_cb(void *handle, const float progress)
+{
+  MeshMapBakeJob *job = static_cast<MeshMapBakeJob *>(handle);
+  job->pair_progress.store(progress, std::memory_order_relaxed);
+  if (job->worker_status == nullptr || job->pairs.is_empty()) {
+    return;
+  }
+  /* `current` is written by the main thread only while the worker waits on the handshake, and the
+   * worker acquired that handshake before starting this render, so its value is stable here. */
+  const float per_pair = 1.0f / float(job->pairs.size());
+  const float done = float(job->current) * per_pair;
+  job->worker_status->progress = std::clamp(done + progress * per_pair, 0.0f, 1.0f);
+  job->worker_status->do_update = true;
+}
+
+bool mesh_map_bake_test_break_cb(void *handle)
+{
+  MeshMapBakeJob *job = static_cast<MeshMapBakeJob *>(handle);
+  return job->stop_requested.load(std::memory_order_relaxed) ||
+         (job->worker_status != nullptr && job->worker_status->stop);
 }
 
 /** The mesh the bake copies: the evaluated one when available, else the object's own data. */
@@ -430,6 +507,42 @@ Object *mesh_map_bake_find_object(MeshMapBakeJob &job, const MeshMapBakePairStat
 }
 
 /**
+ * Fail the pair in flight: mark the object's map state ERROR with \a msg and record the same
+ * message on the pair for the run's report. Returns false, so a caller fails with
+ * `return mesh_map_bake_pair_fail(...)`.
+ */
+bool mesh_map_bake_pair_fail(MeshMapBakePairState &pair, ObjectMeshMapState &state, const char *msg)
+{
+  BKE_mesh_maps_bake_state_fail(state, msg);
+  BLI_strncpy(pair.error, msg, sizeof(pair.error));
+  pair.failed = true;
+  return false;
+}
+
+/**
+ * The same when no state may be failed here: either the pair has not begun yet (there is no state
+ * to fail), or the failing call already marked the state itself (the UV resolve) and failing it
+ * again would overwrite its own message.
+ */
+bool mesh_map_bake_pair_fail(MeshMapBakePairState &pair, const char *msg)
+{
+  BLI_strncpy(pair.error, msg, sizeof(pair.error));
+  pair.failed = true;
+  return false;
+}
+
+/**
+ * The same when the message was formatted straight into #MeshMapBakePairState::error, e.g. by a
+ * `BLI_snprintf` naming the missing atlas, tile or channel: it only has to reach the state.
+ */
+bool mesh_map_bake_pair_fail_formatted(MeshMapBakePairState &pair, ObjectMeshMapState &state)
+{
+  BKE_mesh_maps_bake_state_fail(state, pair.error);
+  pair.failed = true;
+  return false;
+}
+
+/**
  * Copy the resolved high-poly source objects into the world. Shared by both branches (the copy
  * logic and its failure path are identical; only the placement differs): a render pair gets temp
  * objects inside the private scene, sharing \a temp_material so the EMIT passes trace the
@@ -461,10 +574,7 @@ bool mesh_map_bake_prepare_sources(MeshMapBakeWorld &world,
     }
     Mesh *source_copy = mesh_map_bake_copy_mesh(mesh_map_bake_object_mesh(*source_eval));
     if (source_copy == nullptr) {
-      BKE_mesh_maps_bake_state_fail(state);
-      BLI_strncpy(pair.error, "Could not copy a high-poly source mesh", sizeof(pair.error));
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail(pair, state, "Could not copy a high-poly source mesh");
     }
     if (is_render) {
       BKE_libblock_management_main_add(world.temp_main, source_copy);
@@ -519,19 +629,12 @@ bool mesh_map_bake_prepare_cage(MeshMapBakeWorld &world,
   if (cage_eval_mesh == nullptr ||
       !BKE_mesh_maps_bake_cage_matches(*world.mesh, *cage_eval_mesh))
   {
-    BKE_mesh_maps_bake_state_fail(state);
-    BLI_strncpy(pair.error,
-                "The cage mesh must have the same number of faces as the low-poly object",
-                sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(
+        pair, state, "The cage mesh must have the same number of faces as the low-poly object");
   }
   Mesh *cage_copy = mesh_map_bake_copy_mesh(cage_eval_mesh);
   if (cage_copy == nullptr) {
-    BKE_mesh_maps_bake_state_fail(state);
-    BLI_strncpy(pair.error, "Could not copy the cage mesh", sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(pair, state, "Could not copy the cage mesh");
   }
   if (is_render) {
     BKE_libblock_management_main_add(world.temp_main, cage_copy);
@@ -588,11 +691,8 @@ bool mesh_map_bake_fill_packing_atlases(MeshMapBakeWorld &world,
     packing_slot = BKE_mesh_maps_slot_find(ma, MA_MESH_MAP_PACKING);
   }
   if (packing_slot == nullptr) {
-    BKE_mesh_maps_bake_state_fail(state);
-    BLI_strncpy(
-        pair.error, "The Packing map has no atlas slot to compose from", sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(
+        pair, state, "The Packing map has no atlas slot to compose from");
   }
 
   static const char *const channel_names[3] = {"R", "G", "B"};
@@ -618,57 +718,47 @@ bool mesh_map_bake_fill_packing_atlases(MeshMapBakeWorld &world,
     ObjectMeshMapState *source_state = BKE_mesh_maps_object_state_find_uid(
         ob, ma, source_type, 0);
     if (source_state == nullptr || source_state->status != OB_MESH_MAP_STATUS_VALID) {
-      BKE_mesh_maps_bake_state_fail(state);
       BLI_snprintf(pair.error,
                    sizeof(pair.error),
                    "The Packing map's %s channel needs the %s map baked first (its state is not "
                    "valid)",
                    channel_names[channel],
                    source_name);
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail_formatted(pair, state);
     }
     if (!BKE_mesh_maps_object_state_is_current(*source_state, ob_eval, ma)) {
-      BKE_mesh_maps_bake_state_fail(state);
       BLI_snprintf(pair.error,
                    sizeof(pair.error),
                    "The %s map is stale; bake it again before Packing",
                    source_name);
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail_formatted(pair, state);
     }
     const MaterialMeshMapSlot *source_slot = BKE_mesh_maps_slot_find(ma, source_type);
     Image *source_image = source_slot != nullptr ? source_slot->image : nullptr;
     if (source_image == nullptr) {
-      BKE_mesh_maps_bake_state_fail(state);
       BLI_snprintf(pair.error,
                    sizeof(pair.error),
                    "The Packing map's %s channel needs the %s map baked first",
                    channel_names[channel],
                    source_name);
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail_formatted(pair, state);
     }
     if (!BKE_mesh_maps_bake_atlas_is_float(*source_image)) {
-      BKE_mesh_maps_bake_state_fail(state);
       BLI_snprintf(
           pair.error, sizeof(pair.error), "The %s atlas is not a float buffer", source_name);
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail_formatted(pair, state);
     }
     int source_width = 0;
     int source_height = 0;
     BKE_image_get_size(source_image, nullptr, &source_width, &source_height);
     if (source_width != pair.resolution || source_height != pair.resolution) {
-      BKE_mesh_maps_bake_state_fail(state);
       BLI_snprintf(pair.error,
                    sizeof(pair.error),
                    "The %s atlas must be %dx%d; bake it at this resolution first",
                    source_name,
                    pair.resolution,
                    pair.resolution);
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail_formatted(pair, state);
     }
     source_images[channel] = source_image;
   }
@@ -688,14 +778,12 @@ bool mesh_map_bake_fill_packing_atlases(MeshMapBakeWorld &world,
       if (BKE_image_get_tile(source_image, image.tile_number) == nullptr) {
         /* The packing covers a tile the source bake never wrote (its UV layout differed), so the
          * channel would silently read as black on that tile. */
-        BKE_mesh_maps_bake_state_fail(state);
         BLI_snprintf(pair.error,
                      sizeof(pair.error),
                      "The %s atlas has no UDIM tile %d; bake it over this UV layout first",
                      source_name,
                      image.tile_number);
-        pair.failed = true;
-        return false;
+        return mesh_map_bake_pair_fail_formatted(pair, state);
       }
       ImageUser iuser;
       BKE_imageuser_default(&iuser);
@@ -703,19 +791,16 @@ bool mesh_map_bake_fill_packing_atlases(MeshMapBakeWorld &world,
       buffers[channel].emplace(*source_image, &iuser);
       ImageTileBufferScope &buffer = *buffers[channel];
       if (buffer == nullptr || buffer->float_data() == nullptr) {
-        BKE_mesh_maps_bake_state_fail(state);
-        pair.failed = true;
         BLI_snprintf(pair.error,
                      sizeof(pair.error),
                      "The %s atlas tile %d has no float pixels",
                      source_name,
                      image.tile_number);
-        return false;
+        return mesh_map_bake_pair_fail_formatted(pair, state);
       }
       /* A tiled image may hold a tile at another size; the fill writes a `resolution` block per
        * tile, so a smaller tile must fail rather than be overrun. */
       if (buffer->x != pair.resolution || buffer->y != pair.resolution) {
-        BKE_mesh_maps_bake_state_fail(state);
         BLI_snprintf(pair.error,
                      sizeof(pair.error),
                      "The %s atlas tile %d is %dx%d, expected %dx%d",
@@ -725,8 +810,7 @@ bool mesh_map_bake_fill_packing_atlases(MeshMapBakeWorld &world,
                      buffer->y,
                      pair.resolution,
                      pair.resolution);
-        pair.failed = true;
-        return false;
+        return mesh_map_bake_pair_fail_formatted(pair, state);
       }
       source_spans[channel] = Span<float>(buffer->float_data(), size_t(world.pixels_num) * 4);
     }
@@ -768,36 +852,23 @@ bool mesh_map_bake_fill_curvature_filter(MeshMapBakeWorld &world,
   ObjectMeshMapState *normal_state = BKE_mesh_maps_object_state_find_uid(
       ob, ma, MA_MESH_MAP_NORMAL_TANGENT, 0);
   if (normal_state == nullptr || normal_state->status != OB_MESH_MAP_STATUS_VALID) {
-    BKE_mesh_maps_bake_state_fail(state);
-    BLI_strncpy(pair.error,
-                "The Normal Filter needs the Tangent Normal map baked first (its state is not "
-                "valid)",
-                sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(
+        pair,
+        state,
+        "The Normal Filter needs the Tangent Normal map baked first (its state is not valid)");
   }
   if (!BKE_mesh_maps_object_state_is_current(*normal_state, ob_eval, ma)) {
-    BKE_mesh_maps_bake_state_fail(state);
-    BLI_strncpy(pair.error,
-                "The Tangent Normal map is stale; bake it again before the Normal Filter",
-                sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(
+        pair, state, "The Tangent Normal map is stale; bake it again before the Normal Filter");
   }
   const MaterialMeshMapSlot *normal_slot = BKE_mesh_maps_slot_find(ma, MA_MESH_MAP_NORMAL_TANGENT);
   Image *normal_atlas = normal_slot != nullptr ? normal_slot->image : nullptr;
   if (normal_atlas == nullptr) {
-    BKE_mesh_maps_bake_state_fail(state);
-    BLI_strncpy(pair.error, "The Normal Filter needs the Tangent Normal map baked first",
-                sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(
+        pair, state, "The Normal Filter needs the Tangent Normal map baked first");
   }
   if (!BKE_mesh_maps_bake_atlas_is_float(*normal_atlas)) {
-    BKE_mesh_maps_bake_state_fail(state);
-    BLI_strncpy(pair.error, "The Tangent Normal atlas is not a float buffer", sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(pair, state, "The Tangent Normal atlas is not a float buffer");
   }
   int normal_width = 0;
   int normal_height = 0;
@@ -805,11 +876,8 @@ bool mesh_map_bake_fill_curvature_filter(MeshMapBakeWorld &world,
   if (normal_width != world.raster.atlas_resolution ||
       normal_height != world.raster.atlas_resolution)
   {
-    BKE_mesh_maps_bake_state_fail(state);
-    BLI_strncpy(pair.error, "The Tangent Normal atlas must be at the same resolution",
-                sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(
+        pair, state, "The Tangent Normal atlas must be at the same resolution");
   }
   const int radius = std::clamp(int(ma.mesh_map_settings.curvature_radius),
                                 MESH_MAP_BAKE_CURVATURE_RADIUS_MIN,
@@ -821,14 +889,12 @@ bool mesh_map_bake_fill_curvature_filter(MeshMapBakeWorld &world,
     if (BKE_image_get_tile(normal_atlas, image.tile_number) == nullptr) {
       /* The curvature covers a tile the tangent bake never wrote (its UV layout differed), so the
        * filter would leave that tile's covered texels at zero and still call the pair a bake. */
-      BKE_mesh_maps_bake_state_fail(state);
       BLI_snprintf(pair.error,
                    sizeof(pair.error),
                    "The Tangent Normal atlas has no UDIM tile %d; bake Tangent Normal at this "
                    "resolution first",
                    image.tile_number);
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail_formatted(pair, state);
     }
     ImageUser normal_iuser;
     BKE_imageuser_default(&normal_iuser);
@@ -837,13 +903,11 @@ bool mesh_map_bake_fill_curvature_filter(MeshMapBakeWorld &world,
     if (normal_buffer == nullptr || normal_buffer->float_data() == nullptr) {
       /* The tile exists but holds no readable float pixels: filtering nothing would silently
        * produce a black curvature tile. */
-      BKE_mesh_maps_bake_state_fail(state);
       BLI_snprintf(pair.error,
                    sizeof(pair.error),
                    "The Tangent Normal atlas tile %d has no float pixels",
                    image.tile_number);
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail_formatted(pair, state);
     }
     /* The image's own size is checked once above, but a tiled image may hold a tile at another
      * size; the filter writes a `resolution` block per tile, so a smaller tile must fail rather
@@ -851,7 +915,6 @@ bool mesh_map_bake_fill_curvature_filter(MeshMapBakeWorld &world,
     if (normal_buffer->x != world.raster.atlas_resolution ||
         normal_buffer->y != world.raster.atlas_resolution)
     {
-      BKE_mesh_maps_bake_state_fail(state);
       BLI_snprintf(pair.error,
                    sizeof(pair.error),
                    "The Tangent Normal atlas tile %d is %dx%d, expected %dx%d",
@@ -860,8 +923,7 @@ bool mesh_map_bake_fill_curvature_filter(MeshMapBakeWorld &world,
                    normal_buffer->y,
                    world.raster.atlas_resolution,
                    world.raster.atlas_resolution);
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail_formatted(pair, state);
     }
     BKE_mesh_maps_bake_fill_curvature_from_normal(world.pixels + image.offset,
                                                   world.pixels_num,
@@ -993,12 +1055,8 @@ bool mesh_map_bake_fill_cpu_map(MeshMapBakeWorld &world,
                                                 mat_cage,
                                                 world.cage_mesh))
       {
-        BKE_mesh_maps_bake_state_fail(state);
-        BLI_strncpy(pair.error,
-                    "Could not cast the low-poly onto the high-poly source",
-                    sizeof(pair.error));
-        pair.failed = true;
-        return false;
+        return mesh_map_bake_pair_fail(
+            pair, state, "Could not cast the low-poly onto the high-poly source");
       }
     }
   }
@@ -1084,23 +1142,17 @@ Image *mesh_map_bake_resolve_pair_atlas(Main &bmain,
       Image *atlas = BKE_mesh_maps_bake_atlas_ensure(
           bmain, ma, pair.type, pair.resolution);
       if (atlas == nullptr) {
-        BKE_mesh_maps_bake_state_fail(state);
-        BLI_strncpy(pair.error, "Could not create the mesh map atlas image", sizeof(pair.error));
-        pair.failed = true;
+        mesh_map_bake_pair_fail(pair, state, "Could not create the mesh map atlas image");
         return nullptr;
       }
       return atlas;
     }
-    BKE_mesh_maps_bake_state_fail(state);
-    BLI_strncpy(pair.error, "The atlas copy of this bake is gone", sizeof(pair.error));
-    pair.failed = true;
+    mesh_map_bake_pair_fail(pair, state, "The atlas copy of this bake is gone");
     return nullptr;
   }
   Image *atlas = BKE_mesh_maps_bake_atlas_ensure_slot(bmain, *pair_slot, pair.resolution);
   if (atlas == nullptr) {
-    BKE_mesh_maps_bake_state_fail(state);
-    BLI_strncpy(pair.error, "Could not create the mesh map atlas image", sizeof(pair.error));
-    pair.failed = true;
+    mesh_map_bake_pair_fail(pair, state, "Could not create the mesh map atlas image");
     return nullptr;
   }
   return atlas;
@@ -1121,31 +1173,23 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
   Material *ma = mesh_map_bake_find_material(job);
   Object *ob = mesh_map_bake_find_object(job, pair);
   if (ma == nullptr || ob == nullptr || ob->type != OB_MESH) {
-    BLI_strncpy(pair.error, "The object is gone", sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(pair, "The object is gone");
   }
   const MeshMapTypeInfo *type_info = BKE_mesh_maps_type_info_get(pair.type);
   if (type_info == nullptr) {
-    BLI_strncpy(pair.error, "Unsupported mesh map type", sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(pair, "Unsupported mesh map type");
   }
 
   /* The viewport evaluation the staleness check compares against: hash and mesh copy must come
    * from the same depsgraph, not from a fresh render one. */
   Depsgraph *user_depsgraph = BKE_scene_ensure_depsgraph(job.bmain, job.scene, job.view_layer);
   if (user_depsgraph == nullptr) {
-    BLI_strncpy(pair.error, "The scene has no dependency graph", sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(pair, "The scene has no dependency graph");
   }
   BKE_scene_graph_evaluated_ensure(user_depsgraph, job.bmain);
   Object *ob_eval = DEG_get_evaluated(user_depsgraph, ob);
   if (ob_eval == nullptr || ob_eval == ob) {
-    BLI_strncpy(pair.error, "The object is not in the evaluated scene", sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(pair, "The object is not in the evaluated scene");
   }
 
   /* BAKING is entered lazily, when a pair is actually started, so pairs that never run keep their
@@ -1153,20 +1197,19 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
   ObjectMeshMapState *state = BKE_mesh_maps_object_state_ensure_uid(
       *ob, *ma, pair.type, pair.slot_uid);
   if (state == nullptr) {
-    BLI_strncpy(pair.error, "The object cannot hold a mesh map state", sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(pair, "The object cannot hold a mesh map state");
   }
   pair.previous_status = BKE_mesh_maps_bake_state_begin(*state);
   pair.begun = true;
   const char *uv_name = BKE_mesh_maps_bake_uv_resolve_or_fail(*state, *ob_eval);
   if (uv_name == nullptr) {
-    BLI_strncpy(pair.error, "The object has no UV layer", sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    /* The resolve already marked the state ERROR itself with its own message; only the pair's
+     * record is missing. */
+    return mesh_map_bake_pair_fail(pair, "The object has no UV map");
   }
   STRNCPY(job.world.raster.uv_name, uv_name);
   job.world.raster.type = pair.type;
+  job.pair_progress.store(0.0f, std::memory_order_relaxed);
   BKE_mesh_maps_object_hash(*ob_eval, *ma, pair.type, pair.start_hash, pair.slot_uid);
   const float4x4 object_matrix = ob_eval->object_to_world();
 
@@ -1270,7 +1313,6 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
       estimate_bytes > budget_bytes)
   {
     /* Even the unsupersampled pair is over: refusing is the only honest answer left. */
-    BKE_mesh_maps_bake_state_fail(*state);
     BLI_snprintf(pair.error,
                  sizeof(pair.error),
                  "The bake needs about %d MB (%d UDIM tile(s) at %dx%d), over the %d MB memory "
@@ -1280,8 +1322,7 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
                  render_resolution,
                  render_resolution,
                  MESH_MAP_BAKE_MEMORY_LIMIT_MB);
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail_formatted(pair, *state);
   }
   if (supersampling < requested_supersampling && job.reports != nullptr) {
     /* Both bounds clamp the factor down: name the one that actually refused the requested value. */
@@ -1318,10 +1359,7 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
 
   Mesh *mesh_copy = mesh_map_bake_copy_mesh(mesh_map_bake_object_mesh(*ob_eval));
   if (mesh_copy == nullptr) {
-    BKE_mesh_maps_bake_state_fail(*state);
-    BLI_strncpy(pair.error, "Could not copy the evaluated mesh", sizeof(pair.error));
-    pair.failed = true;
-    return false;
+    return mesh_map_bake_pair_fail(pair, *state, "Could not copy the evaluated mesh");
   }
   job.world.mesh = mesh_copy;
   job.world.low_matrix = object_matrix;
@@ -1413,11 +1451,12 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
     job.world.render = RE_NewSceneRender(job.world.temp_scene);
     RE_bake_engine_set_engine_parameters(
         job.world.render, job.world.temp_main, job.world.temp_scene);
+    /* The engine reports the pair's own progress (the update callback folds it into the run's bar)
+     * and honors a stop mid-render, which a WM kill sets on the job's stop flag. */
+    RE_progress_cb(job.world.render, &job, mesh_map_bake_progress_cb);
+    RE_test_break_cb(job.world.render, &job, mesh_map_bake_test_break_cb);
     if (!RE_bake_has_engine(job.world.render)) {
-      BKE_mesh_maps_bake_state_fail(*state);
-      BLI_strncpy(pair.error, "The Cycles bake engine is not available", sizeof(pair.error));
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail(pair, *state, "The Cycles bake engine is not available");
     }
   }
   else {
@@ -1489,6 +1528,22 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
   (void)mesh_copy->corner_tris();
   (void)mesh_copy->corner_tri_faces();
   BKE_mesh_maps_bake_restrict_to_material(job.world.pixels, pixels_total, *mesh_copy, *ob, *ma);
+  if (!pair.face_filter.is_empty()) {
+    /* The filter carries the original mesh's face indices. A generative modifier (Mirror,
+     * Subdivision, Geometry Nodes...) changes the evaluated face set, so those indices would land on
+     * other faces or outside the mesh and the bake would silently cover the wrong texels. Refuse
+     * instead. */
+    const Mesh *source_mesh = id_cast<const Mesh *>(ob->data);
+    if (source_mesh == nullptr || mesh_copy->faces_num != source_mesh->faces_num) {
+      return mesh_map_bake_pair_fail(
+          pair,
+          *state,
+          "The selected-faces bake needs the evaluated mesh to keep the original faces; apply or "
+          "disable generative modifiers first");
+    }
+    BKE_mesh_maps_bake_restrict_to_faces(
+        job.world.pixels, pixels_total, *mesh_copy, pair.face_filter.as_span());
+  }
 
   /* The raster decides which of the candidates the bake covers: a tile no used texel landed in is
    * dropped here, its block of the shared buffers with it, so the render and the commit walk only
@@ -1529,13 +1584,11 @@ bool mesh_map_bake_prepare_pair(MeshMapBakeJob &job, MeshMapBakePairState &pair)
     if (!BKE_paint_layers_map_coverage_tile_ensure(
             *atlas, tile_number, pair.resolution, pair.resolution))
     {
-      BKE_mesh_maps_bake_state_fail(*state);
       BLI_snprintf(pair.error,
                    sizeof(pair.error),
                    "Could not add UDIM tile %d to the mesh map atlas",
                    tile_number);
-      pair.failed = true;
-      return false;
+      return mesh_map_bake_pair_fail_formatted(pair, *state);
     }
   }
   job.world.tiles_num = int(job.world.images.size());
@@ -1874,6 +1927,17 @@ void mesh_map_bake_commit_mark_updated(Image &atlas)
   BKE_image_memorypack(&atlas);
 }
 
+/**
+ * The commit path's failure: the pair's prepare already succeeded, so there is no pair record to
+ * fill -- the state is marked ERROR with \a msg and the run's error counter goes up. The caller
+ * returns after the call.
+ */
+void mesh_map_bake_commit_fail(MeshMapBakeJob &job, ObjectMeshMapState &state, const char *msg)
+{
+  BKE_mesh_maps_bake_state_fail(state, msg);
+  job.error_num++;
+}
+
 /** Write the prepared world's pixels into the live atlas and record the state. Main thread only. */
 void mesh_map_bake_commit_current(MeshMapBakeJob &job, MeshMapBakePairState &pair)
 {
@@ -1906,11 +1970,7 @@ void mesh_map_bake_commit_current(MeshMapBakeJob &job, MeshMapBakePairState &pai
     return;
   }
   if (world.worker_failed) {
-    BKE_mesh_maps_bake_state_fail(*state);
-    BLI_strncpy(pair.error,
-                "The bake pass failed; the atlas was left untouched",
-                sizeof(pair.error));
-    pair.failed = true;
+    mesh_map_bake_pair_fail(pair, *state, "The bake pass failed; the atlas was left untouched");
     return;
   }
 
@@ -1934,28 +1994,23 @@ void mesh_map_bake_commit_current(MeshMapBakeJob &job, MeshMapBakePairState &pai
 
   MaterialMeshMapSlot *pair_slot = BKE_mesh_maps_slot_find_uid(*ma, pair.type, pair.slot_uid);
   if (pair_slot == nullptr) {
-    BKE_mesh_maps_bake_state_fail(*state);
-    job.error_num++;
+    mesh_map_bake_commit_fail(job, *state, "The atlas copy of this bake is gone");
     return;
   }
   Image *atlas = BKE_mesh_maps_bake_atlas_ensure_slot(
       *job.bmain, *pair_slot, pair.resolution);
   if (atlas == nullptr) {
-    BKE_mesh_maps_bake_state_fail(*state);
-    BLI_strncpy(pair.error,
-                "Could not create the mesh map atlas image at commit time",
-                sizeof(pair.error));
-    pair.failed = true;
+    mesh_map_bake_pair_fail(
+        pair, *state, "Could not create the mesh map atlas image at commit time");
     return;
   }
   /* The pixels are float; a byte atlas would swallow them, so a non-float image is a failed bake,
    * not a silent VALID. */
   if (!BKE_mesh_maps_bake_atlas_is_float(*atlas)) {
-    BKE_mesh_maps_bake_state_fail(*state);
-    BLI_strncpy(pair.error,
-                "The mesh map atlas is not a float buffer; the baked pixels cannot be stored",
-                sizeof(pair.error));
-    pair.failed = true;
+    mesh_map_bake_pair_fail(
+        pair,
+        *state,
+        "The mesh map atlas is not a float buffer; the baked pixels cannot be stored");
     WM_main_add_notifier(NC_MATERIAL | ND_SHADING, ma);
     return;
   }
@@ -2050,7 +2105,7 @@ void mesh_map_bake_start(void *customdata, wmJobWorkerStatus *worker_status)
     }
     mesh_map_bake_worker_run(job->world);
     if (worker_status->stop) {
-      job->stop_requested = true;
+      job->stop_requested.store(true, std::memory_order_relaxed);
       break;
     }
     worker_status->progress = float(std::min(job->current + 1, int(job->pairs.size()))) /
@@ -2061,7 +2116,7 @@ void mesh_map_bake_start(void *customdata, wmJobWorkerStatus *worker_status)
     }
   }
   if (worker_status->stop) {
-    job->stop_requested = true;
+    job->stop_requested.store(true, std::memory_order_relaxed);
   }
   worker_status->do_update = true;
 }
@@ -2069,11 +2124,17 @@ void mesh_map_bake_start(void *customdata, wmJobWorkerStatus *worker_status)
 void mesh_map_bake_update(void *customdata)
 {
   MeshMapBakeJob *job = static_cast<MeshMapBakeJob *>(customdata);
+  /* The snapshot the RNA properties and the status lines read: refreshed on every update tick,
+   * whether or not the worker published a result this time. The elapsed and ETA are computed from
+   * it at read time, so the line keeps moving between updates. */
+  mesh_map_bake_progress_record_update(*job);
   if (!job->handshake.main_try_take_result()) {
     return;
   }
   bool prepared = false;
-  if (!job->stop_requested && job->current < job->pairs.size()) {
+  if (!job->stop_requested.load(std::memory_order_relaxed) &&
+      job->current < job->pairs.size())
+  {
     mesh_map_bake_commit_current(*job, job->pairs[job->current]);
     mesh_map_bake_world_free(job->world);
     job->current++;
@@ -2154,11 +2215,15 @@ void mesh_map_bake_finalize(MeshMapBakeJob &job, const bool cancelled)
 void mesh_map_bake_end(void *customdata)
 {
   MeshMapBakeJob *job = static_cast<MeshMapBakeJob *>(customdata);
+  /* The run is over (finished or killed): no line may keep promising a progress the job no longer
+   * feeds. The free callback below removes the same entry again, in case a job never got to run
+   * its end callback. */
+  mesh_map_bake_progress_records().remove(job->material_session_uid);
   /* Unblock a worker that is still waiting for a handshake. */
   job->handshake.main_request_exit();
   /* `kill` sets `worker_status.stop` and joins the worker without ever running `update`, so the
    * stop flag, not `job->stop_requested`, is what `end` must trust here. */
-  const bool cancelled = job->stop_requested ||
+  const bool cancelled = job->stop_requested.load(std::memory_order_relaxed) ||
                          (job->worker_status != nullptr && job->worker_status->stop);
   /* A result `update` did not get to; only committed when the run was not cancelled. */
   if (!cancelled && job->handshake.main_try_take_result() && job->current < job->pairs.size()) {
@@ -2173,6 +2238,9 @@ void mesh_map_bake_free(void *customdata)
 {
   MeshMapBakeJob *job = static_cast<MeshMapBakeJob *>(customdata);
   mesh_map_bake_world_free(job->world);
+  /* The backstop for the end callback's removal: `wm_jobs_kill_job` frees a job it never ran
+   * ("not initialized") without calling the end callback, and the record must not outlive it. */
+  mesh_map_bake_progress_records().remove(job->material_session_uid);
   G.is_rendering = false;
   G.is_break = false;
   MEM_delete(job);
@@ -2200,14 +2268,14 @@ constexpr EnumPropertyItem mesh_map_bake_type_flag_items_array[] = {
     mesh_map_bake_type_flag_item(MA_MESH_MAP_CURVATURE),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_EDGE),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_POSITION),
+    mesh_map_bake_type_flag_item(MA_MESH_MAP_THICKNESS),
+    mesh_map_bake_type_flag_item(MA_MESH_MAP_BENT_NORMAL),
+    mesh_map_bake_type_flag_item(MA_MESH_MAP_PACKING),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_NORMAL_WORLD),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_NORMAL_OBJECT),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_NORMAL_TANGENT),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_ID_OBJECT),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_ID_MATERIAL),
-    mesh_map_bake_type_flag_item(MA_MESH_MAP_THICKNESS),
-    mesh_map_bake_type_flag_item(MA_MESH_MAP_BENT_NORMAL),
-    mesh_map_bake_type_flag_item(MA_MESH_MAP_PACKING),
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -2240,7 +2308,12 @@ bool mesh_map_bake_poll(bContext *C)
   if (ma == nullptr || !BKE_paint_layers_is_layered(*ma)) {
     return false;
   }
-  return !WM_jobs_test(CTX_wm_manager(C), ma, WM_JOB_TYPE_MESH_MAP_BAKE);
+  /* A paint-layer bake of the same material holds a GPU context of its own, as this bake does:
+   * starting the two beside each other would race for them. The paint-layer side refuses and
+   * defers the same way (#paint_layers_bake_job_start,
+   * #paint_layers_bake_debounce_tick), so either order is safe. */
+  return !WM_jobs_test(CTX_wm_manager(C), ma, WM_JOB_TYPE_MESH_MAP_BAKE) &&
+         !ed::material_bake::ED_paint_layers_bake_jobs_in_flight(*CTX_wm_manager(C), *ma);
 }
 
 /** Build the plan and pair list. Main thread; returns null and reports on failure. */
@@ -2251,6 +2324,7 @@ MeshMapBakeJob *mesh_map_bake_job_create(Main &bmain,
                                          Material &ma,
                                          const int8_t object_scope,
                                          const uint32_t type_mask,
+                                         const Span<int> face_filter,
                                          ReportList *reports)
 {
   Vector<MeshMapBakePair> plan;
@@ -2285,6 +2359,11 @@ MeshMapBakeJob *mesh_map_bake_job_create(Main &bmain,
         int(std::lround(BKE_mesh_maps_bake_slot_margin_uid(ma, p.type, p.slot_uid))),
         0,
         int(MESH_MAP_BAKE_MARGIN_MAX));
+    /* A localized bake filters only the faces of the object they were selected on; the plan is
+     * active-object scoped in that case, so every pair of that object carries the same faces. */
+    if (p.object == active_object && !face_filter.is_empty()) {
+      pair.face_filter.extend(face_filter);
+    }
     job->pairs.append(pair);
   }
   return job;
@@ -2312,7 +2391,8 @@ wmOperatorStatus mesh_map_bake_run_sync(MeshMapBakeJob *job)
     }
     mesh_map_bake_worker_run(job->world);
     if (G.is_break) {
-      job->stop_requested = true;
+      /* Same thread as every other access on this path; the store keeps the flag's type uniform. */
+      job->stop_requested.store(true, std::memory_order_relaxed);
       mesh_map_bake_world_free(job->world);
       break;
     }
@@ -2323,7 +2403,7 @@ wmOperatorStatus mesh_map_bake_run_sync(MeshMapBakeJob *job)
   mesh_map_bake_world_free(job->world);
   G.is_rendering = was_rendering;
   G.is_break = false;
-  mesh_map_bake_finalize(*job, job->stop_requested);
+  mesh_map_bake_finalize(*job, job->stop_requested.load(std::memory_order_relaxed));
   MEM_delete(job);
   return OPERATOR_FINISHED;
 }
@@ -2343,6 +2423,18 @@ wmOperatorStatus mesh_map_bake_job_start(bContext *C, MeshMapBakeJob *job)
     MEM_delete(job);
     return OPERATOR_CANCELLED;
   }
+  /* The progress record the RNA properties and the status lines read while the job flies. Created
+   * here -- after the material check, so a cancelled start leaves nothing behind -- and refreshed
+   * by the job's update callback; its end and free callbacks remove it again. The counts are the
+   * job's own (done pairs and the pair in flight), so a bake started by calling the C++ operator
+   * directly, without the Python wrappers, shows the same line a wrapped one does. */
+  MeshMapBakeProgressRecord record;
+  record.total = int(job->pairs.size());
+  record.done = std::min(job->current, int(job->pairs.size()));
+  record.start_time = BLI_time_now_seconds();
+  record.active_type = job->current < job->pairs.size() ? job->pairs[job->current].type :
+                                                          int8_t(-1);
+  mesh_map_bake_progress_records().add_overwrite(job->material_session_uid, record);
   wmJob *wm_job = WM_jobs_get(CTX_wm_manager(C),
                               CTX_wm_window(C),
                               ma,
@@ -2372,7 +2464,8 @@ uint32_t mesh_map_bake_resolve_type_mask(const uint32_t requested)
 MeshMapBakeJob *mesh_map_bake_build_job(bContext *C,
                                         wmOperator *op,
                                         const int8_t object_scope,
-                                        const uint32_t type_mask)
+                                        const uint32_t type_mask,
+                                        const Span<int> face_filter = {})
 {
   Object *ob = CTX_data_active_object(C);
   if (ob == nullptr || ob->type != OB_MESH) {
@@ -2392,6 +2485,12 @@ MeshMapBakeJob *mesh_map_bake_build_job(bContext *C,
     BKE_report(op->reports, RPT_ERROR, "A mesh map bake is already running for this material");
     return nullptr;
   }
+  /* The poll refuses the same case; this is the exec-side answer for a call that skipped the poll
+   * (a script), so a paint-layer bake in flight for the material starts no second GPU job. */
+  if (ed::material_bake::ED_paint_layers_bake_jobs_in_flight(*CTX_wm_manager(C), *ma)) {
+    BKE_report(op->reports, RPT_ERROR, "A paint layer bake is running for this material");
+    return nullptr;
+  }
   MeshMapBakeJob *job = mesh_map_bake_job_create(*CTX_data_main(C),
                                                  *CTX_data_scene(C),
                                                  *CTX_data_view_layer(C),
@@ -2399,6 +2498,7 @@ MeshMapBakeJob *mesh_map_bake_build_job(bContext *C,
                                                  *ma,
                                                  object_scope,
                                                  type_mask,
+                                                 face_filter,
                                                  op->reports);
   if (job != nullptr) {
     /* A negative UID bakes every copy of the included types; zero or more bakes exactly that
@@ -2457,6 +2557,96 @@ wmOperatorStatus mesh_map_bake_all_invoke(bContext *C, wmOperator *op, const wmE
   return mesh_map_bake_job_start(C, mesh_map_bake_build_job(C, op, scope, type_mask));
 }
 
+/** Reads the face filter for the localized bake from the active object's face selection, shared by
+ * the synchronous exec and the job-starting invoke so both read it the same way. In Edit Mode the
+ * current selection lives in the edit BMesh; outside of it in the mesh's `.select_poly` attribute.
+ * Both give the original-mesh face indices the face-selection tools read and write. */
+bool mesh_map_bake_face_filter_from_selection(bContext *C,
+                                              wmOperator *op,
+                                              Vector<int> &r_face_filter)
+{
+  Object *ob = CTX_data_active_object(C);
+  if (ob == nullptr || ob->type != OB_MESH) {
+    BKE_report(op->reports, RPT_ERROR, "No active mesh object");
+    return false;
+  }
+  if (ob->mode & OB_MODE_EDIT) {
+    BMEditMesh *em = BKE_editmesh_from_object(ob);
+    BMesh *bm = em != nullptr ? em->bm : nullptr;
+    if (bm == nullptr) {
+      BKE_report(op->reports, RPT_ERROR, "The edit mesh is not available");
+      return false;
+    }
+    /* The bake reads the evaluated mesh, which an edit session does not rebuild; the BMesh face
+     * indices only name the same faces while the session changed nothing but the selection. A
+     * topology edit would make them point at other faces or past the mesh, so ask for a finished
+     * edit instead of baking the wrong texels. */
+    const Mesh *mesh = id_cast<const Mesh *>(ob->data);
+    if (mesh == nullptr || bm->totface != mesh->faces_num) {
+      BKE_report(op->reports,
+                 RPT_ERROR,
+                 "The mesh topology changed in Edit Mode; finish the edit, then select the faces "
+                 "again");
+      return false;
+    }
+    BMIter fiter;
+    BMFace *face;
+    int face_index;
+    BM_ITER_MESH_INDEX (face, &fiter, bm, BM_FACES_OF_MESH, face_index) {
+      if (BM_elem_flag_test(face, BM_ELEM_SELECT)) {
+        r_face_filter.append(face_index);
+      }
+    }
+  }
+  else {
+    Mesh *mesh = id_cast<Mesh *>(ob->data);
+    const VArray<bool> select_poly = *mesh->attributes().lookup_or_default<bool>(
+        ".select_poly", bke::AttrDomain::Face, false);
+    for (const int i : select_poly.index_range()) {
+      if (select_poly[i]) {
+        r_face_filter.append(i);
+      }
+    }
+  }
+  if (r_face_filter.is_empty()) {
+    BKE_report(op->reports, RPT_ERROR, "No faces selected on the active object");
+    return false;
+  }
+  return true;
+}
+
+/** The localized bake: only the texels of the given faces are rendered and committed, so the
+ * rest of the atlas keeps whatever it held before. */
+wmOperatorStatus mesh_map_bake_faces_exec(bContext *C, wmOperator *op)
+{
+  Vector<int> face_filter;
+  if (!mesh_map_bake_face_filter_from_selection(C, op, face_filter)) {
+    return OPERATOR_CANCELLED;
+  }
+  const uint32_t type_mask = mesh_map_bake_resolve_type_mask(
+      uint32_t(RNA_enum_get(op->ptr, "types")));
+  return mesh_map_bake_run_sync(mesh_map_bake_build_job(
+      C, op, MA_MESH_MAP_BAKE_ACTIVE_OBJECT, type_mask, face_filter.as_span()));
+}
+
+wmOperatorStatus mesh_map_bake_faces_invoke(bContext *C, wmOperator *op, const wmEvent * /*event*/)
+{
+  Vector<int> face_filter;
+  if (!mesh_map_bake_face_filter_from_selection(C, op, face_filter)) {
+    return OPERATOR_CANCELLED;
+  }
+  const uint32_t type_mask = mesh_map_bake_resolve_type_mask(
+      uint32_t(RNA_enum_get(op->ptr, "types")));
+  if (CTX_wm_window(C) == nullptr) {
+    return mesh_map_bake_run_sync(mesh_map_bake_build_job(
+        C, op, MA_MESH_MAP_BAKE_ACTIVE_OBJECT, type_mask, face_filter.as_span()));
+  }
+  return mesh_map_bake_job_start(
+      C,
+      mesh_map_bake_build_job(
+          C, op, MA_MESH_MAP_BAKE_ACTIVE_OBJECT, type_mask, face_filter.as_span()));
+}
+
 wmOperatorStatus mesh_map_clear_exec(bContext *C, wmOperator *op)
 {
   Object *ob = CTX_data_active_object(C);
@@ -2494,9 +2684,90 @@ wmOperatorStatus mesh_map_clear_exec(bContext *C, wmOperator *op)
   return OPERATOR_FINISHED;
 }
 
+/** Same material checks as the bake poll, but true only while a bake job is actually running. */
+bool mesh_map_bake_cancel_poll(bContext *C)
+{
+  Object *ob = CTX_data_active_object(C);
+  if (ob == nullptr || ob->type != OB_MESH) {
+    return false;
+  }
+  Material *ma = BKE_object_material_get(ob, ob->actcol);
+  if (ma == nullptr || !BKE_paint_layers_is_layered(*ma)) {
+    return false;
+  }
+  return WM_jobs_test(CTX_wm_manager(C), ma, WM_JOB_TYPE_MESH_MAP_BAKE);
+}
+
+wmOperatorStatus mesh_map_bake_cancel_exec(bContext *C, wmOperator *op)
+{
+  Object *ob = CTX_data_active_object(C);
+  if (ob == nullptr || ob->type != OB_MESH) {
+    BKE_report(op->reports, RPT_ERROR, "No active mesh object");
+    return OPERATOR_CANCELLED;
+  }
+  Material *ma = BKE_object_material_get(ob, ob->actcol);
+  if (ma == nullptr || !BKE_paint_layers_is_layered(*ma)) {
+    BKE_report(op->reports, RPT_ERROR, "The material slot is not a layered paint material");
+    return OPERATOR_CANCELLED;
+  }
+  if (!WM_jobs_test(CTX_wm_manager(C), ma, WM_JOB_TYPE_MESH_MAP_BAKE)) {
+    BKE_report(op->reports, RPT_ERROR, "No mesh map bake is running for this material");
+    return OPERATOR_CANCELLED;
+  }
+  /* The job's handshake watches the stop flag and its `end` callback rolls back every
+   * begun-but-uncommitted pair, so a kill leaves the statuses as they were before the bake. */
+  WM_jobs_kill_type(CTX_wm_manager(C), ma, WM_JOB_TYPE_MESH_MAP_BAKE);
+  WM_main_add_notifier(NC_MATERIAL | ND_SHADING, ma);
+  BKE_report(op->reports, RPT_INFO, "Mesh map bake cancelled");
+  return OPERATOR_FINISHED;
+}
+
 /** \} */
 
 }  // namespace
+
+bool ED_mesh_map_bake_progress_get(const Material &material, MeshMapBakeProgress *r_progress)
+{
+  if (r_progress == nullptr) {
+    return false;
+  }
+  *r_progress = MeshMapBakeProgress();
+  const MeshMapBakeProgressRecord *record = mesh_map_bake_progress_records().lookup_ptr(
+      material.id.session_uid);
+  if (record == nullptr) {
+    return false;
+  }
+
+  /* The pacing the Python tracking shaped, now from the job's own counts: elapsed since the run
+   * began, and an ETA from the pairs' average pace with the pair in flight's own engine progress
+   * folded in as a fraction, so a slow first pair shows its own progress instead of waiting to be
+   * counted. The guarded rate keeps the form the Python line had: with nothing finished yet the
+   * estimate is simply not meaningful yet. */
+  const double elapsed = std::max(BLI_time_now_seconds() - record->start_time, 0.001);
+  const float in_flight = record->done < record->total ? record->pair_progress : 0.0f;
+  const double finished = double(record->done) + double(in_flight);
+  const double remaining = std::max(double(record->total) - finished, 0.0);
+  /* Nothing paced yet (a CPU pair in a run whose first pair is still working): the estimate is not
+   * meaningful, so it is reported as zero and the status line shows the elapsed time only. */
+  const double eta = finished > 0.0 ? remaining / std::max(finished / elapsed, 1e-6) : 0.0;
+  r_progress->done = record->done;
+  r_progress->total = record->total;
+  r_progress->elapsed_sec = elapsed;
+  r_progress->eta_sec = std::max(eta, 0.0);
+  r_progress->running = true;
+  if (record->active_type >= 0) {
+    const MeshMapTypeInfo *info = BKE_mesh_maps_type_info_get(record->active_type);
+    if (info != nullptr) {
+      BLI_strncpy(r_progress->active_map, info->ui_name, sizeof(r_progress->active_map));
+    }
+  }
+  return true;
+}
+
+void ED_mesh_map_bake_progress_reset()
+{
+  mesh_map_bake_progress_records().clear();
+}
 
 void OBJECT_OT_mesh_map_bake(wmOperatorType *ot)
 {
@@ -2582,6 +2853,45 @@ void OBJECT_OT_mesh_map_bake_all(wmOperatorType *ot)
               INT32_MAX);
 }
 
+void OBJECT_OT_mesh_map_bake_faces(wmOperatorType *ot)
+{
+  ot->name = "Bake Mesh Map Faces";
+  ot->description =
+      "Bake a set of geometry maps for the selected faces only; the rest of the atlas keeps its "
+      "previous pixels. Run synchronously from scripts; pass 'INVOKE_DEFAULT' for a background job";
+  ot->idname = "OBJECT_OT_mesh_map_bake_faces";
+
+  ot->exec = mesh_map_bake_faces_exec;
+  ot->invoke = mesh_map_bake_faces_invoke;
+  ot->poll = mesh_map_bake_poll;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  RNA_def_enum_flag(ot->srna,
+                    "types",
+                    mesh_map_bake_type_flag_items(),
+                    0,
+                    "Map Types",
+                    "Maps to bake; empty means every supported map");
+  RNA_def_int(ot->srna,
+              "material_index",
+              0,
+              0,
+              32767,
+              "Material Slot",
+              "Object material slot to bake into, 0 for the active one",
+              0,
+              32767);
+  RNA_def_int(ot->srna,
+              "slot_uid",
+              -1,
+              -1,
+              INT32_MAX,
+              "Atlas Copy",
+              "Bake only this atlas copy's UID; negative bakes every copy of the type",
+              -1,
+              INT32_MAX);
+}
+
 void OBJECT_OT_mesh_map_clear(wmOperatorType *ot)
 {
   ot->name = "Clear Mesh Maps";
@@ -2607,6 +2917,19 @@ void OBJECT_OT_mesh_map_clear(wmOperatorType *ot)
               "Object material slot to clear, 0 for the active one",
               0,
               32767);
+}
+
+void OBJECT_OT_mesh_map_bake_cancel(wmOperatorType *ot)
+{
+  ot->name = "Cancel Mesh Map Bake";
+  ot->description =
+      "Stop the running mesh map bake job; pairs already committed keep their result, the pair in "
+      "flight rolls back";
+  ot->idname = "OBJECT_OT_mesh_map_bake_cancel";
+
+  ot->exec = mesh_map_bake_cancel_exec;
+  ot->poll = mesh_map_bake_cancel_poll;
+  ot->flag = 0;
 }
 
 }  // namespace blender::ed::object

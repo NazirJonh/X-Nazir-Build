@@ -353,6 +353,8 @@ void OBJECT_OT_bake(wmOperatorType *ot);
 
 void OBJECT_OT_mesh_map_bake(wmOperatorType *ot);
 void OBJECT_OT_mesh_map_bake_all(wmOperatorType *ot);
+void OBJECT_OT_mesh_map_bake_cancel(wmOperatorType *ot);
+void OBJECT_OT_mesh_map_bake_faces(wmOperatorType *ot);
 void OBJECT_OT_mesh_map_clear(wmOperatorType *ot);
 
 /* object_bake_simulation.cc */

@@ -135,6 +135,14 @@ bool paint_layers_bake_job_is_excluded(const void *owner,
 bool ED_paint_layers_stale_or_pending(const wmWindowManager &wm, const Material &ma);
 
 /**
+ * Whether \a ma has a paint-layer bake job in flight right now, through any of the `wmJob` types
+ * that bake uses (the heavy bake, a "bake to images" job of the material, or the render of one of
+ * its Material rows). The mesh map bake asks this before it starts: the two bakes hold a GPU
+ * context each, so running them beside each other would race for it.
+ */
+bool ED_paint_layers_bake_jobs_in_flight(const wmWindowManager &wm, const Material &ma);
+
+/**
  * Resolve \a pending materials (by `ID::session_uid`) against \a bmain, appending the ones still
  * there to \a r_found; a session_uid with no match (the material was deleted, or belonged to a
  * file that has since been closed) is silently dropped.

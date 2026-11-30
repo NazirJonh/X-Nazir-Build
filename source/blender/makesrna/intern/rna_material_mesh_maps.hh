@@ -42,6 +42,10 @@ int rna_MaterialMeshMapSlot_type_get(PointerRNA *ptr);
 /** The atlas Image itself, resolving the slot's map type through the material's slot list. */
 PointerRNA rna_MaterialMeshMapSlot_atlas_image_get(PointerRNA *ptr);
 void rna_MaterialMeshMapSlot_image_set(PointerRNA *ptr, PointerRNA value, ReportList *reports);
+void rna_Material_mesh_map_id_colors_begin(CollectionPropertyIterator *iter, PointerRNA *ptr);
+int rna_Material_mesh_map_id_colors_length(PointerRNA *ptr);
+MaterialMeshMapIdColor *rna_Material_mesh_map_id_colors_ensure(Material *ma, Object *ob);
+bool rna_Material_mesh_map_id_colors_remove(Material *ma, Object *ob);
 PointerRNA rna_Material_mesh_map_settings_get(PointerRNA *ptr);
 
 #endif

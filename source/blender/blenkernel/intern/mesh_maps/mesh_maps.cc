@@ -23,6 +23,7 @@
 #include "BLI_index_range.hh"
 #include "BLI_listbase.h"
 #include "BLI_math_matrix.hh"
+#include "BLI_math_vector.h"
 #include "BLI_string.h"
 #include "BLI_string_ref.hh"
 #include "MEM_guardedalloc.h"
@@ -46,9 +47,9 @@
 
 namespace blender {
 
-/* The appended tail of #MaterialMeshMapSettings and the tail of #Material are one layout
- * contract: the settings grow by appending, and #Material's closing int closes it on the pointer
- * boundary. The asserts fail to compile the day the pads drift. */
+/* The appended tail of #MaterialMeshMapSettings and the end of #Material are one layout
+ * contract: the settings grow by appending, and the Object ID colour list ends #Material on the
+ * pointer boundary. The asserts fail to compile the day the pads drift. */
 static_assert(sizeof(MaterialMeshMapSettings) == 36,
               "MaterialMeshMapSettings DNA layout changed");
 static_assert(offsetof(MaterialMeshMapSettings, cpu_rays) == 24,
@@ -59,8 +60,11 @@ static_assert(offsetof(MaterialMeshMapSettings, use_directx_normal) == 29,
               "MaterialMeshMapSettings DNA layout changed");
 static_assert(offsetof(Material, mesh_map_settings) % 8 == 0,
               "Material mesh_map_settings must stay pointer-aligned");
-static_assert(offsetof(Material, mesh_map_slot_uid_next) + 4 == sizeof(Material),
-              "Material must end on its explicit tail int without compiler padding");
+static_assert(offsetof(Material, mesh_map_id_colors) % 8 == 0,
+              "Material mesh_map_id_colors must stay pointer-aligned");
+static_assert(offsetof(Material, mesh_map_id_colors) + sizeof(ListBaseT<MaterialMeshMapIdColor>) ==
+                  sizeof(Material),
+              "Material must end on its explicit colour list without compiler padding");
 
 bool BKE_mesh_maps_pair_renders(const Material &ma, const int8_t type)
 {
@@ -797,14 +801,21 @@ void BKE_mesh_maps_object_hash(const Object &ob_eval,
   if (type == MA_MESH_MAP_ID_MATERIAL) {
     h = mesh_map_hash_attribute(h, mesh->attributes(), "material_index");
   }
+  /* The custom Object ID colour records name the original object (#IDWALK_CB_USER), while the hash
+   * is taken from the evaluated one; resolve it once for the colour and the source lookups below. */
+  const Object *ob_orig = DEG_get_original(&ob_eval);
   if (type == MA_MESH_MAP_ID_OBJECT) {
     h = mesh_map_hash_string(h, StringRef(ob_eval.id.name + 2));
+    float custom_color[3];
+    if (ob_orig != nullptr && BKE_mesh_maps_id_color_find(ma, *ob_orig, custom_color)) {
+      /* The colour is what the bake writes, so a custom record is part of the claim. */
+      h = mesh_map_hash_bytes(h, custom_color, sizeof(custom_color));
+    }
   }
 
   /* A high-poly source contributes its geometry, its transform relative to the low-poly, the cage
    * and its transform, and the auto-cage/ray controls. An object the viewport depsgraph does not
    * evaluate falls back to its original data mesh, exactly like the low-poly hash itself. */
-  const Object *ob_orig = DEG_get_original(&ob_eval);
   const ObjectMeshMapSource *source =
       ob_orig != nullptr ? BKE_mesh_maps_source_find(*ob_orig, ma) : nullptr;
   if (source != nullptr) {
@@ -932,6 +943,104 @@ int BKE_mesh_maps_object_refresh_all(Object &ob, const Object &ob_eval)
 /* -------------------------------------------------------------------- */
 /** \name Lifecycle
  * \{ */
+
+void BKE_mesh_maps_id_colors_free(Material &ma)
+{
+  /* The object users are released by the generic free pass: `BKE_libblock_relink_ex` walks
+   * `material_foreach_id` before this callback runs. Releasing them here would release twice on the
+   * #LIB_ID_FREE_NO_USER_REFCOUNT path. */
+  for (MaterialMeshMapIdColor *record = static_cast<MaterialMeshMapIdColor *>(
+           ma.mesh_map_id_colors.first),
+       *next = nullptr;
+       record != nullptr;
+       record = next)
+  {
+    next = record->next;
+    MEM_delete(record);
+  }
+  ma.mesh_map_id_colors = {nullptr, nullptr};
+}
+
+void BKE_mesh_maps_id_colors_copy(Material &ma_dst, const Material &ma_src)
+{
+  ma_dst.mesh_map_id_colors = {nullptr, nullptr};
+  for (const MaterialMeshMapIdColor &src : ma_src.mesh_map_id_colors) {
+    MaterialMeshMapIdColor *dst = MEM_dupalloc(&src);
+    dst->next = nullptr;
+    dst->prev = nullptr;
+    /* The generic copy pass takes one user of each object through `material_foreach_id`, and none
+     * for an evaluated copy (#LIB_ID_CREATE_NO_USER_REFCOUNT); counting here would give a normal
+     * copy's object a second user. */
+    BLI_addtail(&ma_dst.mesh_map_id_colors, dst);
+  }
+}
+
+int BKE_mesh_maps_id_colors_prune(Material &ma)
+{
+  int removed = 0;
+  for (MaterialMeshMapIdColor *record = static_cast<MaterialMeshMapIdColor *>(
+           ma.mesh_map_id_colors.first),
+       *next = nullptr;
+       record != nullptr;
+       record = next)
+  {
+    next = record->next;
+    if (record->object == nullptr) {
+      BLI_remlink(&ma.mesh_map_id_colors, record);
+      MEM_delete(record);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+bool BKE_mesh_maps_id_color_find(const Material &ma, const Object &ob, float r_color[3])
+{
+  for (const MaterialMeshMapIdColor &record : ma.mesh_map_id_colors) {
+    if (record.object == &ob) {
+      copy_v3_v3(r_color, record.color);
+      return true;
+    }
+  }
+  return false;
+}
+
+MaterialMeshMapIdColor *BKE_mesh_maps_id_color_ensure(Material &ma, Object &ob)
+{
+  BKE_mesh_maps_id_colors_prune(ma);
+  for (MaterialMeshMapIdColor &record : ma.mesh_map_id_colors) {
+    if (record.object == &ob) {
+      return &record;
+    }
+  }
+  MaterialMeshMapIdColor *record = MEM_new<MaterialMeshMapIdColor>(__func__);
+  record->object = &ob;
+  id_us_plus(&ob.id);
+  /* Seed the colour with the stable one the object wears today, so adding the record alone does
+   * not change the baked ID map. No record names the object yet, so this is that stable colour. */
+  BKE_mesh_maps_bake_id_object_color(ma, ob, record->color);
+  BLI_addtail(&ma.mesh_map_id_colors, record);
+  return record;
+}
+
+bool BKE_mesh_maps_id_color_remove(Material &ma, Object &ob)
+{
+  for (MaterialMeshMapIdColor *record = static_cast<MaterialMeshMapIdColor *>(
+           ma.mesh_map_id_colors.first),
+       *next = nullptr;
+       record != nullptr;
+       record = next)
+  {
+    next = record->next;
+    if (record->object == &ob) {
+      id_us_min(&ob.id);
+      BLI_remlink(&ma.mesh_map_id_colors, record);
+      MEM_delete(record);
+      return true;
+    }
+  }
+  return false;
+}
 
 void BKE_mesh_maps_material_slots_free(Material &ma)
 {

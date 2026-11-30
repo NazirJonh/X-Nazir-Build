@@ -520,8 +520,13 @@ void BKE_mesh_maps_bake_normalize_position(float *result,
   }
 }
 
-void BKE_mesh_maps_bake_id_object_color(const Object &ob, float r_color[3])
+void BKE_mesh_maps_bake_id_object_color(const Material &ma, const Object &ob, float r_color[3])
 {
+  /* A custom record names the object in this material's map; without one the stable name-hash
+   * colour stands. */
+  if (BKE_mesh_maps_id_color_find(ma, ob, r_color)) {
+    return;
+  }
   const uint hash = BLI_ghashutil_strhash_p_murmur(ob.id.name);
   hsv_to_rgb(BLI_hash_int_01(hash), 0.5f, 0.8f, &r_color[0], &r_color[1], &r_color[2]);
 }
@@ -570,6 +575,7 @@ void BKE_mesh_maps_bake_fill_id_pixels(const BakePixel *pixels,
                                        const size_t pixels_num,
                                        const Mesh &mesh,
                                        const Object &ob,
+                                       const Material &ma,
                                        const int8_t type,
                                        const int channels,
                                        float *result)
@@ -584,7 +590,7 @@ void BKE_mesh_maps_bake_fill_id_pixels(const BakePixel *pixels,
 
   float object_color[3] = {0.0f, 0.0f, 0.0f};
   if (type == MA_MESH_MAP_ID_OBJECT) {
-    BKE_mesh_maps_bake_id_object_color(ob, object_color);
+    BKE_mesh_maps_bake_id_object_color(ma, ob, object_color);
   }
 
   for (size_t i = 0; i < pixels_num; i++) {
@@ -1045,6 +1051,7 @@ void BKE_mesh_maps_bake_fill_id_from_high_poly(const BakePixel *pixels,
                                                const size_t objects_num,
                                                const Mesh *const *meshes,
                                                const size_t meshes_num,
+                                               const Material &ma,
                                                const int8_t type,
                                                const int channels,
                                                float *result)
@@ -1059,7 +1066,7 @@ void BKE_mesh_maps_bake_fill_id_from_high_poly(const BakePixel *pixels,
     }
     float color[3];
     if (type == MA_MESH_MAP_ID_OBJECT) {
-      BKE_mesh_maps_bake_id_object_color(*objects[object_index], color);
+      BKE_mesh_maps_bake_id_object_color(ma, *objects[object_index], color);
     }
     else if (type == MA_MESH_MAP_ID_MATERIAL) {
       if (size_t(object_index) >= meshes_num) {

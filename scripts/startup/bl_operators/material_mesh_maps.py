@@ -10,7 +10,7 @@ operators; everything goes through the layered material's active slot, the same 
 and the C++ bake job pick."""
 
 import bpy
-from bpy.props import EnumProperty, IntProperty, StringProperty
+from bpy.props import EnumProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator
 
 from bl_operators.material_paint_layers import context_material
@@ -184,6 +184,53 @@ class MATERIAL_OT_mesh_map_slot_remove(Operator):
             self.report({'INFO'}, "Removed the atlas copy")
             return {'FINISHED'}
         return {'CANCELLED'}
+
+
+class MATERIAL_OT_mesh_map_id_color_add(Operator):
+    """Name the active object with a custom color in this material's Object ID map"""
+
+    bl_idname = "material.mesh_map_id_color_add"
+    bl_label = "Add Object ID Color"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return mesh_map_owner(context) is not None and context.object is not None
+
+    def execute(self, context):
+        mat = mesh_map_owner(context)
+        ob = context.object
+        if not any(slot.material == mat for slot in ob.material_slots):
+            self.report({'ERROR'}, "The active object does not use this material")
+            return {'CANCELLED'}
+        record = mat.mesh_map_id_colors.ensure(object=ob)
+        if record is None:
+            self.report({'ERROR'}, "Cannot create the color record")
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class MATERIAL_OT_mesh_map_id_color_remove(Operator):
+    """Drop the custom color record; the object returns to its stable name-hash color"""
+
+    bl_idname = "material.mesh_map_id_color_remove"
+    bl_label = "Remove Object ID Color"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    object: PointerProperty(name="Object", type=bpy.types.Object,
+                            description="The object whose colour record is removed")
+
+    @classmethod
+    def poll(cls, context):
+        return mesh_map_owner(context) is not None
+
+    def execute(self, context):
+        mat = mesh_map_owner(context)
+        if self.object is None:
+            return {'CANCELLED'}
+        if not mat.mesh_map_id_colors.remove(object=self.object):
+            return {'CANCELLED'}
+        return {'FINISHED'}
 
 
 class OBJECT_OT_mesh_map_source_add(Operator):
@@ -539,6 +586,8 @@ classes = (
     MATERIAL_OT_mesh_map_add_layer,
     MATERIAL_OT_mesh_map_slot_new,
     MATERIAL_OT_mesh_map_slot_remove,
+    MATERIAL_OT_mesh_map_id_color_add,
+    MATERIAL_OT_mesh_map_id_color_remove,
     OBJECT_OT_mesh_map_source_add,
     OBJECT_OT_mesh_map_source_remove,
     OBJECT_OT_mesh_map_source_match_by_name,

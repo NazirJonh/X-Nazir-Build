@@ -197,6 +197,7 @@ static void material_paint_layers_free(Material &material)
   }
   material.paint_layers = {nullptr, nullptr};
   BKE_mesh_maps_material_slots_free(material);
+  BKE_mesh_maps_id_colors_free(material);
 }
 
 /**
@@ -429,6 +430,7 @@ static void material_paint_layers_blend_write(BlendWriter *writer, const Materia
     material_paint_layer_blend_write(writer, layer);
   }
   writer->write_struct_list(&material.mesh_map_slots);
+  writer->write_struct_list(&material.mesh_map_id_colors);
 }
 
 static void material_paint_layer_blend_read(BlendDataReader *reader, MaterialPaintLayer &layer)
@@ -539,6 +541,7 @@ static void material_paint_layers_blend_read(BlendDataReader *reader, Material &
     material_paint_layer_blend_read(reader, layer);
   }
   BLO_read_struct_list(reader, MaterialMeshMapSlot, &material.mesh_map_slots);
+  BLO_read_struct_list(reader, MaterialMeshMapIdColor, &material.mesh_map_id_colors);
 }
 
 /** \} */
@@ -599,6 +602,7 @@ static void material_copy_data(Main *bmain,
   /* The mesh map slots are owned sub-data too: never share the source's list. The Image
    * references themselves are remapped/counted by the generic copy machinery through foreach_id. */
   BKE_mesh_maps_material_slots_copy(*material_dst, *material_src);
+  BKE_mesh_maps_id_colors_copy(*material_dst, *material_src);
   /* The generator owns the uid and the generated tree of a copy: a real copy gets its own, an
    * evaluated one shares the pointer under COW. */
   BKE_paint_layers_generate_copy_data(bmain, *material_dst, *material_src, flag);
@@ -732,6 +736,9 @@ static void material_foreach_id(ID *id, LibraryForeachIDData *data)
    * across purge and remaps them on file read. */
   for (MaterialMeshMapSlot &slot : material->mesh_map_slots) {
     BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, slot.image, IDWALK_CB_USER);
+  }
+  for (MaterialMeshMapIdColor &record : material->mesh_map_id_colors) {
+    BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, record.object, IDWALK_CB_USER);
   }
 }
 

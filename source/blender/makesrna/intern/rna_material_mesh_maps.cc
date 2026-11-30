@@ -5,8 +5,8 @@
 /** \file
  * \ingroup RNA
  *
- * The mesh maps RNA of a Material, split out of `rna_material.cc`: the shared atlas slots and the
- * shared bake and viewport settings.
+ * The mesh maps RNA of a Material, split out of `rna_material.cc`: the shared atlas slots with
+ * their per-map overrides, the custom Object ID colours, the shared bake and viewport settings.
  *
  * Unlike `rna_material_projection.hh`, which is included by `rna_material.cc`, this file is
  * compiled on its own, twice: without #RNA_RUNTIME into the `makesrna` generator (the definition
@@ -191,6 +191,28 @@ void rna_MaterialMeshMapSlot_image_set(PointerRNA *ptr, PointerRNA value, Report
   BKE_mesh_maps_slot_image_set_slot(*slot, static_cast<Image *>(value.data));
 }
 
+void rna_Material_mesh_map_id_colors_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  rna_iterator_listbase_begin(iter, ptr, &ma->mesh_map_id_colors, nullptr);
+}
+
+int rna_Material_mesh_map_id_colors_length(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  return BLI_listbase_count(&ma->mesh_map_id_colors);
+}
+
+MaterialMeshMapIdColor *rna_Material_mesh_map_id_colors_ensure(Material *ma, Object *ob)
+{
+  return BKE_mesh_maps_id_color_ensure(*ma, *ob);
+}
+
+bool rna_Material_mesh_map_id_colors_remove(Material *ma, Object *ob)
+{
+  return BKE_mesh_maps_id_color_remove(*ma, *ob);
+}
+
 PointerRNA rna_Material_mesh_map_settings_get(PointerRNA *ptr)
 {
   Material *ma = id_cast<Material *>(ptr->owner_id);
@@ -284,6 +306,7 @@ void rna_def_material_mesh_maps(BlenderRNA *brna, StructRNA *srna)
 {
   StructRNA *coll_srna;
   StructRNA *slot_srna;
+  StructRNA *id_color_srna;
   PropertyRNA *prop;
   FunctionRNA *func;
   PropertyRNA *parm;
@@ -509,7 +532,60 @@ void rna_def_material_mesh_maps(BlenderRNA *brna, StructRNA *srna)
                                packing_channels[channel].ui_description);
   }
 
-  /* settings */
+  /* The custom Object ID colours. */
+  prop = RNA_def_property(srna, "mesh_map_id_colors", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_struct_type(prop, "MaterialMeshMapIdColor");
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_Material_mesh_map_id_colors_begin",
+                                    "rna_iterator_listbase_next",
+                                    "rna_iterator_listbase_end",
+                                    "rna_iterator_listbase_get",
+                                    "rna_Material_mesh_map_id_colors_length",
+                                    nullptr,
+                                    nullptr,
+                                    nullptr);
+  RNA_def_property_ui_text(
+      prop, "Mesh Map ID Colors", "Custom colours objects wear in this material's Object ID map");
+
+  RNA_def_property_srna(prop, "MaterialMeshMapIdColors");
+  coll_srna = RNA_def_struct(brna, "MaterialMeshMapIdColors", nullptr);
+  RNA_def_struct_sdna(coll_srna, "Material");
+  RNA_def_struct_ui_text(coll_srna,
+                         "Mesh Map ID Colors",
+                         "Collection of custom Object ID colour records");
+
+  func = RNA_def_function(coll_srna, "ensure", "rna_Material_mesh_map_id_colors_ensure");
+  RNA_def_function_ui_description(func, "Get the colour record of an object, creating it");
+  parm = RNA_def_pointer(func, "object", "Object", "Object", "The object the colour names");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_pointer(func, "record", "MaterialMeshMapIdColor", "", "The colour record");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(coll_srna, "remove", "rna_Material_mesh_map_id_colors_remove");
+  RNA_def_function_ui_description(func, "Drop the colour record of an object");
+  parm = RNA_def_pointer(func, "object", "Object", "Object", "The object to un-name");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_boolean(func, "result", false, "", "Whether a record was removed");
+  RNA_def_function_return(func, parm);
+
+  id_color_srna = RNA_def_struct(brna, "MaterialMeshMapIdColor", nullptr);
+  RNA_def_struct_sdna(id_color_srna, "MaterialMeshMapIdColor");
+  RNA_def_struct_ui_text(id_color_srna, "Mesh Map ID Color", "One custom Object ID colour record");
+
+  prop = RNA_def_property(id_color_srna, "object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Object");
+  RNA_def_property_pointer_sdna(prop, nullptr, "object");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Object", "The object this colour names");
+
+  prop = RNA_def_property(id_color_srna, "color", PROP_FLOAT, PROP_COLOR);
+  RNA_def_property_float_sdna(prop, nullptr, "color");
+  RNA_def_property_array(prop, 3);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  rna_def_mesh_map_ui_update(prop, "Color", "The colour, in the ID map's raw data space");
+
+  /* `srna` is still the Material here: the settings pointer belongs to it, not to the ID
+   * colour record. */
   prop = RNA_def_property(srna, "mesh_map_settings", PROP_POINTER, PROP_NONE);
   RNA_def_property_struct_type(prop, "MaterialMeshMapSettings");
   RNA_def_property_pointer_funcs(

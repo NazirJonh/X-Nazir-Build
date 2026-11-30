@@ -2425,6 +2425,22 @@ struct MaterialPaintLayer {
   struct bNodeTree *kind_tree = nullptr;
 };
 
+/**
+ * One custom colour an object wears in this material's Object ID map
+ * (#Material::mesh_map_id_colors). Without a record the map keeps the stable name-hash colour.
+ */
+struct MaterialMeshMapIdColor {
+  DNA_DEFINE_CXX_METHODS(MaterialMeshMapIdColor)
+
+  struct MaterialMeshMapIdColor *next = nullptr, *prev = nullptr;
+  /** The object the colour names; a real user (#IDWALK_CB_USER), so deleting the object nulls the
+   * pointer and #BKE_mesh_maps_id_colors_prune then drops the record. */
+  struct Object *object = nullptr;
+  /** The colour, raw RGB in [0, 1] (no color management), the map's own data space. */
+  float color[3] = {1.0f, 1.0f, 1.0f};
+  char _pad[4] = {};
+};
+
 /** #MaterialMeshMapSlot::flag */
 enum eMaterialMeshMapSlotFlag : int8_t {
   /** The slot's atlas gets its own resolution instead of #MaterialMeshMapSettings.resolution. */
@@ -2781,9 +2797,11 @@ struct Material {
    * resolution, samples and margin per map (#eMaterialMeshMapSlotFlag); everything else is shared. */
   MaterialMeshMapSettings mesh_map_settings;
   /** The next #MaterialMeshMapSlot::uid a copy takes; zero is the primary atlas of each type.
-   * It fills the four bytes the tail padding used to occupy, so #Material's size is unchanged and
-   * still ends on its pointer boundary. */
+   * It fills the four bytes the tail padding used to occupy. */
   int mesh_map_slot_uid_next = 1;
+  /** Custom Object ID colours, one record per object at most (#MaterialMeshMapIdColor). Appended
+   * last so the offsets of the older fields do not move. */
+  ListBaseT<MaterialMeshMapIdColor> mesh_map_id_colors = {nullptr, nullptr};
 };
 
 }  // namespace blender

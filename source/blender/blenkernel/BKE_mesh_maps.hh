@@ -292,6 +292,39 @@ int BKE_mesh_maps_object_refresh_all(Object &ob, const Object &ob_eval);
 /** Free the slot records of \a ma. The Images are released by the generic free pass. */
 void BKE_mesh_maps_material_slots_free(Material &ma);
 
+/** Free the custom Object ID colour records. The object users are released by the generic free
+ * pass, exactly like the Images of #BKE_mesh_maps_material_slots_free. */
+void BKE_mesh_maps_id_colors_free(Material &ma);
+
+/** Copy the custom Object ID colour records. The object references are re-counted by the generic
+ * copy machinery through `material_foreach_id`, exactly like the Images of
+ * #BKE_mesh_maps_material_slots_copy. */
+void BKE_mesh_maps_id_colors_copy(Material &ma_dst, const Material &ma_src);
+
+/**
+ * Drop every custom Object ID colour record of \a ma whose object was removed. There is no user to
+ * release there: the remap that nulled the pointer already released it. Returns how many records
+ * were removed.
+ */
+int BKE_mesh_maps_id_colors_prune(Material &ma);
+
+/**
+ * The custom colour \a ob wears in \a ma's Object ID map, or false when no record names it (the
+ * map falls back to the stable name-hash colour). \a ob must be the original object: the records
+ * name originals, so a caller holding an evaluated object resolves it first
+ * (#DEG_get_original).
+ */
+bool BKE_mesh_maps_id_color_find(const Material &ma, const Object &ob, float r_color[3]);
+
+/**
+ * The record naming \a ob, created when absent. A new record is seeded with the stable colour \a ob
+ * already wears, so adding it alone does not change the baked ID map.
+ */
+struct MaterialMeshMapIdColor *BKE_mesh_maps_id_color_ensure(Material &ma, Object &ob);
+
+/** Drop the record naming \a ob, releasing its user; true when one was removed. */
+bool BKE_mesh_maps_id_color_remove(Material &ma, Object &ob);
+
 /**
  * Give \a ma_dst its own slot records, one per slot of \a ma_src. The Image references themselves
  * are re-counted by the generic copy machinery through `material_foreach_id`.

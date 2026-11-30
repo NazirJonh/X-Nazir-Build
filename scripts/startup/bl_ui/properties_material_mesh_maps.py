@@ -254,6 +254,22 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
             "material.mesh_map_slot_new", text="Add Copy", icon='ADD')
         add_copy.type = map_type
 
+        # The Object ID map's custom colours: one record names one object of the
+        # material; every other object keeps its stable name-hash colour.
+        if map_type == 'ID_OBJECT':
+            for record in mat.mesh_map_id_colors:
+                # A record whose object was removed is inert: it names nothing, so it is skipped
+                # here and dropped the next time a record is added.
+                if record.object is None:
+                    continue
+                row = baker.row(align=True)
+                row.label(text=record.object.name, icon='OUTLINER_OB_MESH')
+                row.prop(record, "color", text="")
+                row.operator("material.mesh_map_id_color_remove",
+                             text="", icon='X').object = record.object
+            baker.operator("material.mesh_map_id_color_add",
+                           text="Add Active Object", icon='ADD')
+
         clear_row = baker.row(align=True)
         clear_one = clear_row.operator("object.mesh_map_clear", text="Clear", icon='X')
         clear_one.types = {map_type}

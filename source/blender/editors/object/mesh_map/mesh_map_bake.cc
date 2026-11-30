@@ -1049,6 +1049,7 @@ bool mesh_map_bake_fill_cpu_map(MeshMapBakeWorld &world,
                                                   size_t(world.highpoly_num),
                                                   id_meshes.data(),
                                                   size_t(world.highpoly_num),
+                                                  ma,
                                                   pair.type,
                                                   4,
                                                   world.result);
@@ -1056,7 +1057,7 @@ bool mesh_map_bake_fill_cpu_map(MeshMapBakeWorld &world,
       else {
         /* No source: the low-poly's own faces decide every covered texel. */
         BKE_mesh_maps_bake_fill_id_pixels(
-            world.pixels, pixels_total, *world.mesh, ob, pair.type, 4, world.result);
+            world.pixels, pixels_total, *world.mesh, ob, ma, pair.type, 4, world.result);
       }
       break;
     }

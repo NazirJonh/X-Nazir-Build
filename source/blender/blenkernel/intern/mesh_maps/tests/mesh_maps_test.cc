@@ -37,6 +37,7 @@
 #include "BKE_mesh.h"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_maps.hh"
+#include "BKE_mesh_maps_bake.hh"
 #include "BKE_object.hh"
 #include "BKE_object_types.hh"
 #include "BKE_report.hh"
@@ -254,6 +255,120 @@ TEST_F(MeshMapsTest, material_slots_free_empties_the_list)
   BKE_mesh_maps_material_slots_free(*ma);
   EXPECT_EQ(ma->mesh_map_slots.first, nullptr);
   EXPECT_EQ(ma->mesh_map_slots.last, nullptr);
+}
+
+TEST_F(MeshMapsTest, id_color_ensure_find_remove_and_counts)
+{
+  Material *ma = BKE_material_add(bmain, "MapsMat");
+  Object *ob = add_mesh_object("Ob", add_quad_mesh("ObMesh"));
+
+  /* The stable colour the object wears before any record exists. */
+  float stable[3];
+  BKE_mesh_maps_bake_id_object_color(*ma, *ob, stable);
+  const int us_base = ob->id.us;
+
+  MaterialMeshMapIdColor *record = BKE_mesh_maps_id_color_ensure(*ma, *ob);
+  ASSERT_NE(record, nullptr);
+  EXPECT_EQ(record->object, ob);
+  EXPECT_EQ(ob->id.us, us_base + 1);
+  /* A new record starts from the colour the object already wears. */
+  EXPECT_FLOAT_EQ(record->color[0], stable[0]);
+  EXPECT_FLOAT_EQ(record->color[1], stable[1]);
+  EXPECT_FLOAT_EQ(record->color[2], stable[2]);
+
+  /* Ensuring the same object returns the very same record, without another user. */
+  EXPECT_EQ(BKE_mesh_maps_id_color_ensure(*ma, *ob), record);
+  EXPECT_EQ(ob->id.us, us_base + 1);
+
+  float found[3];
+  EXPECT_TRUE(BKE_mesh_maps_id_color_find(*ma, *ob, found));
+  EXPECT_FLOAT_EQ(found[0], stable[0]);
+  EXPECT_FLOAT_EQ(found[1], stable[1]);
+  EXPECT_FLOAT_EQ(found[2], stable[2]);
+
+  /* The find reports the record's current colour. */
+  record->color[0] = 0.25f;
+  record->color[1] = 0.5f;
+  record->color[2] = 0.75f;
+  EXPECT_TRUE(BKE_mesh_maps_id_color_find(*ma, *ob, found));
+  EXPECT_FLOAT_EQ(found[0], 0.25f);
+  EXPECT_FLOAT_EQ(found[1], 0.5f);
+  EXPECT_FLOAT_EQ(found[2], 0.75f);
+
+  /* Removing the record releases its user and empties the lookup. */
+  EXPECT_TRUE(BKE_mesh_maps_id_color_remove(*ma, *ob));
+  EXPECT_EQ(ob->id.us, us_base);
+  EXPECT_FALSE(BKE_mesh_maps_id_color_find(*ma, *ob, found));
+  EXPECT_FALSE(BKE_mesh_maps_id_color_remove(*ma, *ob));
+}
+
+TEST_F(MeshMapsTest, id_color_copy_keeps_counts)
+{
+  Material *ma = BKE_material_add(bmain, "MapsMat");
+  Object *ob = add_mesh_object("Ob", add_quad_mesh("ObMesh"));
+  MaterialMeshMapIdColor *record = BKE_mesh_maps_id_color_ensure(*ma, *ob);
+  ASSERT_NE(record, nullptr);
+  /* Move the colour away from the seeded stable one. */
+  record->color[0] = 0.2f;
+  record->color[1] = 0.4f;
+  record->color[2] = 0.6f;
+  const int us_before = ob->id.us;
+
+  Material *copy = id_cast<Material *>(BKE_id_copy(bmain, &ma->id));
+  ASSERT_NE(copy, nullptr);
+  ASSERT_NE(copy, ma);
+  const MaterialMeshMapIdColor *copy_record = static_cast<const MaterialMeshMapIdColor *>(
+      copy->mesh_map_id_colors.first);
+  ASSERT_NE(copy_record, nullptr);
+  EXPECT_EQ(copy_record->next, nullptr);
+  EXPECT_EQ(copy_record->object, ob);
+  EXPECT_FLOAT_EQ(copy_record->color[0], 0.2f);
+  EXPECT_FLOAT_EQ(copy_record->color[1], 0.4f);
+  EXPECT_FLOAT_EQ(copy_record->color[2], 0.6f);
+  /* The generic copy pass adds exactly one user; a second one means the double count is back. */
+  EXPECT_EQ(ob->id.us, us_before + 1);
+
+  BKE_id_free(bmain, copy);
+  EXPECT_EQ(ob->id.us, us_before);
+}
+
+TEST_F(MeshMapsTest, hash_follows_the_custom_id_object_color)
+{
+  Material *ma = BKE_material_add(bmain, "MapsMat");
+  Object *ob = add_mesh_object("Ob", add_quad_mesh("ObMesh"));
+
+  uint32_t id_before[2], id_after[2], ao_before[2], ao_after[2];
+  hash_of(*ob, *ma, MA_MESH_MAP_ID_OBJECT, id_before);
+  hash_of(*ob, *ma, MA_MESH_MAP_AO, ao_before);
+
+  MaterialMeshMapIdColor *record = BKE_mesh_maps_id_color_ensure(*ma, *ob);
+  ASSERT_NE(record, nullptr);
+  /* Clearly different from the seeded colour, so the hash has to move. */
+  record->color[0] = 0.9f;
+  record->color[1] = 0.1f;
+  record->color[2] = 0.2f;
+
+  hash_of(*ob, *ma, MA_MESH_MAP_ID_OBJECT, id_after);
+  hash_of(*ob, *ma, MA_MESH_MAP_AO, ao_after);
+  EXPECT_FALSE(hashes_equal(id_before, id_after));
+  EXPECT_TRUE(hashes_equal(ao_before, ao_after));
+}
+
+TEST_F(MeshMapsTest, id_colors_prune_drops_a_removed_object)
+{
+  Material *ma = BKE_material_add(bmain, "MapsMat");
+  Object *ob = add_mesh_object("Ob", add_quad_mesh("ObMesh"));
+  MaterialMeshMapIdColor *record = BKE_mesh_maps_id_color_ensure(*ma, *ob);
+  ASSERT_NE(record, nullptr);
+
+  /* What the delete's generic remap leaves: user released, pointer nulled, record still there. */
+  id_us_min(&ob->id);
+  record->object = nullptr;
+  EXPECT_EQ(BKE_mesh_maps_id_colors_prune(*ma), 1);
+  EXPECT_EQ(ma->mesh_map_id_colors.first, nullptr);
+  EXPECT_EQ(ma->mesh_map_id_colors.last, nullptr);
+  /* A second prune finds nothing left to drop. */
+  EXPECT_EQ(BKE_mesh_maps_id_colors_prune(*ma), 0);
 }
 
 /** \} */

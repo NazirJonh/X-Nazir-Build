@@ -198,8 +198,10 @@ void BKE_mesh_maps_bake_normalize_position(float *result,
                                            const float bb_max[3],
                                            int8_t mode);
 
-/** A stable ID colour for \a ob, raw RGB in [0, 1] (no color management). */
-void BKE_mesh_maps_bake_id_object_color(const Object &ob, float r_color[3]);
+/** The ID colour for \a ob in \a ma's map: a custom record when one names it, else the stable
+ * name-hash colour. Raw RGB in [0, 1] (no color management). \a ob must be the original object,
+ * since the records name originals (#BKE_mesh_maps_id_color_find). */
+void BKE_mesh_maps_bake_id_object_color(const Material &ma, const Object &ob, float r_color[3]);
 
 /** A stable ID colour for material slot index \a material_index, raw RGB in [0, 1]. */
 void BKE_mesh_maps_bake_id_material_color(int material_index, float r_color[3]);
@@ -225,6 +227,7 @@ void BKE_mesh_maps_bake_fill_id_pixels(const BakePixel *pixels,
                                        size_t pixels_num,
                                        const Mesh &mesh,
                                        const Object &ob,
+                                       const Material &ma,
                                        int8_t type,
                                        int channels,
                                        float *result);
@@ -294,6 +297,7 @@ void BKE_mesh_maps_bake_fill_id_from_high_poly(const BakePixel *pixels,
                                                size_t objects_num,
                                                const Mesh *const *meshes,
                                                size_t meshes_num,
+                                               const Material &ma,
                                                int8_t type,
                                                int channels,
                                                float *result);

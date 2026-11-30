@@ -1814,8 +1814,9 @@ TEST_F(MeshMapBakeTest, id_object_color_is_deterministic_and_in_range)
   Object *ob = add_empty("Ob");
   float first[3] = {0.0f, 0.0f, 0.0f};
   float second[3] = {0.0f, 0.0f, 0.0f};
-  BKE_mesh_maps_bake_id_object_color(*ob, first);
-  BKE_mesh_maps_bake_id_object_color(*ob, second);
+  Material *ma = add_material("IdMat");
+  BKE_mesh_maps_bake_id_object_color(*ma, *ob, first);
+  BKE_mesh_maps_bake_id_object_color(*ma, *ob, second);
   EXPECT_EQ(memcmp(first, second, sizeof(first)), 0);
   for (const float channel : first) {
     EXPECT_GE(channel, 0.0f);
@@ -1871,7 +1872,8 @@ TEST_F(MeshMapBakeTest, fill_id_material_pixels_per_face)
   pixels[0].primitive_id = 0;
   pixels[1].primitive_id = 1;
   float result[8] = {};
-  BKE_mesh_maps_bake_fill_id_pixels(pixels, 2, *mesh, *ob, MA_MESH_MAP_ID_MATERIAL, 4, result);
+  BKE_mesh_maps_bake_fill_id_pixels(
+      pixels, 2, *mesh, *ob, *first, MA_MESH_MAP_ID_MATERIAL, 4, result);
 
   float expected[3];
   BKE_mesh_maps_bake_id_material_color(0, expected);
@@ -1897,10 +1899,11 @@ TEST_F(MeshMapBakeTest, fill_id_object_pixels_constant_and_skips_uncovered)
   pixels[0].primitive_id = 0;
   pixels[1].primitive_id = -1;
   float result[8] = {};
-  BKE_mesh_maps_bake_fill_id_pixels(pixels, 2, *mesh, *ob, MA_MESH_MAP_ID_OBJECT, 4, result);
+  BKE_mesh_maps_bake_fill_id_pixels(
+      pixels, 2, *mesh, *ob, *first, MA_MESH_MAP_ID_OBJECT, 4, result);
 
   float expected[3];
-  BKE_mesh_maps_bake_id_object_color(*ob, expected);
+  BKE_mesh_maps_bake_id_object_color(*first, *ob, expected);
   EXPECT_FLOAT_EQ(result[0], expected[0]);
   EXPECT_FLOAT_EQ(result[1], expected[1]);
   EXPECT_FLOAT_EQ(result[2], expected[2]);
@@ -2917,7 +2920,7 @@ TEST_F(MeshMapBakeTest, fill_id_from_high_poly_reads_hit_object_and_material)
 
   float material_result[12] = {};
   BKE_mesh_maps_bake_fill_id_from_high_poly(
-      pixels, 3, objects, 1, meshes, 1, MA_MESH_MAP_ID_MATERIAL, 4, material_result);
+      pixels, 3, objects, 1, meshes, 1, *first, MA_MESH_MAP_ID_MATERIAL, 4, material_result);
   BKE_mesh_maps_bake_id_material_color(0, expected);
   EXPECT_FLOAT_EQ(material_result[0], expected[0]);
   EXPECT_FLOAT_EQ(material_result[1], expected[1]);
@@ -2932,8 +2935,8 @@ TEST_F(MeshMapBakeTest, fill_id_from_high_poly_reads_hit_object_and_material)
 
   float object_result[12] = {};
   BKE_mesh_maps_bake_fill_id_from_high_poly(
-      pixels, 3, objects, 1, meshes, 1, MA_MESH_MAP_ID_OBJECT, 4, object_result);
-  BKE_mesh_maps_bake_id_object_color(*ob, expected);
+      pixels, 3, objects, 1, meshes, 1, *first, MA_MESH_MAP_ID_OBJECT, 4, object_result);
+  BKE_mesh_maps_bake_id_object_color(*first, *ob, expected);
   EXPECT_FLOAT_EQ(object_result[0], expected[0]);
   EXPECT_FLOAT_EQ(object_result[1], expected[1]);
   EXPECT_FLOAT_EQ(object_result[2], expected[2]);
@@ -2964,10 +2967,10 @@ TEST_F(MeshMapBakeTest, fill_id_from_high_poly_skips_out_of_range_object)
     result[i] = 9.0f;
   }
   BKE_mesh_maps_bake_fill_id_from_high_poly(
-      pixels, 2, objects, 1, meshes, 1, MA_MESH_MAP_ID_OBJECT, 4, result);
+      pixels, 2, objects, 1, meshes, 1, *first, MA_MESH_MAP_ID_OBJECT, 4, result);
 
   float expected[3];
-  BKE_mesh_maps_bake_id_object_color(*ob, expected);
+  BKE_mesh_maps_bake_id_object_color(*first, *ob, expected);
   EXPECT_FLOAT_EQ(result[0], expected[0]);
   EXPECT_FLOAT_EQ(result[1], expected[1]);
   EXPECT_FLOAT_EQ(result[2], expected[2]);
@@ -2975,6 +2978,35 @@ TEST_F(MeshMapBakeTest, fill_id_from_high_poly_skips_out_of_range_object)
   for (int i = 4; i < 8; i++) {
     EXPECT_FLOAT_EQ(result[i], 9.0f);
   }
+}
+
+TEST_F(MeshMapBakeTest, fill_id_from_high_poly_respects_custom_color)
+{
+  Mesh *mesh = add_pair_mesh("PairCustom");
+  Material *ma = add_material("CustomColorMat");
+  Object *ob = add_simple_object("ObCustom", mesh, ma);
+
+  /* Set a custom ID color for the object on this material. */
+  MaterialMeshMapIdColor *custom_record = BKE_mesh_maps_id_color_ensure(*ma, *ob);
+  ASSERT_NE(custom_record, nullptr);
+  custom_record->color[0] = 0.123f;
+  custom_record->color[1] = 0.456f;
+  custom_record->color[2] = 0.789f;
+
+  BakePixel pixels[1] = {};
+  pixels[0].object_id = 0;
+  pixels[0].primitive_id = 0;
+  const Object *objects[1] = {ob};
+  const Mesh *meshes[1] = {mesh};
+
+  float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  BKE_mesh_maps_bake_fill_id_from_high_poly(
+      pixels, 1, objects, 1, meshes, 1, *ma, MA_MESH_MAP_ID_OBJECT, 4, result);
+
+  EXPECT_FLOAT_EQ(result[0], 0.123f);
+  EXPECT_FLOAT_EQ(result[1], 0.456f);
+  EXPECT_FLOAT_EQ(result[2], 0.789f);
+  EXPECT_FLOAT_EQ(result[3], 1.0f);
 }
 
 /**

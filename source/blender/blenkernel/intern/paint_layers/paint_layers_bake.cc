@@ -4064,15 +4064,18 @@ bool BKE_paint_layers_bake_plan_run(Main &bmain,
              layer.name,
              int(heavy),
              heavy ? "left to the worker job" : "baked now on the main thread");
-      /* A background session has no window to own a worker job, so nothing would ever bake the
-       * effect: it computes here, as it did before it left the main thread. */
-      const bool owned_effect_inline = G.background && paint_layer_is_owned_effect(ma, layer);
+      /* A background session has no window to own a worker job (#paint_layers_bake_job_start
+       * refuses one without a window), so nothing would ever bake a heavy row: it computes here,
+       * on the main thread this plan already runs on, as every row did before heavy ones left it.
+       * Without a user to wait on, the inline CPU composite is the fallback the bake would
+       * otherwise never have. */
+      const bool background_inline = G.background && heavy;
       /* A projected row with a CPU effect is a job's too, except where a job cannot serve it: a
        * handle drag re-renders it at every step at the coarse drag size, and a session without a
        * window has no job to own it. */
       const bool projection_inline = heavy && (G.background || bake_drag_active(ma)) &&
                                      bake_subtree_folds_projection(ma, layer);
-      if (heavy && !owned_effect_inline && !projection_inline) {
+      if (heavy && !background_inline && !projection_inline) {
         continue;
       }
       if (paint_layer_is_owned_effect(ma, layer)) {

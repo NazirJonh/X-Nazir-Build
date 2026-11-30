@@ -298,6 +298,26 @@ void paint_issue_slots_append(const Span<PaintLayersIssue> issues,
 }
 
 /**
+ * The bake status of \a layer, shown on the row it is about: a cache that exists but no longer
+ * stands for the row's description (the same answer the Bake panel gives through the active row's
+ * #BKE_paint_layers_bake_is_valid) says "rendering or out of date", so the stack itself tells
+ * which rows' caches the debounce still owes. No slot while the row carries no bake at all: a
+ * row that was never baked has no cache to go stale, and its first bake lands with one.
+ */
+void paint_bake_stale_slot_append(const Material &material,
+                                  const MaterialPaintLayer &layer,
+                                  StackRow &row)
+{
+  if (layer.bake == nullptr || BKE_paint_layers_bake_is_valid(material, layer)) {
+    return;
+  }
+  StackRowPreview stale;
+  stale.icon = ICON_FILE_REFRESH;
+  stale.label = IFACE_("Bake rendering or out of date");
+  row.preview_slots.append(std::move(stale));
+}
+
+/**
  * The runtime state of a Material row's maps against its source -- behind the source, a refused
  * canvas or a source row gone -- as a warning slot on the row, the way a description issue warns.
  * The panel's source block is where the status line belongs; the stack view's compact row carries
@@ -434,6 +454,7 @@ StackRow paint_correction_row_build(const Material &material,
     row.glyph = anchor_look.glyph;
     row.compact = true;
     paint_issue_slots_append(issues, owner_marker, effect.marker, row);
+    paint_bake_stale_slot_append(material, effect, row);
     return row;
   }
   const bool reads_anchor_point = BKE_paint_layers_reads_anchor_point(effect);
@@ -457,6 +478,7 @@ StackRow paint_correction_row_build(const Material &material,
   if (filter) {
     /* A filter has no map to paint into and no blend: only its opacity and its issues. */
     paint_issue_slots_append(issues, owner_marker, effect.marker, row);
+    paint_bake_stale_slot_append(material, effect, row);
     return row;
   }
   /* The mode column edits the blend of this channel alone, like the value column above. */
@@ -476,6 +498,7 @@ StackRow paint_correction_row_build(const Material &material,
           "setting says");
     }
     paint_issue_slots_append(issues, owner_marker, effect.marker, row);
+    paint_bake_stale_slot_append(material, effect, row);
     return row;
   }
 
@@ -506,6 +529,7 @@ StackRow paint_correction_row_build(const Material &material,
   channels.name = IFACE_("Channel Textures");
   row.content_sections.append(std::move(channels));
   paint_issue_slots_append(issues, owner_marker, effect.marker, row);
+  paint_bake_stale_slot_append(material, effect, row);
   return row;
 }
 
@@ -566,6 +590,7 @@ StackRow paint_mask_item_row_build(const Material &material,
     row.glyph = anchor_look.glyph;
     row.compact = true;
     paint_issue_slots_append(issues, owner_marker, item.marker, row);
+    paint_bake_stale_slot_append(material, item, row);
     return row;
   }
   const bool reads_anchor_point = BKE_paint_layers_reads_anchor_point(item);
@@ -589,6 +614,7 @@ StackRow paint_mask_item_row_build(const Material &material,
     /* A filter in the mask changes its coverage: no map to paint, no blend, no channels. Its look
      * already names the filter by the icon and glyph its Add entry uses. */
     paint_issue_slots_append(issues, owner_marker, item.marker, row);
+    paint_bake_stale_slot_append(material, item, row);
     return row;
   }
   row.mode_ptr = item_ptr;
@@ -607,6 +633,7 @@ StackRow paint_mask_item_row_build(const Material &material,
           "setting says");
     }
     paint_issue_slots_append(issues, owner_marker, item.marker, row);
+    paint_bake_stale_slot_append(material, item, row);
     return row;
   }
 
@@ -628,6 +655,7 @@ StackRow paint_mask_item_row_build(const Material &material,
   mask_section.identifier = "MASK";
   mask_section.name = IFACE_("Mask Content");
   row.content_sections.append(std::move(mask_section));
+  paint_bake_stale_slot_append(material, item, row);
   return row;
 }
 
@@ -1060,6 +1088,7 @@ void paint_stack_rows_append(const Material &material,
     }
 
     paint_issue_slots_append(issues, layer.marker, bUUID{}, row);
+    paint_bake_stale_slot_append(material, layer, row);
 
     const int row_ordinal = row.ordinal;
     /* The corrections are dense settings of their layer: rows attached to its content section,

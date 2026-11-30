@@ -3665,9 +3665,22 @@ int BKE_paint_layers_preview_size_get(const Material &ma, int final_size);
  */
 float BKE_paint_layers_source_edit_delay(const Material &consumer, const Material &source);
 
-/** Whether an Image Editor shows the composite of \a ma, as the editor last found at an update. */
+/** Whether an Image Editor shows the composite of \a ma, as the editor last found at an update.
+ * Also true when the user's Preview Cache Only (#MA_PAINT_PREVIEW_CACHE_ONLY) is set, since a
+ * cache-only material wants the same things the on-screen mark asks for. */
 bool BKE_paint_layers_preview_wanted(const Material &ma);
 void BKE_paint_layers_preview_wanted_set(Material &ma, bool wanted);
+
+/**
+ * The user's "Preview Cache Only" (#MA_PAINT_PREVIEW_CACHE_ONLY, saved with the file): Material
+ * rows show the maps rendered from their sources and never the sources' graphs live, the way an
+ * Always row always does. Not to be confused with a row's own bake mode, which this rides over:
+ * an Always row already shows its maps, and a Never row keeps its live graph -- the bit decides
+ * only for the rows left to the modes in between.
+ */
+bool BKE_paint_layers_preview_cache_only_get(const Material &ma);
+/** The setter of #BKE_paint_layers_preview_cache_only_get; the caller tags the depsgraph. */
+void BKE_paint_layers_preview_cache_only_set(Material &ma, bool cache_only);
 
 /** Print the state that decides whether the render of the Material row \a layer is due. */
 void BKE_paint_layers_material_row_log(const Material &ma,

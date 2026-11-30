@@ -2266,6 +2266,14 @@ class LAYER_MATERIAL_PT_channels(LayerMaterialButtonsPanel, Panel):
         layout.use_property_split = True
         layout.prop(owner, "paint_layers_image_size")
 
+        # Preview Cache Only: every Material row reads the maps rendered off its source, never the
+        # source's graph live -- the same answer an Always row's bake mode gives that row alone.
+        # The per-row mode still outranks it (a Never row keeps its live graph, having no maps),
+        # and how an edited row renders while it is edited is the Bake panel's Image Editor
+        # Preview settings below.
+        col = layout.column(heading="Material Rows")
+        col.prop(owner, "paint_layers_preview_cache_only", text="Preview Cache Only")
+
         # The baked CPU cache of a converted material's own graph, what its composite reads. The
         # one status line it gets: the mark is only ever set on a source-graph material, so the
         # property doubles as the mode check.

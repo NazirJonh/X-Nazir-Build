@@ -744,7 +744,13 @@ float BKE_paint_layers_source_edit_delay(const Material &consumer, const Materia
 
 bool BKE_paint_layers_preview_wanted(const Material &ma)
 {
-  return (ma.paint_layers_flag & MA_PAINT_LAYERS_PREVIEW_WANTED) != 0;
+  /* The user's Preview Cache Only asks for the same things the Image Editor's own mark asks for:
+   * an edited row renders (as a preview, whatever its size) instead of waiting for the marker to
+   * leave it, and a render is never the partial Normal-only one. The runtime mark itself is still
+   * the editor's answer -- a cache-only material the user never looks at does not arm renders by
+   * itself; see #material_bake_layered_rows_ensure and #paint_layers_source_cache_wanted. */
+  return (ma.paint_layers_flag & MA_PAINT_LAYERS_PREVIEW_WANTED) != 0 ||
+         BKE_paint_layers_preview_cache_only_get(ma);
 }
 
 void BKE_paint_layers_preview_wanted_set(Material &ma, const bool wanted)
@@ -754,6 +760,21 @@ void BKE_paint_layers_preview_wanted_set(Material &ma, const bool wanted)
   }
   else {
     ma.paint_layers_flag &= ~MA_PAINT_LAYERS_PREVIEW_WANTED;
+  }
+}
+
+bool BKE_paint_layers_preview_cache_only_get(const Material &ma)
+{
+  return (ma.paint_layers_preview_flag & MA_PAINT_PREVIEW_CACHE_ONLY) != 0;
+}
+
+void BKE_paint_layers_preview_cache_only_set(Material &ma, const bool cache_only)
+{
+  if (cache_only) {
+    ma.paint_layers_preview_flag |= MA_PAINT_PREVIEW_CACHE_ONLY;
+  }
+  else {
+    ma.paint_layers_preview_flag &= ~MA_PAINT_PREVIEW_CACHE_ONLY;
   }
 }
 

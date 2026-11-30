@@ -193,6 +193,14 @@ enum eMaterialPaintLayersGradientBake : int8_t {
 enum eMaterialPaintPreviewFlag : char {
   /** The preview renders after #Material::paint_layers_preview_delay, not right after an edit. */
   MA_PAINT_PREVIEW_DELAYED = 1 << 0,
+  /**
+   * The user's "Preview Cache Only": every Material row shows the maps rendered from its source
+   * and never the source's graph live, the way an Always row always does. Unlike the runtime
+   * #MA_PAINT_LAYERS_PREVIEW_WANTED (the Image Editor's "the composite is on screen" mark, a
+   * derived state the blend reader strips from a loaded file), this bit is a setting of the
+   * material and is saved with the file.
+   */
+  MA_PAINT_PREVIEW_CACHE_ONLY = 1 << 1,
 };
 
 /** #Material::paint_layers_preview_size: the preview's side; capped by the row's own size. */

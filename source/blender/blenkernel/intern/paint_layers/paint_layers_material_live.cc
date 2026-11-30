@@ -122,12 +122,24 @@ static bool material_channel_filtered(const Material &ma,
 
 /**
  * Whether the row's graph is shown in \a use: only the generated graph can evaluate the source's
- * shader nodes, and the Always mode asks for the render alone.
+ * shader nodes, and the Always mode asks for the render alone. The material's Preview Cache Only
+ * asks the same of every row that has (or is owed) maps; a Never row has no maps at all, so it
+ * keeps its live graph -- refusing it would leave the row showing nothing.
  */
-static bool source_group_allowed(const MaterialPaintLayer &row, const PaintLayerMaterialUse use)
+static bool source_group_allowed(const Material &ma,
+                                 const MaterialPaintLayer &row,
+                                 const PaintLayerMaterialUse use)
 {
-  return use == PaintLayerMaterialUse::Graph &&
-         BKE_paint_layers_bake_mode_get(row) != MA_PAINT_LAYER_BAKE_ALWAYS;
+  if (use != PaintLayerMaterialUse::Graph) {
+    return false;
+  }
+  const eMaterialPaintLayerBakeMode mode = eMaterialPaintLayerBakeMode(
+      BKE_paint_layers_bake_mode_get(row));
+  if (mode == MA_PAINT_LAYER_BAKE_ALWAYS) {
+    return false;
+  }
+  return mode == MA_PAINT_LAYER_BAKE_NEVER ||
+         !BKE_paint_layers_preview_cache_only_get(ma);
 }
 
 bool paint_layer_material_source_group_channel(const Material &ma,
@@ -216,7 +228,7 @@ PaintLayerMaterialSource paint_layer_material_channel_source(const Material &ma,
     default:
       break;
   }
-  if (source_group_allowed(row, use) &&
+  if (source_group_allowed(ma, row, use) &&
       paint_layer_material_source_group_channel(ma, row, channel))
   {
     out.kind = PaintLayerMaterialSourceKind::SourceGroup;
@@ -276,7 +288,8 @@ PaintLayerMaterialCoverage paint_layer_material_coverage_source(const Material &
     default:
       break;
   }
-  if (source_group_allowed(row, use) && paint_layer_material_source_group_channel(ma, row, alpha))
+  if (source_group_allowed(ma, row, use) &&
+      paint_layer_material_source_group_channel(ma, row, alpha))
   {
     out.kind = PaintLayerMaterialCoverageKind::SourceGroup;
     return out;

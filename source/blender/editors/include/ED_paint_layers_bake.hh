@@ -136,11 +136,25 @@ bool ED_paint_layers_stale_or_pending(const wmWindowManager &wm, const Material 
 
 /**
  * Whether \a ma has a paint-layer bake job in flight right now, through any of the `wmJob` types
- * that bake uses (the heavy bake, a "bake to images" job of the material, or the render of one of
- * its Material rows). The mesh map bake asks this before it starts: the two bakes hold a GPU
- * context each, so running them beside each other would race for it.
+ * the bake uses (#paint_layers_bake_jobs_in_flight: the heavy bake, a bake-to-images job of its
+ * own, or the render of one of its Material rows).
+ *
+ * The one question a second bake system of the same material asks in its poll -- the mesh map bake
+ * refuses to start while this answers true -- so the two never bind their GPU contexts beside each
+ * other. The defer is symmetric: the cache render defers to a running mesh map bake
+ * (#ED_paint_layers_bake_defer_for_mesh_map), and this refusal is the other direction.
  */
 bool ED_paint_layers_bake_jobs_in_flight(const wmWindowManager &wm, const Material &ma);
+
+/**
+ * The quiet time a due render of \a ma waits out while a mesh map bake of the same material is
+ * running: #paint_layers_bake_mesh_map_defer_seconds when one does, 0.0 when nothing defers. The
+ * two deferring places -- the debounce tick and the scene-update sweep
+ * (#paint_layers_bake_debounce_tick, #paint_layers_bake_jobs_ensure) -- ask this instead of
+ * repeating the job test, so the condition and its quiet time live in exactly one place and the
+ * two defers cannot drift apart.
+ */
+double ED_paint_layers_bake_defer_for_mesh_map(const wmWindowManager &wm, const Material &ma);
 
 /**
  * Resolve \a pending materials (by `ID::session_uid`) against \a bmain, appending the ones still
@@ -172,6 +186,15 @@ bool paint_layers_bake_debounce_should_replace_timer();
  * `wmJob` to start either; it never reaches this.
  */
 void paint_layers_bake_debounce_arm(Material &ma, double delay_seconds = 0.0);
+
+/**
+ * Whether \a session_uid sits in the debounce's pending map right now, waiting for its tick. A
+ * named read of the map the tick defers into: the mesh map defer
+ * (#ED_paint_layers_bake_defer_for_mesh_map) relies on the re-armed entry -- the render it put
+ * off must come back once the bake is over -- and the pending map itself is file-local. Exists
+ * for tests; production reads the map directly, in the one file where it lives.
+ */
+bool paint_layers_bake_debounce_pending_contains(uint32_t session_uid);
 
 /**
  * Whether an already-#MA_PAINT_LAYERS_BAKE_SCHEDULED material should have that mark cleared now,

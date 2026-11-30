@@ -137,6 +137,12 @@ uintptr_t paint_layers_bake_hold_timer_uuid()
 /** The quiet time after the last edit of a burst before its renders are started. */
 constexpr double paint_layers_bake_debounce_seconds = 0.3;
 
+/** The re-arm a due render waits out while a mesh map bake of the same material is running.
+ * Both jobs bind a GPU context of their own (#bake_requests_render leaves the context to the
+ * engine, the mesh map bake rasterizes and composites atlases beside it), so the cache render
+ * defers to the bake instead of racing it for the draw lock. */
+constexpr double paint_layers_bake_mesh_map_defer_seconds = 0.5;
+
 bool paint_layers_bake_job_test_excluding(const wmWindowManager &wm,
                                           const void *owner,
                                           const int job_type,
@@ -414,10 +420,12 @@ static bool paint_layers_source_cache_is_active_material(const wmWindow &win, co
 }
 
 /** The agreed auto-bake policy: looked at now, or not baked until asked. */
+/** The agreed auto-bake policy: looked at now, or not baked until asked. #BKE_paint_layers_
+ * preview_wanted folds the user's Preview Cache Only in, so a cache-only material re-bakes its
+ * source-graph cache under the same policy a looked-at one does. */
 static bool paint_layers_source_cache_wanted(const wmWindow &win, const Material &ma)
 {
-  return (ma.paint_layers_flag & MA_PAINT_LAYERS_PREVIEW_WANTED) != 0 ||
-         paint_layers_source_cache_is_active_material(win, ma);
+  return BKE_paint_layers_preview_wanted(ma) || paint_layers_source_cache_is_active_material(win, ma);
 }
 
 /** \} */
@@ -458,18 +466,19 @@ double paint_layers_bake_debounce_tick(uintptr_t /*uuid*/, void * /*user_data*/)
   Vector<Material *> found;
   paint_layers_bake_debounce_resolve(bmain, pending_uids, found);
   for (Material *ma : found) {
+    /* A mesh map bake of the same material is on the GPU right now: nothing is started next to
+     * it, and the material keeps its place in the pending map at a later time, so this tick
+     * comes back for it once the bake is over (see #paint_layers_bake_jobs_ensure for the same
+     * defer in the scene-update sweep). */
+    const double mesh_map_defer = ED_paint_layers_bake_defer_for_mesh_map(wm, *ma);
+    if (mesh_map_defer > 0.0) {
+      pending.add_overwrite(ma->id.session_uid, now + mesh_map_defer);
+      next_wait = (next_wait < 0.0) ? mesh_map_defer : std::min(next_wait, mesh_map_defer);
+      continue;
+    }
     /* A material deleted while waiting is simply absent from \a found. The same calls a scene
      * update makes (#paint_layers_bake_jobs_ensure), now for the material that waited. */
     material_bake_layered_rows_ensure(bmain, *ma);
-    /* A mesh map bake of this material holds a GPU context of its own: defer, do not drop. The
-     * material stays scheduled and the timer looks again, so the bake lands when that run is over
-     * instead of being silently cancelled. */
-    if (WM_jobs_test(&wm, ma, WM_JOB_TYPE_MESH_MAP_BAKE)) {
-      BKE_paint_layers_bake_scheduled_set(*ma, true);
-      pending.add_overwrite(ma->id.session_uid, now + 0.5);
-      next_wait = (next_wait < 0.0) ? 0.5 : std::min(next_wait, 0.5);
-      continue;
-    }
     paint_layers_bake_job_start(wm, win, bmain, *ma);
     if (win != nullptr && paint_layers_source_cache_wanted(*win, *ma) &&
         BKE_paint_layers_source_cache_bake_due(*ma, /*manual=*/false))
@@ -832,6 +841,14 @@ bool ED_paint_layers_bake_jobs_in_flight(const wmWindowManager &wm, const Materi
   return paint_layers_bake_jobs_in_flight(wm, ma);
 }
 
+double ED_paint_layers_bake_defer_for_mesh_map(const wmWindowManager &wm, const Material &ma)
+{
+  if (!WM_jobs_test(&wm, &ma, WM_JOB_TYPE_MESH_MAP_BAKE)) {
+    return 0.0;
+  }
+  return paint_layers_bake_mesh_map_defer_seconds;
+}
+
 /**
  * Register the GPU owned-effect and mask-effect providers of the Combined preview with BKE, once.
  * Everything that computes an effect on the main thread asks them before the CPU path: the sync
@@ -1029,6 +1046,15 @@ void paint_layers_bake_jobs_ensure(wmWindowManager &wm, wmWindow *win, Main &bma
     if (paint_layers_bake_debounce_pending().contains(ma.id.session_uid)) {
       continue;
     }
+    /* A mesh map bake of the same material is on the GPU: the renders below defer to it the way
+     * the tick does. The re-armed debounce is what brings the material back once the bake is over
+     * -- without it, nothing pending and no job running would leave the sweep with no reason to
+     * ever come back for the renders it just skipped. */
+    const double mesh_map_defer = ED_paint_layers_bake_defer_for_mesh_map(wm, ma);
+    if (mesh_map_defer > 0.0) {
+      paint_layers_bake_debounce_arm(ma, mesh_map_defer);
+      continue;
+    }
     /* The rows that read another material are rendered from that material, a job of their own per
      * row and independent of the heavy planner's one job per layered material. */
     material_bake_layered_rows_ensure(bmain, ma);
@@ -1119,6 +1145,11 @@ bool paint_layers_bake_debounce_should_replace_timer()
    * fire on schedule -- otherwise a continuous drag (a slider held for two seconds) would still
    * start a bake every 0.3s instead of once after the drag ends. */
   return BLI_timer_is_registered(paint_layers_bake_debounce_timer_uuid());
+}
+
+bool paint_layers_bake_debounce_pending_contains(const uint32_t session_uid)
+{
+  return paint_layers_bake_debounce_pending().contains(session_uid);
 }
 
 void paint_layers_bake_debounce_arm(Material &ma, const double delay_seconds)

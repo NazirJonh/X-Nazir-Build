@@ -1371,6 +1371,35 @@ TEST_F(PaintLayersMaterialBakeTest, only_the_normal_is_rendered_until_something_
   EXPECT_FALSE(BKE_paint_layers_material_row_stale(*ma, *row));
 }
 
+TEST_F(PaintLayersMaterialBakeTest, preview_cache_only_reads_the_maps_like_an_editor_open_would)
+{
+  bump_normal_link(*source);
+  MaterialPaintLayer *row = add_material_row(*source, MA_PAINT_LAYER_BAKE_AUTO);
+  ASSERT_NE(row, nullptr);
+
+  /* A plain value is shown live while nothing reads its map. */
+  EXPECT_FALSE(BKE_paint_layers_material_channel_render_wanted(
+      *ma, *row, PAINT_MATERIAL_CHANNEL_BASE_COLOR));
+
+  /* Preview Cache Only is the user's own on-screen mark: what the Image Editor's presence asks
+   * for, the user's bit asks for too, and the editor's own mark clearing does not lift it. */
+  EXPECT_FALSE(BKE_paint_layers_preview_wanted(*ma));
+  BKE_paint_layers_preview_cache_only_set(*ma, true);
+  EXPECT_TRUE(BKE_paint_layers_preview_wanted(*ma));
+  EXPECT_TRUE(BKE_paint_layers_material_channel_render_wanted(
+      *ma, *row, PAINT_MATERIAL_CHANNEL_BASE_COLOR))
+      << "a cache-only material is served from the maps, so every channel they need is rendered";
+
+  BKE_paint_layers_preview_wanted_set(*ma, false);
+  EXPECT_TRUE(BKE_paint_layers_preview_wanted(*ma))
+      << "the user's bit rides over the editor's runtime mark";
+
+  BKE_paint_layers_preview_cache_only_set(*ma, false);
+  EXPECT_FALSE(BKE_paint_layers_preview_wanted(*ma));
+  EXPECT_FALSE(BKE_paint_layers_material_channel_render_wanted(
+      *ma, *row, PAINT_MATERIAL_CHANNEL_BASE_COLOR));
+}
+
 TEST_F(PaintLayersMaterialBakeTest, the_edited_row_waits_for_a_map_only_the_render_can_show)
 {
   MaterialPaintLayer *row = add_material_row(*source, MA_PAINT_LAYER_BAKE_AUTO);

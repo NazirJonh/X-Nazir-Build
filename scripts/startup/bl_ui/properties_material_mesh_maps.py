@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""The Mesh Maps panel of the Layer Material tab: the bake-all buttons, the per-map rows and
-the shared bake settings.
+"""The Mesh Maps panel of the Layer Material tab: the bake-all buttons, the per-map baker rows and
+the shared bake settings, with the presets of the settings.
 
 Split out of `properties_material.py`, which keeps the rest of the Layer Material tab. This module
 registers its panel through `classes` and is listed in `bl_ui/__init__.py` after
@@ -12,14 +12,9 @@ that module so neither file imports the other."""
 
 import bpy
 
-from bpy.types import Panel
+from bpy.types import Menu, Panel
+from bl_ui.utils import PresetPanel
 
-from bl_operators.material_mesh_maps import (
-    OBJECT_OT_mesh_map_cage_preview,
-    mesh_map_objects_for_material,
-    mesh_map_summary_status,
-    mesh_map_type_items,
-)
 from bl_ui.properties_material_paint_layers import LayerMaterialButtonsPanel
 
 
@@ -46,6 +41,40 @@ def mesh_map_status_ui(status):
     return _MESH_MAP_STATUS.get(status, _MESH_MAP_STATUS_FALLBACK)
 
 
+def _mesh_map_format_duration(seconds):
+    """A compact m:ss (or h:mm:ss) duration for the bake progress line."""
+    total = int(seconds)
+    if total >= 3600:
+        return "{:d}:{:02d}:{:02d}".format(total // 3600, (total // 60) % 60, total % 60)
+    return "{:d}:{:02d}".format(total // 60, total % 60)
+
+
+class MATERIAL_PT_mesh_map_settings_presets(PresetPanel, Panel):
+    """Presets of the mesh map bake settings (resolution, samples, margin, ...)."""
+
+    bl_label = "Mesh Map Settings Presets"
+    preset_subdir = "material_paint_layers/mesh_map_settings"
+    preset_operator = "script.execute_preset"
+    preset_add_operator = "material.mesh_map_preset_add"
+
+
+class MATERIAL_MT_mesh_map_include_menu(Menu):
+    """Bulk include state of the map types the bake-all buttons cover."""
+
+    bl_label = "Bake All Includes"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator(
+            "material.mesh_map_include_set", text="Enable All", icon='CHECKBOX_HLT').action = 'ALL'
+        layout.operator(
+            "material.mesh_map_include_set", text="Only Used by Layers",
+            icon='SOLO_ON').action = 'USED'
+        layout.operator(
+            "material.mesh_map_include_set", text="Disable All",
+            icon='CHECKBOX_DEHLT').action = 'NONE'
+
+
 class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
     """Mesh map atlases of the stack's owner material and the active object's bake state.
 
@@ -70,26 +99,52 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
             ob.type == 'MESH' and ob.data is not None
         )
 
-    def _draw_actions(self, layout):
+    def _draw_actions(self, layout, mat, baking_types):
+        any_baking = bool(baking_types)
+
         actions = layout.row(align=True)
         # The bakes are background wmJobs; a plain button would run the synchronous exec path and
         # block the UI. Clear is cheap and runs inline.
         actions.operator_context = 'INVOKE_DEFAULT'
-        bake_all = actions.operator(
-            "object.mesh_map_bake_all", text="Bake All Maps", icon='RENDER_STILL')
-        bake_all.types = set()
-        bake_all.object_scope = 'ACTIVE'
-        bake_all.material_index = 0
-        bake_all_objects = actions.operator(
-            "object.mesh_map_bake_all", text="Bake All Objects")
-        bake_all_objects.types = set()
-        bake_all_objects.object_scope = 'ALL'
-        bake_all_objects.material_index = 0
-        actions.operator_context = 'EXEC_DEFAULT'
-        actions.operator("object.mesh_map_clear", text="Clear").types = set()
+        actions.operator("object.mesh_map_bake_maps", text="Bake All Maps", icon='RENDER_STILL')
+        actions.operator("object.mesh_map_bake_objects", text="Bake All Objects")
+
+        second = layout.row(align=True)
+        second.operator_context = 'INVOKE_DEFAULT'
+        second.operator("object.mesh_map_bake_stale", text="Bake Stale", icon='FILE_REFRESH')
+        second.operator(
+            "object.mesh_map_bake_selected_faces",
+            text="Bake Selected Faces",
+            icon='FACESEL',
+        )
+        second.operator("object.mesh_map_bake_island", text="Bake Island", icon='SNAP_FACE')
+        if any_baking:
+            # The kill rolls back the pair in flight; finished pairs keep their result.
+            second.operator(
+                "object.mesh_map_bake_cancel", text="Cancel Bake", icon='CANCEL', depress=True)
+        second.operator_context = 'EXEC_DEFAULT'
+        second.operator("object.mesh_map_clear", text="Clear").types = set()
+        second.menu("MATERIAL_MT_mesh_map_include_menu", text="", icon='FILTER')
+
+        if any_baking:
+            names = ", ".join(sorted(baking_types))
+            progress_line = "Baking {}...".format(names if names else "maps")
+            # The job counts its own pairs, elapsed and ETA: the read-only mesh_map_bake_*
+            # properties answer the running bake whoever started it, the wrapper operators or a
+            # direct call of the C++ one. No record of a running bake keeps the short line.
+            if mat.mesh_map_bake_running:
+                progress_line = "Baking {}: {:d}/{:d} · elapsed {} · ETA {}".format(
+                    names if names else "maps",
+                    mat.mesh_map_bake_done,
+                    mat.mesh_map_bake_total,
+                    _mesh_map_format_duration(mat.mesh_map_bake_elapsed),
+                    _mesh_map_format_duration(max(mat.mesh_map_bake_eta, 0.0)),
+                )
+            layout.label(text=progress_line, icon='FILE_REFRESH')
 
     def _draw_settings(self, layout, mat):
         header, settings_layout = layout.panel("mesh_map_settings", default_closed=True)
+        MATERIAL_PT_mesh_map_settings_presets.draw_panel_header(header)
         header.label(text="Settings")
         if settings_layout:
             settings = mat.mesh_map_settings
@@ -120,6 +175,7 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
             quality.prop(settings, "use_global_ao", text="Global AO (AO Only)")
 
     def _draw_high_poly(self, layout, context, ob, mat):
+        from bl_operators.material_mesh_maps import OBJECT_OT_mesh_map_cage_preview
         source = next((item for item in ob.mesh_map_sources if item.material == mat), None)
         hp_header, hp = layout.panel("mesh_map_highpoly", default_closed=True)
         hp_header.label(text="High-poly Source")
@@ -162,7 +218,7 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
                     icon='LINKED',
                 )
 
-    def _draw_map_row(self, layout, mat, map_type, type_label, states):
+    def _draw_map_row(self, layout, mat, map_type, type_label, states, included):
         """One expandable baker per map type: a header with the primary's status and a quick bake
         over every copy, then one sub-row per atlas copy with its own bake and overrides."""
         primary_state = states.get((map_type, 0))
@@ -171,12 +227,18 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
 
         baker_header, baker = layout.panel(
             "mesh_map_baker_" + map_type.lower(), default_closed=(status == 'NONE'))
+        baker_header.operator(
+            "material.mesh_map_include_toggle", text="",
+            icon='CHECKBOX_HLT' if map_type in included else 'CHECKBOX_DEHLT',
+            emboss=False).type = map_type
         baker_header.label(text=type_label)
         baker_header.label(text=status_label, icon=status_icon)
         baker_header.operator_context = 'INVOKE_DEFAULT'
         bake = baker_header.operator("object.mesh_map_bake", text="", icon='RENDER_STILL')
         bake.type = map_type
         bake.material_index = 0
+        baker_header.operator(
+            "object.mesh_map_image_open", text="", icon='IMAGE_ZOOM').type = map_type
         baker_header.operator_context = 'EXEC_DEFAULT'
 
         if not baker:
@@ -250,6 +312,11 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
                 add_layer.type = map_type
                 add_layer.slot_uid = type_slot.uid
 
+                # The last failure travels with the state, so the row can show it where the bake
+                # happened instead of only the job's report.
+                if slot_status == 'ERROR' and slot_state is not None and slot_state.error:
+                    slot_body.label(text=slot_state.error, icon='ERROR')
+
         add_copy = baker.operator(
             "material.mesh_map_slot_new", text="Add Copy", icon='ADD')
         add_copy.type = map_type
@@ -276,6 +343,10 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
         clear_one.types = {map_type}
 
     def _draw_objects(self, layout, mat):
+        from bl_operators.material_mesh_maps import (
+            mesh_map_objects_for_material,
+            mesh_map_summary_status,
+        )
         objects = mesh_map_objects_for_material(mat)
         if len(objects) > 1:
             box = layout.box()
@@ -294,6 +365,13 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
                     line.label(text="no active UV", icon='ERROR')
 
     def draw(self, context):
+        # Imported here: bl_operators.material_mesh_maps pulls in bl_ui (through the presets), so a
+        # module-level import would make bl_ui and bl_operators import each other at startup.
+        from bl_operators.material_mesh_maps import (
+            mesh_map_baking_types,
+            mesh_map_included_for_bake,
+            mesh_map_type_items,
+        )
         layout = self.layout
         layout.use_property_split = True
         mat = self._owner_material(context)
@@ -303,17 +381,17 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
         if ob.data.uv_layers.active is None:
             layout.label(text="The object has no UV map", icon='ERROR')
 
-        self._draw_actions(layout)
+        included = mesh_map_included_for_bake(mat)
+        baking_types = mesh_map_baking_types(mat)
+
+        self._draw_actions(layout, mat, baking_types)
         self._draw_settings(layout, mat)
         self._draw_high_poly(layout, context, ob, mat)
 
         states = {(state.type, state.slot_uid): state
                   for state in ob.mesh_map_states if state.material == mat}
         for map_type, type_label, _description in mesh_map_type_items(mat):
-            self._draw_map_row(layout, mat, map_type, type_label, states)
-
-        if any(state.status == 'BAKING' for state in states.values()):
-            layout.label(text="Baking...", icon='FILE_REFRESH')
+            self._draw_map_row(layout, mat, map_type, type_label, states, included)
 
         self._draw_objects(layout, mat)
 
@@ -323,4 +401,6 @@ class LAYER_MATERIAL_PT_mesh_maps(LayerMaterialButtonsPanel, Panel):
 # Registered by `bl_ui/__init__.py` through `_modules`, like every other startup UI module.
 classes = (
     LAYER_MATERIAL_PT_mesh_maps,
+    MATERIAL_PT_mesh_map_settings_presets,
+    MATERIAL_MT_mesh_map_include_menu,
 )

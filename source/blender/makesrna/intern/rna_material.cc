@@ -2679,6 +2679,19 @@ static void rna_Material_paint_layers_gradient_bake_update(Main *bmain,
   rna_Material_update(bmain, scene, ptr);
 }
 
+static void rna_Material_paint_layers_preview_cache_only_update(Main * /*bmain*/,
+                                                                Scene * /*scene*/,
+                                                                PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  /* What a Material row shows flipped -- the source's graph live or the maps rendered from it --
+   * and that answer is part of the tree's topology, so the tree is rebuilt. The tag also lands in
+   * #material_changed, which arms the debounce: a cache-only material switched on with maps still
+   * owed renders them once the edit pauses, and one switched off is laid live again. */
+  BKE_paint_layers_tag_edited(*ma);
+  WM_main_add_notifier(NC_MATERIAL | ND_SHADING, ma);
+}
+
 static bool rna_Material_smart_asset_instance_get(PointerRNA *ptr)
 {
   return BKE_paint_layers_asset_instances_any(*id_cast<Material *>(ptr->owner_id));
@@ -11254,6 +11267,20 @@ void RNA_def_material(BlenderRNA *brna)
       "Editor's composite right after each edit. Off: wait for the chosen delay after the last "
       "edit. Leaving the layer renders the maps at their own size either way");
   RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_Material_update");
+
+  prop = RNA_def_property(srna, "paint_layers_preview_cache_only", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "paint_layers_preview_flag", MA_PAINT_PREVIEW_CACHE_ONLY);
+  RNA_def_property_ui_text(
+      prop,
+      "Preview Cache Only",
+      "Show every Material layer from the maps rendered off its source, never the source's graph "
+      "live, the way an Always layer always does: turning it on re-renders what is owed and "
+      "rebuilds the material from the caches. Layers with a Never bake mode keep their live "
+      "graph, having no maps to show");
+  RNA_def_property_update(prop,
+                          NC_MATERIAL | ND_SHADING,
+                          "rna_Material_paint_layers_preview_cache_only_update");
 
   prop = RNA_def_property(srna, "paint_layers_preview_delay", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "paint_layers_preview_delay");

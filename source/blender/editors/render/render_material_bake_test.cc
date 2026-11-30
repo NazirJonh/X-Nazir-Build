@@ -376,6 +376,25 @@ TEST_F(MaterialBakeTest, a_mark_settles_only_once_nothing_is_left_running)
   EXPECT_FALSE(paint_layers_bake_job_is_excluded(&owner, job_type, nullptr, 0));
 }
 
+TEST_F(MaterialBakeTest, the_mesh_map_defer_keeps_the_render_owed_and_coming_back)
+{
+  paint_layers_bake_debounce_reset();
+  EXPECT_FALSE(paint_layers_bake_debounce_pending_contains(material->id.session_uid));
+
+  /* The defer the tick and the scene sweep make while a mesh map bake of the same material runs
+   * is this arm at the defer delay: the render stays owed (the scheduled mark, which a settle
+   * keeps while the entry waits), and the tick comes back for it (the pending entry), so a bake
+   * ending is followed by the renders it deferred. */
+  paint_layers_bake_debounce_arm(*material, 0.5);
+  EXPECT_TRUE(BKE_paint_layers_bake_scheduled_get(*material));
+  EXPECT_TRUE(paint_layers_bake_debounce_pending_contains(material->id.session_uid))
+      << "a deferred render must keep its place in the debounce, or nothing would return for it";
+
+  paint_layers_bake_debounce_reset();
+  EXPECT_FALSE(paint_layers_bake_debounce_pending_contains(material->id.session_uid));
+  BKE_paint_layers_bake_scheduled_set(*material, false);
+}
+
 TEST_F(MaterialBakeTest, gradient_preview_throttle_has_a_trailing_edge)
 {
   using namespace blender::ed::material_combined;

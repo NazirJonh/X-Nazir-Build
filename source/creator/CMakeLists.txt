@@ -571,6 +571,12 @@ install(
   DIRECTORY ${CMAKE_SOURCE_DIR}/release/datafiles/colormanagement
   DESTINATION ${TARGETDIR_VER}/datafiles
 )
+
+# Paint layer export templates.
+install(
+  DIRECTORY ${CMAKE_SOURCE_DIR}/release/datafiles/paint_layers
+  DESTINATION ${TARGETDIR_VER}/datafiles
+)
 if(WIN32)
   if(EXISTS ${LIBDIR}/osl/lib/python${PYTHON_VERSION}/site-packages/oslquery) # 4.4+
     install(

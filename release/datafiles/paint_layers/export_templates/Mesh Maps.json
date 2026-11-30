@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "name": "Mesh Maps",
+  "channel_outputs": {
+    "enabled": false,
+    "pattern": "$material_$channel",
+    "channel_case": "LOWER",
+    "file_type": "PNG",
+    "file_bits": 8,
+    "overrides": {}
+  },
+  "outputs": [
+    {
+      "enabled": true,
+      "name_pattern": "$mesh/$material_ambient_occlusion(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "GRAY",
+      "slots": {
+        "gray": "MESH:AO"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh/$material_curvature(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "GRAY",
+      "slots": {
+        "gray": "MESH:Curvature"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh/$material_thickness(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "GRAY",
+      "slots": {
+        "gray": "MESH:Thickness"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh/$material_world_space_normals(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 16,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "MESH:World Space Normal"
+      }
+    }
+  ]
+}

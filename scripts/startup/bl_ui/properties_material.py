@@ -2387,6 +2387,50 @@ class LAYER_MATERIAL_PT_user_settings(LayerMaterialButtonsPanel, Panel):
         layout.prop(context.preferences.experimental, "show_paint_layer_internal_maps")
 
 
+class LAYER_MATERIAL_PT_export(LayerMaterialButtonsPanel, Panel):
+    """The final-texture export: the engine preset, the folder, and the run.
+
+    The preset (an export template) says which channels are packed into which files and under
+    what names; the format and depth below force over every file's own when they are not
+    "Based on Template". The export composites the same pixels the Image Editor shows, so an
+    out-of-date stack is refused rather than written half-updated.
+    """
+
+    bl_idname = "LAYER_MATERIAL_PT_export"
+    bl_label = "Export"
+    bl_parent_id = "LAYER_MATERIAL_PT_channels"
+
+    @classmethod
+    def poll(cls, context):
+        return cls._owner_material(context) is not None
+
+    def draw(self, context):
+        owner = self._owner_material(context)
+        if owner is None:
+            return
+        export = owner.paint_layers_export
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        layout.prop(export, "template", text="Preset")
+        layout.prop(export, "filepath", text="Folder")
+
+        col = layout.column(align=True, heading="Override")
+        col.prop(export, "file_type", text="Format")
+        col.prop(export, "bit_depth", text="Depth")
+
+        col = layout.column()
+        col.context_pointer_set("material", owner)
+        col.enabled = not owner.paint_layers_is_stale
+        col.scale_y = 1.4
+        col.operator("material.paint_layers_export", icon='EXPORT', text="Export Textures")
+        if owner.paint_layers_is_stale:
+            row = layout.row(align=True)
+            row.label(text="Updating...", icon='TIME')
+            row.operator("material.paint_layers_bake_now", text="Update Now", icon='FILE_REFRESH')
+
+
 class LAYER_MATERIAL_PT_active_channel(LayerMaterialButtonsPanel, Panel):
     """The owner material's global paint channel set: which channels the stack works with.
 
@@ -2598,6 +2642,7 @@ classes = (
     LAYER_MATERIAL_PT_advanced,
     LAYER_MATERIAL_PT_normal_height,
     LAYER_MATERIAL_PT_user_settings,
+    LAYER_MATERIAL_PT_export,
     LAYER_MATERIAL_PT_active_channel,
     LAYER_MATERIAL_PT_output_texture,
     LAYER_MATERIAL_PT_object_mask,

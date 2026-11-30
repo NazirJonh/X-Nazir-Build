@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "name": "Roblox (SurfaceAppearance)",
+  "channel_outputs": {
+    "enabled": false,
+    "pattern": "$material_$channel",
+    "channel_case": "LOWER",
+    "file_type": "PNG",
+    "file_bits": 8,
+    "overrides": {}
+  },
+  "outputs": [
+    {
+      "enabled": true,
+      "name_pattern": "$material_ColorMap",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "RGB_A",
+      "slots": {
+        "rgb": "Base Color",
+        "a": "Alpha"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$material_NormalMap",
+      "file_type": "PNG",
+      "file_bits": 16,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "CONV:NormalOpenGL"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$material_RoughnessMap",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "GRAY",
+      "slots": {
+        "gray": "Roughness"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$material_MetalnessMap",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "GRAY",
+      "slots": {
+        "gray": "Metallic"
+      }
+    }
+  ]
+}

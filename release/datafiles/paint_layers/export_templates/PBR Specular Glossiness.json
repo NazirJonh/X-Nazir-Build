@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "name": "PBR Specular Glossiness",
+  "channel_outputs": {
+    "enabled": false,
+    "pattern": "$material_$channel",
+    "channel_case": "LOWER",
+    "file_type": "PNG",
+    "file_bits": 8,
+    "overrides": {}
+  },
+  "outputs": [
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_Diffuse(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "CONV:Diffuse"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_Specular(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "CONV:Specular"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_Glossiness(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "GRAY",
+      "slots": {
+        "gray": "CONV:Glossiness"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_Normal(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 16,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "CONV:NormalOpenGL"
+      }
+    }
+  ]
+}

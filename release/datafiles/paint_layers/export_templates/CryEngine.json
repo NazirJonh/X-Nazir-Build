@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "name": "CryEngine",
+  "channel_outputs": {
+    "enabled": false,
+    "pattern": "$material_$channel",
+    "channel_case": "LOWER",
+    "file_type": "PNG",
+    "file_bits": 8,
+    "overrides": {}
+  },
+  "outputs": [
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_diff(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "CONV:Diffuse"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_spec(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "CONV:Specular"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_ddna(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 16,
+      "slot_mode": "RGB_A",
+      "slots": {
+        "rgb": "CONV:NormalDirectX",
+        "a": "CONV:Glossiness"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_displ(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 16,
+      "slot_mode": "GRAY",
+      "slots": {
+        "gray": "Height"
+      }
+    }
+  ]
+}

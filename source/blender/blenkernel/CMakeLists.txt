@@ -293,6 +293,9 @@ set(SRC
   intern/paint_layers/paint_layers_content_pack.cc
   intern/paint_layers/paint_layers_content_pack.hh
   intern/paint_layers/paint_layers_content_image.cc
+  intern/paint_layers/paint_layers_export.cc
+  intern/paint_layers/paint_layers_export_template.cc
+  intern/paint_layers/paint_layers_export_intern.hh
   intern/paint_layers/paint_layers_blend_tier.cc
   intern/paint_layers/paint_layers_kind.cc
   intern/paint_layers/paint_layers_kind_dynamic.cc
@@ -632,6 +635,7 @@ set(SRC
   BKE_paint_layers_composite.hh
   BKE_paint_layers_curve_patch_object.hh
   BKE_paint_layers_edit.hh
+  BKE_paint_layers_export.hh
   BKE_paint_layers_generate.hh
   BKE_paint_layers_generator.hh
   BKE_paint_layers_generator_registry.hh
@@ -991,6 +995,7 @@ if(WITH_GTESTS)
     intern/paint_layers/tests/paint_layers_material_bake_test.cc
     intern/paint_layers/tests/paint_layers_material_source_test.cc
     intern/paint_layers/tests/paint_layers_filter_kinds_test.cc
+    intern/paint_layers/tests/paint_layers_export_test.cc
     intern/paint_layers/tests/paint_layers_object_mask_test.cc
     intern/paint_layers/tests/paint_layers_projection_test.cc
     intern/paint_layers/tests/paint_layers_refactor_test.cc

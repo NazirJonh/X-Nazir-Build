@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "PBR Metallic Roughness",
+  "channel_outputs": {
+    "enabled": true,
+    "pattern": "$mesh_$material_$channel(.$udim)",
+    "channel_case": "AS_IS",
+    "file_type": "PNG",
+    "file_bits": 8,
+    "overrides": {
+      "Base Color": {
+        "pattern": "$mesh_$material_BaseColor(.$udim)"
+      },
+      "Emission": {
+        "pattern": "$mesh_$material_Emissive(.$udim)"
+      },
+      "Normal": {
+        "source": "CONV:NormalOpenGL",
+        "file_bits": 16
+      },
+      "Height": {
+        "file_bits": 16
+      }
+    }
+  },
+  "outputs": []
+}

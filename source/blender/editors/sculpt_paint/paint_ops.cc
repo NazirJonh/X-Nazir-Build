@@ -90,6 +90,7 @@
 #include "ED_image.hh"
 #include "ED_paint.hh"
 #include "ED_paint_layers_bake.hh"
+#include "ED_paint_layers_export.hh"
 #include "ED_screen.hh"
 #include "ED_sculpt.hh"
 #include "ED_undo.hh"
@@ -3817,6 +3818,8 @@ void ED_operatortypes_paint()
   /* Paint layers bake: start the pending renders now, and clean up after memfile undo. */
   WM_operatortype_append(ed::material_bake::MATERIAL_OT_paint_layers_bake_now);
   WM_operatortype_append(ed::material_bake::MATERIAL_OT_paint_layer_use_row_result);
+  /* Paint layers export: write the engine files the material's export template describes. */
+  WM_operatortype_append(ed::material_bake::MATERIAL_OT_paint_layers_export);
   WM_operatortype_append(ed::material_bake::MATERIAL_OT_paint_layer_source_update_now);
   /* The compact source controls the Outliner's Material correction rows carry. */
   WM_operatortype_append(ed::material_bake::MATERIAL_OT_paint_layer_source_scope_toggle);

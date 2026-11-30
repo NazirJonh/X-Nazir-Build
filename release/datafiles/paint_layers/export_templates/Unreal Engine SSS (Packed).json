@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "name": "Unreal Engine SSS (Packed)",
+  "channel_outputs": {
+    "enabled": false,
+    "pattern": "$mesh_$material_$channel",
+    "channel_case": "LOWER",
+    "file_type": "PNG",
+    "file_bits": 8,
+    "overrides": {}
+  },
+  "outputs": [
+    {
+      "enabled": true,
+      "name_pattern": "$mesh/T_$material_BC(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "Base Color"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh/T_$material_N(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 16,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "CONV:NormalDirectX"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh/T_$material_ORMS(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "R_G_B_A",
+      "slots": {
+        "r": "AO",
+        "g": "Roughness",
+        "b": "Metallic",
+        "a": "Subsurface"
+      }
+    }
+  ]
+}

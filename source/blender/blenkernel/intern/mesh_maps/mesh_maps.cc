@@ -48,8 +48,9 @@
 namespace blender {
 
 /* The appended tail of #MaterialMeshMapSettings and the end of #Material are one layout
- * contract: the settings grow by appending, and the Object ID colour list ends #Material on the
- * pointer boundary. The asserts fail to compile the day the pads drift. */
+ * contract: the settings grow by appending, the Object ID colour list follows, and the export
+ * settings close #Material on the pointer boundary. The asserts fail to compile the day the pads
+ * drift. */
 static_assert(sizeof(MaterialMeshMapSettings) == 36,
               "MaterialMeshMapSettings DNA layout changed");
 static_assert(offsetof(MaterialMeshMapSettings, cpu_rays) == 24,
@@ -63,8 +64,13 @@ static_assert(offsetof(Material, mesh_map_settings) % 8 == 0,
 static_assert(offsetof(Material, mesh_map_id_colors) % 8 == 0,
               "Material mesh_map_id_colors must stay pointer-aligned");
 static_assert(offsetof(Material, mesh_map_id_colors) + sizeof(ListBaseT<MaterialMeshMapIdColor>) ==
+                  offsetof(Material, paint_layers_export),
+              "Material's export settings must follow its explicit colour list");
+static_assert(offsetof(Material, paint_layers_export) % 8 == 0,
+              "Material paint_layers_export must stay pointer-aligned");
+static_assert(offsetof(Material, paint_layers_export) + sizeof(MaterialPaintExport) ==
                   sizeof(Material),
-              "Material must end on its explicit colour list without compiler padding");
+              "Material must end on its export settings without compiler padding");
 
 bool BKE_mesh_maps_pair_renders(const Material &ma, const int8_t type)
 {

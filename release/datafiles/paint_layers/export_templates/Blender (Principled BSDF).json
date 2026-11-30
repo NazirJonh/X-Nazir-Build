@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "name": "Blender (Principled BSDF)",
+  "channel_outputs": {
+    "enabled": true,
+    "pattern": "$mesh_$material_$channel(.$udim)",
+    "channel_case": "AS_IS",
+    "file_type": "PNG",
+    "file_bits": 8,
+    "overrides": {
+      "Normal": {
+        "file_bits": 16
+      },
+      "Height": {
+        "file_bits": 16
+      }
+    }
+  },
+  "outputs": []
+}

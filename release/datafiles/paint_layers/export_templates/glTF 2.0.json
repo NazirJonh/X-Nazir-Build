@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "name": "glTF 2.0",
+  "channel_outputs": {
+    "enabled": false,
+    "pattern": "$material_$channel",
+    "channel_case": "LOWER",
+    "file_type": "PNG",
+    "file_bits": 8,
+    "overrides": {}
+  },
+  "outputs": [
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_BaseColor(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "Base Color"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_OcclusionRoughnessMetallic(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "R_G_B",
+      "slots": {
+        "r": "AO",
+        "g": "Roughness",
+        "b": "Metallic"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_Normal(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 16,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "CONV:NormalOpenGL"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_Emissive(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "Emission"
+      }
+    }
+  ]
+}

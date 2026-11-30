@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "name": "Unity URP (Metallic)",
+  "channel_outputs": {
+    "enabled": false,
+    "pattern": "$material_$channel",
+    "channel_case": "LOWER",
+    "file_type": "PNG",
+    "file_bits": 8,
+    "overrides": {}
+  },
+  "outputs": [
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_AlbedoTransparency(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "RGB_A",
+      "slots": {
+        "rgb": "Base Color",
+        "a": "Alpha"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_MetallicSmoothness(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "R_G_B_A",
+      "slots": {
+        "r": "Metallic",
+        "g": "Metallic",
+        "b": "Metallic",
+        "a": "CONV:Glossiness"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_Normal(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 16,
+      "slot_mode": "RGB",
+      "slots": {
+        "rgb": "CONV:NormalOpenGL"
+      }
+    },
+    {
+      "enabled": true,
+      "name_pattern": "$mesh_$material_Occlusion(.$udim)",
+      "file_type": "PNG",
+      "file_bits": 8,
+      "slot_mode": "GRAY",
+      "slots": {
+        "gray": "AO"
+      }
+    }
+  ]
+}

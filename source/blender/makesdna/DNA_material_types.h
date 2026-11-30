@@ -2574,6 +2574,55 @@ struct MaterialMeshMapSettings {
   float curvature_scale = 1.0f;
 };
 
+/** #MaterialPaintExport::file_type: which file format the export writes, or "the template says". */
+enum eMaterialPaintExportFileType : int8_t {
+  /** Every output map keeps the format its export template named. Files saved before this setting
+   * read as this, so an old file exports exactly as its template describes. */
+  MA_PAINT_EXPORT_FILE_TEMPLATE = 0,
+  MA_PAINT_EXPORT_FILE_PNG = 1,
+  MA_PAINT_EXPORT_FILE_JPEG = 2,
+  MA_PAINT_EXPORT_FILE_TARGA = 3,
+  MA_PAINT_EXPORT_FILE_OPEN_EXR = 4,
+};
+
+/** #MaterialPaintExport::bit_depth: bits per channel the export writes, or "the template says". */
+enum eMaterialPaintExportBitDepth : int8_t {
+  MA_PAINT_EXPORT_BITS_TEMPLATE = 0,
+  MA_PAINT_EXPORT_BITS_8 = 8,
+  MA_PAINT_EXPORT_BITS_16 = 16,
+  MA_PAINT_EXPORT_BITS_32 = 32,
+};
+
+/**
+ * The final-texture export settings of a layered material: which export template names the files
+ * it writes, where, and the two global overrides a user forces over the template.
+ *
+ * Zero / empty defaults mean "follow the template", so files saved before this struct existed
+ * export unchanged and no versioning code runs. The template itself lives outside DNA as a JSON
+ * preset in Blender's datafiles (loaded by #blender::paint_layers_export::templates_load): it
+ * describes which channels are packed into which files with which name pattern, and a preset only
+ * names channels, so it cannot reference this material's data and needs no file locking.
+ */
+struct MaterialPaintExport {
+  DNA_DEFINE_CXX_METHODS(MaterialPaintExport)
+
+  /** Name of the export template to follow, matching a preset file's `name` field. Empty means
+   * the plain per-channel export: one file per active channel, the naming each engine's importer
+   * finds only after the user renames it. */
+  char template_name[64 /*MAX_NAME*/] = "";
+  /** The directory the export writes into, absolute or blend-relative. Empty falls back to a
+   * `textures` folder next to the .blend. */
+  char filepath[1024 /*FILE_MAX*/] = "";
+  /** #eMaterialPaintExportFileType. The global format forced over the template's, or
+   * #MA_PAINT_EXPORT_FILE_TEMPLATE. */
+  int8_t file_type = MA_PAINT_EXPORT_FILE_TEMPLATE;
+  /** #eMaterialPaintExportBitDepth. The global bit depth forced over the template's, or
+   * #MA_PAINT_EXPORT_BITS_TEMPLATE. */
+  int8_t bit_depth = MA_PAINT_EXPORT_BITS_TEMPLATE;
+  /** Keeps the struct a multiple of 8 so it does not shift the Material's own tail padding. */
+  char _pad[6] = {};
+};
+
 struct Material {
 #ifdef __cplusplus
   DNA_DEFINE_CXX_METHODS(Material)
@@ -2810,6 +2859,8 @@ struct Material {
   /** Custom Object ID colours, one record per object at most (#MaterialMeshMapIdColor). Appended
    * last so the offsets of the older fields do not move. */
   ListBaseT<MaterialMeshMapIdColor> mesh_map_id_colors = {nullptr, nullptr};
+  /** Final-texture export: which template names the files, where they go, the global overrides. */
+  MaterialPaintExport paint_layers_export = {};
 };
 
 }  // namespace blender

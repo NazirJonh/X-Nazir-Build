@@ -11,6 +11,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -351,6 +352,13 @@ static const EnumPropertyItem rna_enum_material_paint_layer_anchor_point_list_it
     {0, "EFFECTS", 0, "Effects", "The content effects of a layer"},
     {1, "MASK", 0, "Mask", "The mask items of a layer"},
     {2, "ROW", 0, "Row", "The rows of the stack"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+/* The export templates, the same fallback the anchor-point list above makes: the runtime itemf
+ * reads the preset JSONs and builds the real list. */
+static const EnumPropertyItem rna_enum_material_paint_layers_export_template_items[] = {
+    {0, "NONE", 0, "Individual Channels", "One file per active channel, without an engine's packing"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -730,6 +738,7 @@ static const EnumPropertyItem rna_material_paint_layer_canvas_size_all_items[] =
 #  include "BLI_math_vector.h"
 #  include "BLI_string_utf8.h"
 #  include "BLI_uuid.h"
+#  include "BLI_vector.hh"
 
 #  include "BKE_attribute.h"
 #  include "BKE_attribute.hh"
@@ -754,6 +763,7 @@ static const EnumPropertyItem rna_material_paint_layer_canvas_size_all_items[] =
 #  include "BKE_paint_layers_gradient.hh"
 #  include "BKE_paint_layers_composite.hh"
 #  include "BKE_paint_layers_edit.hh"
+#  include "BKE_paint_layers_export.hh"
 #  include "BKE_paint_layers_generate.hh"
 #  include "BKE_paint_layers_target.hh"
 #  include "BKE_paint_material_composite.hh"
@@ -7323,6 +7333,105 @@ static void rna_MaterialPaintLayerChannel_gradient_value_end_set(PointerRNA *ptr
 
 /** \} */
 
+/* -------------------------------------------------------------------- */
+/** \name Paint Layer Export
+ * \{ */
+
+/** The string storage the item array points at. Every unique template name gets a heap-allocated
+ * string owned by a #std::unique_ptr, so the string's address stays stable forever: growing or
+ * moving the container entries only moves the pointers, never the strings they point at. Names
+ * are never removed, so an #EnumPropertyItem the RNA still holds never dangles. */
+static Vector<std::unique_ptr<std::string>> rna_paint_layers_export_template_storage;
+
+/** The value's index in the fresh load; the mapping of every function below, so the itemf, the
+ * getter and the setter can never disagree about which template an int names. */
+static int rna_paint_layers_export_template_index_of(const std::string &name)
+{
+  int index = 0;
+  for (paint_layers_export::Template &template_ : paint_layers_export::templates_load()) {
+    if (template_.name == name) {
+      return index + 1;
+    }
+    index++;
+  }
+  return 0;
+}
+
+static const EnumPropertyItem *rna_Material_paint_layers_export_template_itemf(
+    bContext * /*C*/, PointerRNA * /*ptr*/, PropertyRNA * /*prop*/, bool *r_free)
+{
+  EnumPropertyItem *item = nullptr;
+  int totitem = 0;
+
+  EnumPropertyItem none{};
+  none.value = 0;
+  none.identifier = "NONE";
+  none.name = "Individual Channels";
+  none.description = "One file per active channel, without an engine's packing";
+  RNA_enum_item_add(&item, &totitem, &none);
+
+  int value = 1;
+  for (paint_layers_export::Template &template_ : paint_layers_export::templates_load()) {
+    /* The stable copy of the name, whose pointer the item array carries until the RNA frees it. */
+    const std::string *stored = nullptr;
+    for (const std::unique_ptr<std::string> &known : rna_paint_layers_export_template_storage) {
+      if (*known == template_.name) {
+        stored = known.get();
+        break;
+      }
+    }
+    if (stored == nullptr) {
+      rna_paint_layers_export_template_storage.append(
+          std::make_unique<std::string>(template_.name));
+      stored = rna_paint_layers_export_template_storage.last().get();
+    }
+
+    EnumPropertyItem entry{};
+    entry.value = value;
+    /* The identifier is the template's own name, so a script can set the enum by the same
+     * spelling the preset file carries. */
+    entry.identifier = stored->c_str();
+    entry.name = stored->c_str();
+    entry.description = "Export through this template's packing and name patterns";
+    RNA_enum_item_add(&item, &totitem, &entry);
+    value++;
+  }
+
+  RNA_enum_item_end(&item, &totitem);
+  *r_free = true;
+  return item;
+}
+
+static int rna_Material_paint_layers_export_template_get(PointerRNA *ptr)
+{
+  const Material *ma = id_cast<const Material *>(ptr->owner_id);
+  return rna_paint_layers_export_template_index_of(ma->paint_layers_export.template_name);
+}
+
+static void rna_Material_paint_layers_export_template_set(PointerRNA *ptr, int value)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  int index = 1;
+  for (paint_layers_export::Template &template_ : paint_layers_export::templates_load()) {
+    if (index == value) {
+      STRNCPY(ma->paint_layers_export.template_name, template_.name.c_str());
+      return;
+    }
+    index++;
+  }
+  /* A value past the current templates: the preset went away between the draw and the event. */
+  ma->paint_layers_export.template_name[0] = '\0';
+}
+
+static PointerRNA rna_Material_paint_layers_export_get(PointerRNA *ptr)
+{
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  return RNA_pointer_create_with_parent(
+      *ptr, RNA_MaterialPaintExport, &ma->paint_layers_export);
+}
+
+/** \} */
+
 }  // namespace blender
 
 #else
@@ -10773,6 +10882,86 @@ static void rna_def_material_anchor_point_items(BlenderRNA *brna, StructRNA *srn
       prop, NC_MATERIAL | ND_SHADING, "rna_Material_paint_layer_add_anchor_reader_update");
 }
 
+static void rna_def_material_paint_export(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+
+  srna = RNA_def_struct(brna, "MaterialPaintExport", nullptr);
+  RNA_def_struct_sdna(srna, "MaterialPaintExport");
+  RNA_def_struct_ui_text(
+      srna, "Paint Layer Export", "Final-texture export settings of the paint layer stack");
+
+  /* The template the export follows, as the enum the UI draws. The DNA field is the name; the
+   * enum reads and writes it through the functions above, which resolve the name against the
+   * preset files freshly on every access, so a preset added or removed between the draw and the
+   * event cannot write a stale name. */
+  prop = RNA_def_property(srna, "template", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_material_paint_layers_export_template_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_Material_paint_layers_export_template_get",
+                              "rna_Material_paint_layers_export_template_set",
+                              "rna_Material_paint_layers_export_template_itemf");
+  RNA_def_property_ui_text(
+      prop,
+      "Template",
+      "The export template naming and packing the files, one preset per engine");
+
+  /* The stored name, exposed for a script that would rather not go through the enum: same
+   * string, edited only through `template` so it can never name a template that does not exist. */
+  prop = RNA_def_property(srna, "template_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "template_name");
+  RNA_def_property_string_maxlength(prop, 64);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Template Name", "Name of the export template in use");
+
+  prop = RNA_def_property(srna, "filepath", PROP_STRING, PROP_DIRPATH);
+  RNA_def_property_string_sdna(prop, nullptr, "filepath");
+  RNA_def_property_string_maxlength(prop, 1024 /*FILE_MAX*/);
+  RNA_def_property_flag(prop, PROP_PATH_SUPPORTS_BLEND_RELATIVE | PROP_PATH_OUTPUT);
+  RNA_def_property_ui_text(
+      prop,
+      "Output Folder",
+      "The directory the files are written into, absolute or blend-relative; empty is a "
+      "'textures' folder beside the .blend");
+
+  static const EnumPropertyItem file_type_items[] = {
+      {MA_PAINT_EXPORT_FILE_TEMPLATE,
+       "BASED_ON_TEMPLATE",
+       0,
+       "Based on Template",
+       "Every file keeps the format its template named"},
+      {MA_PAINT_EXPORT_FILE_PNG, "PNG", 0, "PNG", "PNG, 8 or 16 bit"},
+      {MA_PAINT_EXPORT_FILE_JPEG, "JPEG", 0, "JPEG", "No alpha, 8 bit"},
+      {MA_PAINT_EXPORT_FILE_TARGA, "TARGA", 0, "Targa", "8 bit, alpha optional"},
+      {MA_PAINT_EXPORT_FILE_OPEN_EXR, "OPEN_EXR", 0, "OpenEXR", "16 or 32 bit float, linear"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "file_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "file_type");
+  RNA_def_property_enum_items(prop, file_type_items);
+  RNA_def_property_ui_text(
+      prop, "File Format", "The format forced over every file's own, or 'Based on Template'");
+
+  static const EnumPropertyItem bit_depth_items[] = {
+      {MA_PAINT_EXPORT_BITS_TEMPLATE,
+       "BASED_ON_TEMPLATE",
+       0,
+       "Based on Template",
+       "Every file keeps the bit depth its template named"},
+      {MA_PAINT_EXPORT_BITS_8, "BITS_8", 0, "8", "8 bits per channel"},
+      {MA_PAINT_EXPORT_BITS_16, "BITS_16", 0, "16", "16 bits per channel"},
+      {MA_PAINT_EXPORT_BITS_32, "BITS_32", 0, "32", "32 bits per channel"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "bit_depth", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "bit_depth");
+  RNA_def_property_enum_items(prop, bit_depth_items);
+  RNA_def_property_ui_text(prop,
+                           "Bit Depth",
+                           "The bit depth forced over every file's own, or 'Based on Template'");
+}
+
 void RNA_def_material(BlenderRNA *brna)
 {
   StructRNA *srna;
@@ -11098,6 +11287,9 @@ void RNA_def_material(BlenderRNA *brna)
   rna_def_material_mesh_maps(brna, srna);
   rna_def_material_anchor_point_items(brna, srna);
 
+  /* paint layer export */
+  rna_def_material_paint_export(brna);
+
   prop = RNA_def_property(srna, "is_layered", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_funcs(prop, "rna_Material_is_layered_get", nullptr);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
@@ -11234,6 +11426,16 @@ void RNA_def_material(BlenderRNA *brna)
                            "Width and height of the maps created for this material's layers, "
                            "masks and fills; existing maps keep their size");
   RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, nullptr);
+
+  /* The final-texture export: which template names the files, where they go, the global
+   * overrides. The composite itself is not DNA -- it is computed -- but what it is written as
+   * is a setting, so it lives here beside the size the maps are made at. */
+  prop = RNA_def_property(srna, "paint_layers_export", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "MaterialPaintExport");
+  RNA_def_property_pointer_funcs(
+      prop, "rna_Material_paint_layers_export_get", nullptr, nullptr, nullptr);
+  RNA_def_property_ui_text(
+      prop, "Paint Layer Export", "Final-texture export settings of this material's stack");
 
   prop = RNA_def_property(srna, "paint_layers_composite_device", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "paint_layers_composite_device");

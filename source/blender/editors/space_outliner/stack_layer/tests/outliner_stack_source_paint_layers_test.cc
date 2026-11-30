@@ -1567,7 +1567,28 @@ TEST_F(OutlinerStackPaintLayersSourceTest,
     EXPECT_EQ(kinds[base + 5 + i * 3].identifier, "CORRECTION_" + name);
     EXPECT_EQ(kinds[base + 6 + i * 3].identifier, "MASK_CORRECTION_" + name);
   }
-  EXPECT_EQ(kinds[base + 28].identifier, "CURVE_PATCH_CORRECTION");
+  /* The Curve Patch closes the block, but a kind added inside it (the node-group effect) shifts its
+   * index; pin the order, not a literal offset: it comes after the last generator triple and before
+   * the Text Decal kinds that follow the block. */
+  size_t curve_patch_index = base + 1;
+  while (curve_patch_index < kinds.size() &&
+         kinds[curve_patch_index].identifier != "CURVE_PATCH_CORRECTION")
+  {
+    curve_patch_index++;
+  }
+  ASSERT_LT(curve_patch_index, kinds.size());
+  size_t text_decal_index = kinds.size();
+  for (size_t i = curve_patch_index; i < kinds.size(); i++) {
+    if (kinds[i].identifier == "TEXT_DECAL") {
+      text_decal_index = i;
+      break;
+    }
+  }
+  EXPECT_GE(curve_patch_index, base + 28);
+  EXPECT_LT(curve_patch_index, text_decal_index);
+  ASSERT_LT(curve_patch_index + 1, kinds.size());
+  EXPECT_EQ(kinds[curve_patch_index + 1].identifier, "CURVE_PATCH_MASK")
+      << "the mask role folds beside the content one";
 }
 
 TEST_F(OutlinerStackPaintLayersSourceTest, anchor_point_marker_after_active_correction)
@@ -1692,6 +1713,17 @@ TEST_F(OutlinerStackPaintLayersSourceTest, anchor_point_add_without_a_row_is_ref
   ASSERT_NE(reports, nullptr);
   EXPECT_TRUE(BKE_reports_contain(reports, RPT_WARNING))
       << "the refusal is a warning the user can read, not a silent no-op";
+}
+
+TEST_F(OutlinerStackPaintLayersSourceTest, can_edit_refuses_a_frozen_material)
+{
+  ASSERT_TRUE(source().can_edit(material->id));
+  material->paint_layers_flag |= MA_PAINT_LAYERS_FROZEN;
+  EXPECT_FALSE(source().can_edit(material->id))
+      << "every stack-row operator poll shares this gate";
+  /* The flag is what the check reads: clearing it restores the ordinary answer. */
+  material->paint_layers_flag &= ~MA_PAINT_LAYERS_FROZEN;
+  EXPECT_TRUE(source().can_edit(material->id));
 }
 
 }  // namespace tests

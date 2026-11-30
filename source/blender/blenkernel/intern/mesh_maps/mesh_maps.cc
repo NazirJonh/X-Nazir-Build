@@ -48,9 +48,9 @@
 namespace blender {
 
 /* The appended tail of #MaterialMeshMapSettings and the end of #Material are one layout
- * contract: the settings grow by appending, the Object ID colour list follows, and the export
- * settings close #Material on the pointer boundary. The asserts fail to compile the day the pads
- * drift. */
+ * contract: the settings grow by appending, the Object ID colour list follows, the export settings
+ * close the former tail, and the frozen pointer with its padding pointer close #Material on the
+ * pointer boundary. The asserts fail to compile the day the pads drift. */
 static_assert(sizeof(MaterialMeshMapSettings) == 36,
               "MaterialMeshMapSettings DNA layout changed");
 static_assert(offsetof(MaterialMeshMapSettings, cpu_rays) == 24,
@@ -69,8 +69,15 @@ static_assert(offsetof(Material, mesh_map_id_colors) + sizeof(ListBaseT<Material
 static_assert(offsetof(Material, paint_layers_export) % 8 == 0,
               "Material paint_layers_export must stay pointer-aligned");
 static_assert(offsetof(Material, paint_layers_export) + sizeof(MaterialPaintExport) ==
-                  sizeof(Material),
-              "Material must end on its export settings without compiler padding");
+                  offsetof(Material, paint_layers_frozen),
+              "Material's frozen snapshot must follow its export settings");
+static_assert(offsetof(Material, paint_layers_frozen) % 8 == 0,
+              "Material paint_layers_frozen must stay pointer-aligned");
+static_assert(offsetof(Material, paint_layers_frozen) + sizeof(void *) ==
+                  offsetof(Material, _pad_frozen_pointer),
+              "Material's frozen pointer must be followed by its padding pointer");
+static_assert(offsetof(Material, _pad_frozen_pointer) + sizeof(void *) == sizeof(Material),
+              "Material must end on its explicit padding pointer without compiler padding");
 
 bool BKE_mesh_maps_pair_renders(const Material &ma, const int8_t type)
 {

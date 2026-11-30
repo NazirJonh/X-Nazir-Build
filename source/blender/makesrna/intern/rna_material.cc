@@ -36,6 +36,7 @@
 /* Outside #RNA_RUNTIME: the tile range, Height scale and response limit constants are used by the
  * RNA definitions too. */
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_object_mask.hh"
 #include "BKE_paint_layers_source_graph.hh"
 #include "BKE_paint_vector.hh"
@@ -236,6 +237,22 @@ const EnumPropertyItem rna_enum_material_paint_layers_image_size_items[] = {
     {PAINT_NEW_CHANNEL_IMAGE_SIZE_1K, "SIZE_1K", 0, "1K (1024 x 1024)", "1024 x 1024"},
     {PAINT_NEW_CHANNEL_IMAGE_SIZE_2K, "SIZE_2K", 0, "2K (2048 x 2048)", "2048 x 2048"},
     {PAINT_NEW_CHANNEL_IMAGE_SIZE_4K, "SIZE_4K", 0, "4K (4096 x 4096)", "4096 x 4096"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+/* What a frozen snapshot holds: one shared set of channel tiles, or one tile block per object that
+ * uses the material. Read-only, like the rest of the snapshot state. */
+static const EnumPropertyItem rna_enum_material_paint_layers_frozen_scope_items[] = {
+    {PAINT_LAYERS_FROZEN_SCOPE_SHARED,
+     "SHARED",
+     0,
+     "Shared",
+     "One snapshot of the stack is valid for every object that uses the material"},
+    {PAINT_LAYERS_FROZEN_SCOPE_PER_OBJECT,
+     "OBJECTS",
+     0,
+     "Per Object",
+     "The snapshot holds one tile block per object, for a stack whose result depends on it"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -2712,6 +2729,61 @@ static bool rna_Material_source_cache_is_stale_get(PointerRNA *ptr)
   /* The mark is only ever set on a layered material with the source-graph mode on, so the
    * property doubles as the mode check the panel would otherwise make. */
   return BKE_paint_layers_source_cache_stale_get(*id_cast<Material *>(ptr->owner_id));
+}
+
+/* Frozen is the persisted flag alone; a snapshot that was never completed does not read as
+ * frozen even when its struct is still around (an interrupted build frees it, but the flag is the
+ * authority). */
+static bool rna_Material_paint_layers_frozen_get(PointerRNA *ptr)
+{
+  const Material *ma = id_cast<Material *>(ptr->owner_id);
+  return (ma != nullptr) && BKE_paint_layers_is_frozen(*ma);
+}
+
+/* A material that is not frozen has no scope to report: read the neutral shared scope, so a panel
+ * that draws the property before the flag settles never shows a stale per-object answer. */
+static int rna_Material_paint_layers_frozen_scope_get(PointerRNA *ptr)
+{
+  const Material *ma = id_cast<Material *>(ptr->owner_id);
+  if (ma == nullptr || !BKE_paint_layers_is_frozen(*ma) || ma->paint_layers_frozen == nullptr) {
+    return PAINT_LAYERS_FROZEN_SCOPE_SHARED;
+  }
+  return (ma->paint_layers_frozen->scope == PAINT_LAYERS_FROZEN_SCOPE_PER_OBJECT) ?
+             PAINT_LAYERS_FROZEN_SCOPE_PER_OBJECT :
+             PAINT_LAYERS_FROZEN_SCOPE_SHARED;
+}
+
+/* Zero while not frozen, so the panel's size line can be drawn unconditionally. The snapshot may
+ * legitimately exceed an int (a per-object 8K freeze with many objects); the property saturates
+ * rather than wrapping, and the UI only reads it as an approximate packed size. */
+static int rna_Material_paint_layers_frozen_size_get(PointerRNA *ptr)
+{
+  const Material *ma = id_cast<Material *>(ptr->owner_id);
+  if (ma == nullptr || !BKE_paint_layers_is_frozen(*ma)) {
+    return 0;
+  }
+  return int(std::min<uint64_t>(BKE_paint_layers_frozen_size_bytes(*ma), uint64_t(INT_MAX)));
+}
+
+/* How many referencing objects still wait for their per-object block. The scan is the editor
+ * job's own predicate over `G_MAIN`; zero when there is no database (a detached RNA read) or the
+ * snapshot is shared. */
+static int rna_Material_paint_layers_frozen_pending_objects_get(PointerRNA *ptr)
+{
+  const Material *ma = id_cast<Material *>(ptr->owner_id);
+  if (ma == nullptr || !BKE_paint_layers_is_frozen(*ma) || G_MAIN == nullptr) {
+    return 0;
+  }
+  return BKE_paint_layers_frozen_pending_objects_count(*G_MAIN, *ma);
+}
+
+static int rna_Material_paint_layers_frozen_blocked_objects_get(PointerRNA *ptr)
+{
+  const Material *ma = id_cast<Material *>(ptr->owner_id);
+  if (ma == nullptr || !BKE_paint_layers_is_frozen(*ma) || G_MAIN == nullptr) {
+    return 0;
+  }
+  return BKE_paint_layers_frozen_blocked_objects_count(*G_MAIN, *ma);
 }
 
 /* The effective set, not the raw field: an unauthored field reads the derived set. */
@@ -11416,6 +11488,58 @@ void RNA_def_material(BlenderRNA *brna)
       "The baked CPU cache of the material's own node graph (what a converted material's composite "
       "reads) is behind the graph: an edit is waiting out its short pause, a bake is running, or "
       "the previous one could not land. Use MATERIAL_OT_source_cache_update to bake it now");
+
+  prop = RNA_def_property(srna, "paint_layers_frozen", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop, "rna_Material_paint_layers_frozen_get", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Frozen",
+      "The stack is baked into channel images and the live stack is not evaluated: stack edits "
+      "are refused until Frozen is turned off, and node-tree or source-material edits do not "
+      "change the frozen result");
+
+  prop = RNA_def_property(srna, "paint_layers_frozen_scope", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_material_paint_layers_frozen_scope_items);
+  RNA_def_property_enum_funcs(prop, "rna_Material_paint_layers_frozen_scope_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Frozen Scope",
+      "What the frozen snapshot holds: one shared set of channel tiles, or one tile block per "
+      "object that uses the material");
+
+  prop = RNA_def_property(srna, "paint_layers_frozen_size", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop, "rna_Material_paint_layers_frozen_size_get", nullptr, nullptr);
+  RNA_def_property_range(prop, 0, INT_MAX);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Frozen Size",
+      "Approximate packed size of the frozen snapshot in bytes; zero while the material is not "
+      "frozen");
+
+  prop = RNA_def_property(srna, "paint_layers_frozen_pending_objects", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(
+      prop, "rna_Material_paint_layers_frozen_pending_objects_get", nullptr, nullptr);
+  RNA_def_property_range(prop, 0, INT_MAX);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Frozen Pending Objects",
+      "Objects that use this frozen per-object material and do not have a tile block yet; the "
+      "editor freezes them when they are editable and have a UV surface");
+
+  prop = RNA_def_property(srna, "paint_layers_frozen_blocked_objects", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(
+      prop, "rna_Material_paint_layers_frozen_blocked_objects_get", nullptr, nullptr);
+  RNA_def_property_range(prop, 0, INT_MAX);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Frozen Blocked Objects",
+      "Objects that use this frozen per-object material, have no tile block, and cannot store one "
+      "(linked, overridden or without a mesh surface); they stay on the empty fallback tile");
 
   prop = RNA_def_property(srna, "paint_layers_image_size", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "paint_layers_image_size");

@@ -31,6 +31,7 @@
 #include "BKE_image.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_gradient.hh"
 
 #include "DNA_image_types.h"
@@ -489,6 +490,9 @@ bool BKE_paint_layers_projection_set_space(Material &ma,
                                            MaterialPaintLayer *layer,
                                            const int16_t space)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || !paint_layer_projection_space_valid(space)) {
     return false;
   }
@@ -677,6 +681,9 @@ bool BKE_paint_layers_projection_set_orientation(Material &ma,
                                                  const float normal[3],
                                                  float roll)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -698,6 +705,9 @@ bool BKE_paint_layers_projection_set_roll(Material &ma,
                                           MaterialPaintLayer *layer,
                                           const float roll)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -715,6 +725,9 @@ bool BKE_paint_layers_projection_set_values_euler(Material &ma,
                                                   const float size[3],
                                                   const float rotation[3])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -739,6 +752,9 @@ bool BKE_paint_layers_projection_set_values(Material &ma,
                                             const float normal_in[3],
                                             const float roll)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -764,6 +780,9 @@ bool BKE_paint_layers_projection_set_center(Material &ma,
                                             MaterialPaintLayer *layer,
                                             const float center[3])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -781,6 +800,9 @@ bool BKE_paint_layers_projection_set_size(Material &ma,
                                           MaterialPaintLayer *layer,
                                           const float size[3])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -805,6 +827,9 @@ bool BKE_paint_layers_projection_set_size_axis(Material &ma,
                                                const int axis,
                                                const float value)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -825,6 +850,9 @@ bool BKE_paint_layers_projection_set_depth_size(Material &ma,
                                                 MaterialPaintLayer *layer,
                                                 const float depth)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -846,6 +874,9 @@ bool BKE_paint_layers_projection_set_size_lock(Material &ma,
                                                MaterialPaintLayer *layer,
                                                const bool lock)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -865,6 +896,9 @@ bool BKE_paint_layers_projection_set_rotation(Material &ma,
                                               MaterialPaintLayer *layer,
                                               const float rotation[3])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -901,6 +935,9 @@ static bool paint_layer_projection_flag_set(Material &ma,
                                             const int16_t flag_bit,
                                             const bool value)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -921,6 +958,9 @@ bool BKE_paint_layers_projection_set_clip(Material &ma,
                                           MaterialPaintLayer *layer,
                                           const bool clip)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   return paint_layer_projection_flag_set(ma, layer, MA_PAINT_LAYER_PROJECTION_CLIP, clip);
 }
 
@@ -941,6 +981,9 @@ bool BKE_paint_layers_projection_depth_get(const MaterialPaintLayer &layer)
 
 bool BKE_paint_layers_projection_set_depth(Material &ma, MaterialPaintLayer *layer, const bool depth)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   return paint_layer_projection_flag_set(
       ma, layer, MA_PAINT_LAYER_PROJECTION_DEPTH, depth);
 }
@@ -954,6 +997,9 @@ bool BKE_paint_layers_projection_set_facing(Material &ma,
                                             MaterialPaintLayer *layer,
                                             const bool facing)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   return paint_layer_projection_flag_set(
       ma, layer, MA_PAINT_LAYER_PROJECTION_FACING, facing);
 }
@@ -967,6 +1013,9 @@ bool BKE_paint_layers_projection_set_facing_invert(Material &ma,
                                                    MaterialPaintLayer *layer,
                                                    const bool invert)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   return paint_layer_projection_flag_set(
       ma, layer, MA_PAINT_LAYER_PROJECTION_FACING_INVERT, invert);
 }
@@ -980,6 +1029,9 @@ bool BKE_paint_layers_projection_set_snap(Material &ma,
                                           MaterialPaintLayer *layer,
                                           const bool snap)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   return paint_layer_projection_flag_set(ma, layer, MA_PAINT_LAYER_PROJECTION_SNAP, snap);
 }
 
@@ -992,6 +1044,9 @@ bool BKE_paint_layers_projection_set_size_from_controller(Material &ma,
                                                           MaterialPaintLayer *layer,
                                                           const bool from_controller)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   return paint_layer_projection_flag_set(
       ma, layer, MA_PAINT_LAYER_PROJECTION_SIZE_FROM_CONTROLLER, from_controller);
 }
@@ -1024,6 +1079,9 @@ bool BKE_paint_layers_projection_set_fit_aspect(Material &ma,
                                                 MaterialPaintLayer *layer,
                                                 const bool fit_aspect)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   return paint_layer_projection_flag_set(
       ma, layer, MA_PAINT_LAYER_PROJECTION_FIT_ASPECT, fit_aspect);
 }
@@ -1038,6 +1096,9 @@ float BKE_paint_layers_projection_angle_get(const MaterialPaintLayer &layer)
 
 bool BKE_paint_layers_projection_set_angle(Material &ma, MaterialPaintLayer *layer, float angle)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }
@@ -1067,6 +1128,9 @@ bool BKE_paint_layers_projection_set_blend(Material &ma,
                                            MaterialPaintLayer *layer,
                                            const float blend)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr || !std::isfinite(blend)) {
     return false;
   }
@@ -1091,6 +1155,9 @@ bool BKE_paint_layers_projection_set_cube_layout(Material &ma,
                                                  MaterialPaintLayer *layer,
                                                  const int8_t layout)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr ||
       !paint_layer_projection_cube_layout_valid(layout))
   {
@@ -1108,6 +1175,9 @@ bool BKE_paint_layers_projection_set_axis(Material &ma,
                                           MaterialPaintLayer *layer,
                                           const int8_t axis)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr ||
       axis < MA_PAINT_LAYER_PROJECTION_AXIS_X || axis > MA_PAINT_LAYER_PROJECTION_AXIS_Z)
   {
@@ -1125,6 +1195,9 @@ bool BKE_paint_layers_projection_set_object(Material &ma,
                                             MaterialPaintLayer *layer,
                                             Object *object)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -1219,6 +1292,9 @@ bool BKE_paint_layers_projection_apply_preset(Material &ma,
                                               MaterialPaintLayer *layer,
                                               const ePaintLayerProjectionPreset preset)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || layer->projection == nullptr) {
     return false;
   }

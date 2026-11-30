@@ -311,6 +311,9 @@ TEST(PaintMaterialSourceCorrection, scalar_finish_gates_by_source_mode_and_norma
                                              0.5f),
               0.5f,
               1e-6f);
+
+  BKE_brush_material_paint_correction_delete(brush_paint.channels[PAINT_MATERIAL_CHANNEL_METALLIC]);
+  BKE_brush_material_paint_correction_delete(brush_paint.channels[PAINT_MATERIAL_CHANNEL_NORMAL]);
 }
 
 TEST(PaintMaterialSourceCorrection, for_channel_gates_by_mode_normal_and_enabled)

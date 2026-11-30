@@ -32,6 +32,7 @@
 #include "BKE_mesh.hh"
 #include "BKE_object_types.hh"
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generate.hh"
 #include "BKE_paint_layers_object_mask.hh"
 
@@ -178,6 +179,9 @@ bool BKE_paint_layers_object_mask_type_set(Material &ma,
                                            MaterialPaintLayer &layer,
                                            const int8_t type)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!BKE_paint_layers_object_mask_role_allowed(layer)) {
     return object_mask_role_reset(ma, layer);
   }
@@ -192,6 +196,9 @@ bool BKE_paint_layers_object_mask_type_set(Material &ma,
 bool BKE_paint_layer_object_mask_visible_set(
     Main &bmain, Object &ob, Material &ma, MaterialPaintLayer &layer, const bool visible)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* An object mask belongs to a row of the stack: a content correction or a mask item never
    * carries one, since a slice's object-mask bounds are read from rows alone. */
   if (!BKE_paint_layers_object_mask_role_allowed(layer)) {
@@ -227,6 +234,9 @@ bool BKE_paint_layer_object_mask_tile_set(Main &bmain,
                                            const int tile,
                                            const bool visible)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   const int bit = tile - PAINT_LAYER_OBJECT_MASK_TILE_FIRST;
   if (bit < 0 || bit >= PAINT_LAYER_OBJECT_MASK_TILE_NUM) {
     return false;

@@ -264,6 +264,11 @@ ShapeStyle pattern_style(const PaintShapeCurvePattern &pattern, const float reso
     style.stroke_width = std::max(pattern.line_width, 1e-4f) * resolution;
   }
   style.fill_rule = PAINT_SHAPE_FILL_NONZERO;
+  if ((pattern.flag & PAINT_SHAPE_CURVE_PATTERN_USE_SDF_RELIEF) != 0) {
+    /* The relief reads the inward fill distance up to 5% of the tile; the rasterizer's coverage
+     * margin is smaller, so ask for the distance band explicitly or deep texels saturate early. */
+    style.fill_distance_margin = resolution * 0.05f + 1.0f;
+  }
   return style;
 }
 

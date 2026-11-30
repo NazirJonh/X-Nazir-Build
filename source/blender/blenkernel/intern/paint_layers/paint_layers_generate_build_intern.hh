@@ -356,6 +356,18 @@ class PaintLayersTreeBuilder {
   void build();
 
   /**
+   * The UV coordinate of a frozen per-object snapshot: the same node pattern as
+   * #bake_tile_uv_add, but reading Frozen's own object properties
+   * (#BKE_paint_layers_frozen_tile_attribute_path and its `_v` companion) instead of the row bake's.
+   * One chain feeds every Image Texture of the frozen tree, so a freeze and the material's row
+   * bakes never share a property.
+   *
+   * Nodes made are appended to \a r_nodes; empty when one is missing, in which case nothing was
+   * added.
+   */
+  NodeOutput frozen_tile_uv_add(bNodeTree &tree, Vector<bNode *> &r_nodes);
+
+  /**
    * The source the generator of \a ctx's row lays in its channel, dispatched through the generator
    * table (#BKE_paint_layers_generator_of): the entry's flags gate what the emission need not
    * answer for -- a channel a generator is flagged out of is skipped before any node is asked for
@@ -739,6 +751,16 @@ class PaintLayersTreeBuilder {
    * appended to \a r_nodes; empty when one is missing.
    */
   NodeOutput bake_tile_uv_add(bNodeTree &tree, Vector<bNode *> &r_nodes);
+
+  /**
+   * The UV coordinate of a tiled map with the two object properties named by \a path and
+   * \a row_path: the shared body of #bake_tile_uv_add and #frozen_tile_uv_add, so the two schemes
+   * cannot drift apart while their property keys stay distinct.
+   */
+  NodeOutput tile_uv_add(bNodeTree &tree,
+                         Vector<bNode *> &r_nodes,
+                         const char *path,
+                         const char *row_path);
 
   /**
    * The mean of \a color's RGB as a float: Separate XYZ, two Adds and a Divide by three, which is
@@ -1289,6 +1311,15 @@ class PaintLayersTreeBuilder {
    * so every later channel skips the row instead of building a half group on top of it. */
   Set<const MaterialPaintLayer *> failed_rows_;
 };
+
+/**
+ * The UV coordinate of a frozen per-object snapshot: a free-function face of
+ * #PaintLayersTreeBuilder::frozen_tile_uv_add, so the frozen tree builder can ask for the chain
+ * without owning a whole row builder.
+ */
+NodeOutput BKE_paint_layers_frozen_tile_uv_add(bNodeTree &tree,
+                                               const Material &ma,
+                                               Vector<bNode *> &r_nodes);
 
 /* -------------------------------------------------------------------- */
 /** \name Layer-group interface helpers

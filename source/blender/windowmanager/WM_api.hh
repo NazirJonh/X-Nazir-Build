@@ -2029,6 +2029,18 @@ enum eWM_JobType {
    */
   WM_JOB_TYPE_PAINT_LAYERS_ROW_RESULT,
   /**
+   * Freezing a layered material's stack into its snapshot, or adding the pending objects of a
+   * per-object snapshot, keyed on the material. Separate from the bake types because the job
+   * writes the material's Frozen state and pushes the matching undo step.
+   */
+  WM_JOB_TYPE_PAINT_LAYERS_FREEZE,
+  /**
+   * One object tile of a per-object shader freeze, keyed on the material. Separate from
+   * #WM_JOB_TYPE_MATERIAL_IMAGES_BAKE so the status bar can find and stop the chain even though the
+   * chain starts each object's bake from a fresh job.
+   */
+  WM_JOB_TYPE_PAINT_LAYERS_OBJECT_BAKE,
+  /**
    * A PBR Paint brush's Layer source baking a stack row's isolated content. Keyed on the brush,
    * separate from the paint-layer planner whose jobs are keyed on the material.
    */

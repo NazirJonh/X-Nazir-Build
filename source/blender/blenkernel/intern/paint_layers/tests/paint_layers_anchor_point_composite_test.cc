@@ -21,6 +21,7 @@
 
 #include "BKE_image.hh"
 #include "BKE_image_partial_update.hh"
+#include "BKE_global.hh"
 #include "BKE_material.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_composite.hh"
@@ -49,6 +50,25 @@
 #include "paint_layers_test_util.hh"
 
 namespace blender::bke::tests {
+
+/** Set `G.background` for a scope and restore it even when an ASSERT returns early. */
+class ScopedBackground {
+ public:
+  ScopedBackground() : previous_(G.background)
+  {
+    G.background = true;
+  }
+  ~ScopedBackground()
+  {
+    G.background = previous_;
+  }
+
+  ScopedBackground(const ScopedBackground &) = delete;
+  ScopedBackground &operator=(const ScopedBackground &) = delete;
+
+ private:
+  bool previous_;
+};
 
 /** Render a slice through the public entry point and hand back its float colour: the shape the
  * pixel tests below read. The cache may hand a half slice back; this materializes it once. */
@@ -119,6 +139,27 @@ class PaintLayersAnchorPointCompositeTest : public PaintLayersTestBase {
     EXPECT_NE(BKE_paint_layers_channel_add(*ma, layer, channel), nullptr);
     EXPECT_TRUE(BKE_paint_layers_channel_set_image(*ma, layer, channel, image));
     return layer;
+  }
+
+  /** A black/white checker of 2-texel squares: a neighbourhood effect has an edge to spread, which
+   * a flat image would hide. */
+  Image *add_checker_image(const char *name)
+  {
+    const int size = 8;
+    Image *image = add_image(name, size, 255, 0, 0);
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+    uchar *pixels = ibuf->byte_data_for_write();
+    for (const int y : IndexRange(size)) {
+      for (const int x : IndexRange(size)) {
+        uchar *p = pixels + (int64_t(y) * size + x) * 4;
+        const bool white = ((x / 2 + y / 2) % 2) != 0;
+        p[0] = p[1] = p[2] = white ? 255 : 0;
+        p[3] = 255;
+      }
+    }
+    BKE_image_release_ibuf(image, ibuf, lock);
+    return image;
   }
 
   MaterialPaintLayer *add_point(MaterialPaintLayer &owner,
@@ -507,6 +548,67 @@ TEST_F(PaintLayersAnchorPointCompositeTest, baked_and_live_reader_layer_match)
   ASSERT_TRUE(render_channel(PAINT_MATERIAL_CHANNEL_BASE_COLOR, baked, baked_width, baked_height));
   expect_pixels_equal(live, baked);
   EXPECT_NEAR(linear_pixel(baked, baked_width, 1, 1)[0], 0.5f, 2.0f / 255.0f);
+}
+
+TEST_F(PaintLayersAnchorPointCompositeTest, baked_and_live_reader_with_a_blur_effect_match)
+{
+  /* The effect hangs on the reader's own row: the bake has to render the slice and the effect
+   * together, and the live composite has to describe the same pair. A checker gives the blur an
+   * edge to spread, so a bake that dropped the effect could not pass by producing the slice. */
+  MaterialPaintLayer *source = add_layer_with_image("Source", add_checker_image("Source"));
+  MaterialPaintLayer *point = add_point(*source);
+  MaterialPaintLayer *reader = add_reader(
+      *source, PaintLayerAnchorPointList::Row, point->marker);
+  ASSERT_NE(reader, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_bake_mode_set(*ma, *reader, MA_PAINT_LAYER_BAKE_NEVER));
+
+  MaterialPaintLayer *effect = BKE_paint_layers_filter_add(
+      *ma, reader, MA_PAINT_LAYER_FILTER_BLUR);
+  ASSERT_NE(effect, nullptr);
+  ASSERT_TRUE(paint_layer_kind_param_int_set(
+      *effect, PAINT_LAYER_BLUR_SHAPE, PAINT_LAYER_BLUR_BOX));
+  ASSERT_TRUE(paint_layer_kind_param_int_set(*effect, PAINT_LAYER_BLUR_RADIUS, 1));
+
+  Vector<float> live;
+  int width = 0, height = 0;
+  ASSERT_TRUE(render_channel(PAINT_MATERIAL_CHANNEL_BASE_COLOR, live, width, height));
+  EXPECT_FALSE(paint_layer_row_substituted(*ma, *reader))
+      << "the live pass reads the slice and the effect, not a map";
+
+  /* Positive control: switching the effect off changes the composite, so the parity below is not
+   * the equality of two passes that both ignored the effect. */
+  ASSERT_TRUE(BKE_paint_layers_set_enabled(*ma, effect, false));
+  Vector<float> without_effect;
+  int plain_width = 0, plain_height = 0;
+  ASSERT_TRUE(render_channel(
+      PAINT_MATERIAL_CHANNEL_BASE_COLOR, without_effect, plain_width, plain_height));
+  ASSERT_TRUE(BKE_paint_layers_set_enabled(*ma, effect, true));
+  ASSERT_EQ(live.size(), without_effect.size());
+  bool effect_changes_pixels = false;
+  for (const int64_t i : live.index_range()) {
+    if (std::abs(live[i] - without_effect[i]) > 0.5f / 255.0f) {
+      effect_changes_pixels = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(effect_changes_pixels) << "the blur changes the reader's pixels";
+
+  ASSERT_TRUE(BKE_paint_layers_bake_mode_set(*ma, *reader, MA_PAINT_LAYER_BAKE_ALWAYS));
+  /* A reader whose effect weighs enough leaves the main thread to a worker job a test has no
+   * window for; the planner's background path computes it inline, which is what this test drives. */
+  ScopedBackground background;
+  bake_plan();
+  ASSERT_NE(reader->bake, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_bake_is_valid(*ma, *reader));
+  /* A reader is never substituted by its own bake: its cache stands in for the slice it reads, and
+   * the description keeps naming the maps. The parity below is what this test is after. */
+  EXPECT_FALSE(paint_layer_row_substituted(*ma, *reader));
+
+  Vector<float> baked;
+  int baked_width = 0, baked_height = 0;
+  ASSERT_TRUE(render_channel(
+      PAINT_MATERIAL_CHANNEL_BASE_COLOR, baked, baked_width, baked_height));
+  expect_pixels_equal(live, baked);
 }
 
 TEST_F(PaintLayersAnchorPointCompositeTest, baked_and_live_correction_reader_match)

@@ -1507,6 +1507,7 @@ void PAINT_OT_material_channel_source_image_set(wmOperatorType *ot);
 void PAINT_OT_material_paint_channels_assign_images(wmOperatorType *ot);
 void PAINT_OT_material_canvas_cycle(wmOperatorType *ot);
 void PAINT_OT_material_view_pass_cycle(wmOperatorType *ot);
+void PAINT_OT_paint_layers_freeze_toggle(wmOperatorType *ot);
 void PAINT_OT_scene_light_rotate(wmOperatorType *ot);
 
 /**

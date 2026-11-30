@@ -773,6 +773,12 @@ bool row_participates(const Material &ma, const MaterialPaintLayer &layer, int c
  */
 Vector<int> paint_layers_wired_channels(const Material &ma);
 
+/** Whether \a channel is one #wire_instance_to_material routes into the Principled at all. */
+inline bool paint_layers_channel_is_wired(const int channel)
+{
+  return channel != PAINT_MATERIAL_CHANNEL_CUSTOM && channel != PAINT_MATERIAL_CHANNEL_AO;
+}
+
 /** A unique interface name for \a base, so a renamed or duplicated layer never collides. */
 void interface_name_unique(const bNodeTreeInterface &interface,
                            const char *base,

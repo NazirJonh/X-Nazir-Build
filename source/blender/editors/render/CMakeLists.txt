@@ -24,9 +24,11 @@ set(SRC
   render_layered_convert.cc
   render_material_bake.cc
   render_material_bake_ops.cc
+  render_material_bake_surface.cc
   render_opengl.cc
   render_ops.cc
   render_paint_layers_bake.cc
+  render_paint_layers_freeze.cc
   paint_layers_shader_bake_backend.cc
   paint_layers_shader_bake_backend_intern.hh
   render_paint_layers_export.cc

@@ -628,7 +628,9 @@ TEST(MaskCoverageSampleArea2D, AlphaByteCacheMatchesLiveSample)
         PAINT_MATERIAL_CHANNEL_ALPHA, source, coverage.get(), mtex, position);
     const float live = area_coverage_sample(
         PAINT_MATERIAL_CHANNEL_ALPHA, source, nullptr, mtex, position);
-    EXPECT_NEAR(cached, live, 1e-6f);
+    /* The cache interpolates the precomputed float greys; the live byte path interpolates the
+     * stored bytes first, so the two can differ by one byte quantum. */
+    EXPECT_NEAR(cached, live, 1.0f / 255.0f);
   }
 }
 

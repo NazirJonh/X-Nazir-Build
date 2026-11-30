@@ -32,8 +32,10 @@
 #include "BLI_index_range.hh"
 #include "BLI_map.hh"
 #include "BLI_math_geom.h"
+#include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_types.hh"
+#include "BLI_offset_indices.hh"
 #include "BLI_string_ref.hh"
 #include "BLI_task.hh"
 #include "BLI_time.h"
@@ -46,6 +48,7 @@
 #include "BKE_customdata.hh"
 #include "BKE_global.hh"
 #include "BKE_mesh.hh"
+#include "BKE_mesh_tangent.hh"
 #include "BKE_object.hh"
 
 #include "DEG_depsgraph_query.hh"
@@ -55,10 +58,10 @@ namespace blender {
 namespace {
 
 /**
- * A surface carries two float3 grids (evaluated position and CD_ORCO) plus the valid mask:
- * 1024² × (2 × 12 + 1) bytes ≈ 26 MB per surface, so both the resolution and the cache are
- * deliberately small. Two entries cover the usual "one object, previous UV map" switch without
- * letting a multi-object scene pin hundreds of MB.
+ * A surface carries four grids (evaluated position, world normal, world tangent and CD_ORCO) plus
+ * the valid mask: 1024² × (3 × float3 + float4 + 1) bytes ≈ 55 MB per surface, so both the
+ * resolution and the cache are deliberately small. Two entries cover the usual "one object,
+ * previous UV map" switch without letting a multi-object scene pin hundreds of MB.
  */
 constexpr int surface_cache_capacity = 2;
 constexpr int surface_size_min = 256;
@@ -66,8 +69,9 @@ constexpr int surface_size_max = 1024;
 
 /**
  * The one-shot surface of a corrections bake follows the canvas it writes, which a 4K map makes
- * 4096²: two float3 grids plus the valid mask, 25 bytes a texel, about 400 MiB next to the bake's
- * own strip buffers. Never cached, so only one is alive at a time.
+ * 4096²: four grids plus the valid mask, 53 bytes a texel, about 850 MiB next to the bake's own
+ * strip buffers (41 bytes and about 660 MiB when the orco grid is skipped). Never cached, so only
+ * one is alive at a time.
  */
 constexpr int bake_surface_size_min = 256;
 constexpr int bake_surface_size_max = 4096;
@@ -99,7 +103,8 @@ uint64_t attribute_stamp(const bke::AttributeAccessor &attributes, const StringR
 }
 
 /**
- * A stamp of the geometry the surface is rasterized from: positions, topology and the UV layer.
+ * A stamp of the geometry the surface is rasterized from: positions, topology, the UV layer and the
+ * shading attributes the normals read (sharp faces/edges and custom loop normals).
  *
  * The evaluated mesh is freed and reallocated on every depsgraph update, and the allocator happily
  * hands the same address back, so pointers alone can repeat for different content. A strided sample
@@ -112,10 +117,16 @@ uint64_t geometry_stamp(const Mesh &mesh, const StringRef uv_map_name)
   uint64_t stamp = get_default_hash(reinterpret_cast<const void *>(&mesh),
                                     int(mesh.verts_num),
                                     int(mesh.corners_num));
+  /* #get_default_hash holds at most the five factors of #default_hash_factors plus the seed, so the
+   * attribute stamps are folded in two calls. */
   stamp = get_default_hash(stamp,
                            attribute_stamp(attributes, "position"),
                            attribute_stamp(attributes, ".corner_vert"),
-                           attribute_stamp(attributes, uv_map_name));
+                           attribute_stamp(attributes, uv_map_name),
+                           attribute_stamp(attributes, "sharp_face"));
+  stamp = get_default_hash(stamp,
+                           attribute_stamp(attributes, "sharp_edge"),
+                           attribute_stamp(attributes, "custom_normal"));
 
   const Span<float3> positions = mesh.vert_positions();
   const int step = std::max<int>(1, int(positions.size()) / stamp_sample_num);
@@ -126,7 +137,9 @@ uint64_t geometry_stamp(const Mesh &mesh, const StringRef uv_map_name)
 }
 
 /**
- * The identity of a surface: which object, which UV map, which resolution and which geometry.
+ * The identity of a surface: which object, which UV map, which resolution, which geometry and
+ * which world transform. The normals are world-space, so a moved or rotated object must not keep a
+ * surface rasterized under its previous transform.
  */
 uint64_t surface_key(const Object &object,
                      const Mesh &mesh,
@@ -140,6 +153,12 @@ uint64_t surface_key(const Object &object,
   key = get_default_hash(key, geometry_stamp(mesh, uv_name));
   key = get_default_hash(key, texspace_location.x, texspace_location.y, texspace_location.z);
   key = get_default_hash(key, texspace_size.x, texspace_size.y, texspace_size.z);
+  const float4x4 object_to_world = object.object_to_world();
+  for (const int column : IndexRange(4)) {
+    for (const int row : IndexRange(4)) {
+      key = get_default_hash(key, object_to_world[column][row]);
+    }
+  }
   return key;
 }
 
@@ -183,9 +202,11 @@ static float2 surface_tile_origin(const int tile_number)
   return float2(float(tile % surface_udim_row_len), float(tile / surface_udim_row_len));
 }
 
-/** The surface's own use of #BKE_paint_composite_pad_islands: the position grids follow the mask. */
+/** The surface's own use of #BKE_paint_composite_pad_islands: the per-texel grids follow the mask. */
 static int64_t surface_pad_islands(MutableSpan<float3> positions,
                                    MutableSpan<float3> generated_positions,
+                                   MutableSpan<float3> normals,
+                                   MutableSpan<float4> tangents,
                                    MutableSpan<uint8_t> valid,
                                    const int width,
                                    const int height,
@@ -196,6 +217,8 @@ static int64_t surface_pad_islands(MutableSpan<float3> positions,
                                    const int valid_max_y)
 {
   const bool copy_generated = !generated_positions.is_empty();
+  const bool copy_normals = !normals.is_empty();
+  const bool copy_tangents = !tangents.is_empty();
   return BKE_paint_composite_pad_islands(
       valid,
       width,
@@ -208,19 +231,26 @@ static int64_t surface_pad_islands(MutableSpan<float3> positions,
         if (copy_generated) {
           generated_positions[dst] = generated_positions[src];
         }
+        if (copy_normals) {
+          normals[dst] = normals[src];
+        }
+        if (copy_tangents) {
+          tangents[dst] = tangents[src];
+        }
       });
 }
 
 /**
  * Rasterize \a mesh's render-active UV map into a surface. \a texspace_location, \a texspace_size
  * and \a bbox_valid come from the caller's box lookup, shared with the key the surface is cached
- * under.
+ * under. \a object supplies the world-space transform the normals and tangents are rotated by.
  *
  * \param padding_texels: island growth for a map read with filtering (#surface_pad_islands).
  * \param store_generated: keep the #CD_ORCO sample per texel, which only a Generated Gradient
  *                         reads; without it the texture-space box is the generated coordinate.
  */
-std::shared_ptr<PaintMaterialCompositeSurface> surface_build(const Mesh &mesh,
+std::shared_ptr<PaintMaterialCompositeSurface> surface_build(const Object &object,
+                                                             const Mesh &mesh,
                                                              const char *uv_map_name,
                                                              const int size,
                                                              const uint64_t key,
@@ -243,6 +273,7 @@ std::shared_ptr<PaintMaterialCompositeSurface> surface_build(const Mesh &mesh,
   surface->height = size;
   surface->key = key;
   surface->tile_number = tile_number;
+  surface->object_to_world = object.object_to_world();
   surface->revision = ++next_surface_revision;
   /* The UVs are moved into the 0..1 square before rasterizing, so a tile other than the base one
    * fills the same texel grid and every reader of the surface stays tile-agnostic. */
@@ -250,12 +281,13 @@ std::shared_ptr<PaintMaterialCompositeSurface> surface_build(const Mesh &mesh,
 
   const int64_t texel_count = int64_t(size) * size;
   surface->positions = Vector<float3>(texel_count, float3(0.0f));
+  surface->normals = Vector<float3>(texel_count, float3(0.0f));
   surface->valid = Vector<uint8_t>(texel_count, uint8_t(0));
 
   /* CD_ORCO is what EEVEE's `Generated` output reads. It is absent on an undeformed mesh, where
    * the texspace bbox below produces the same coordinate; on a deformed mesh it holds the
    * pre-deformation position and must not be replaced by the deformed one. Only a Generated
-   * Gradient row reads it, so a bake without one skips the third grid. */
+   * Gradient row reads it, so a bake without one skips the orco grid. */
   const float3 *orco = static_cast<const float3 *>(
       CustomData_get_layer(&mesh.vert_data, CD_ORCO));
   if (store_generated && orco != nullptr && mesh.verts_num > 0) {
@@ -279,9 +311,63 @@ std::shared_ptr<PaintMaterialCompositeSurface> surface_build(const Mesh &mesh,
   }
 
   MutableSpan<float3> dst_positions = surface->positions.as_mutable_span();
+  MutableSpan<float3> dst_normals = surface->normals.as_mutable_span();
   MutableSpan<uint8_t> dst_valid = surface->valid.as_mutable_span();
   MutableSpan<float3> dst_generated = surface->generated_positions.as_mutable_span();
   const bool has_orco = !dst_generated.is_empty();
+  /* Corner normals are the smooth/flat shading the shader reads; a mesh that carries none falls
+   * back to the triangle's face normal, which is then the same at all three corners. */
+  const Span<float3> corner_normals = mesh.corner_normals();
+  const bool has_corner_normals = corner_normals.size() == corner_verts.size();
+
+  /* The per-corner UV tangent frame a tangent-space normal map reads, computed by mikktspace from
+   * the same UV map the rasterizer uses. A constant UV offset (the UDIM tile origin) does not move
+   * dPdu/dPdv, so the unshifted span is passed as it is and the frame is the same in every tile.
+   * The tris/quads entry point refuses an n-gon mesh outright; the triangulated variant handles
+   * any polygon size, so it is the fallback there. Without corner normals mikktspace has no frame
+   * to build, and the surface is left without tangents rather than given wrong ones. */
+  Array<float4> corner_tangents;
+  if (has_corner_normals) {
+    const OffsetIndices<int> faces = mesh.faces();
+    bool has_ngon = false;
+    for (const int face : faces.index_range()) {
+      if (faces[face].size() > 4) {
+        has_ngon = true;
+        break;
+      }
+    }
+    if (has_ngon) {
+      const VArray<bool> sharp_faces = *attributes.lookup_or_default<bool>(
+          "sharp_face", bke::AttrDomain::Face, false);
+      Array<Array<float4>> by_map = bke::mesh::calc_uv_tangents(positions,
+                                                                faces,
+                                                                corner_verts,
+                                                                corner_tris,
+                                                                mesh.corner_tri_faces(),
+                                                                VArraySpan<bool>(sharp_faces),
+                                                                mesh.vert_normals(),
+                                                                mesh.face_normals(),
+                                                                corner_normals,
+                                                                {uvs});
+      if (!by_map.is_empty()) {
+        corner_tangents = std::move(by_map[0]);
+      }
+    }
+    else {
+      corner_tangents = Array<float4>(corner_verts.size(), float4(0.0f, 0.0f, 0.0f, 1.0f));
+      bke::mesh::calc_uv_tangent_tris_quads(
+          positions, faces, corner_verts, corner_normals, uvs, corner_tangents, nullptr);
+    }
+    if (corner_tangents.size() != corner_verts.size()) {
+      corner_tangents = {};
+    }
+  }
+  if (!corner_tangents.is_empty()) {
+    surface->tangents = Vector<float4>(texel_count, float4(0.0f, 0.0f, 0.0f, 1.0f));
+  }
+  MutableSpan<float4> dst_tangents = surface->tangents.as_mutable_span();
+  const bool has_tangents = !dst_tangents.is_empty();
+
   const float inv_size = 1.0f / float(size);
   /* The box the islands grew into, so a padding pass walks it instead of the whole canvas. */
   int valid_min_x = size;
@@ -343,9 +429,29 @@ std::shared_ptr<PaintMaterialCompositeSurface> surface_build(const Mesh &mesh,
     const float3 p0 = positions[v0];
     const float3 p1 = positions[v1];
     const float3 p2 = positions[v2];
+    float3 n0;
+    float3 n1;
+    float3 n2;
+    if (has_corner_normals) {
+      n0 = corner_normals[c0];
+      n1 = corner_normals[c1];
+      n2 = corner_normals[c2];
+    }
+    else {
+      float face_normal[3];
+      if (normal_tri_v3(face_normal, p0, p1, p2) == 0.0f) {
+        n0 = n1 = n2 = float3(0.0f);
+      }
+      else {
+        n0 = n1 = n2 = float3(face_normal);
+      }
+    }
     const float3 o0 = has_orco ? orco[v0] : float3(0.0f);
     const float3 o1 = has_orco ? orco[v1] : float3(0.0f);
     const float3 o2 = has_orco ? orco[v2] : float3(0.0f);
+    const float4 t0 = has_tangents ? corner_tangents[c0] : float4(0.0f, 0.0f, 0.0f, 1.0f);
+    const float4 t1 = has_tangents ? corner_tangents[c1] : float4(0.0f, 0.0f, 0.0f, 1.0f);
+    const float4 t2 = has_tangents ? corner_tangents[c2] : float4(0.0f, 0.0f, 0.0f, 1.0f);
     constexpr float edge_epsilon = -1e-6f;
 
     for (int y = y_min; y <= y_max; y++) {
@@ -362,6 +468,18 @@ std::shared_ptr<PaintMaterialCompositeSurface> surface_build(const Mesh &mesh,
         }
         const int64_t index = int64_t(y) * size + x;
         dst_positions[index] = p0 * w0 + p1 * w1 + p2 * w2;
+        dst_normals[index] = math::normalize(n0 * w0 + n1 * w1 + n2 * w2);
+        if (has_tangents) {
+          float3 tangent = t0.xyz() * w0 + t1.xyz() * w1 + t2.xyz() * w2;
+          const float tangent_length = math::length(tangent);
+          tangent = (tangent_length > 0.0f) ? tangent / tangent_length : float3(0.0f);
+          /* The sign is a weighted vote of the corners': the interpolated value is ±1 up to the
+           * barycentric weights, so its sign is the sign of the corner that dominates the texel.
+           * A normal map's bitangent direction does not vary smoothly across a seam, but a texel
+           * is inside one triangle in the overwhelming majority of cases. */
+          const float sign = (t0.w * w0 + t1.w * w1 + t2.w * w2) < 0.0f ? -1.0f : 1.0f;
+          dst_tangents[index] = float4(tangent, sign);
+        }
         if (has_orco) {
           dst_generated[index] = o0 * w0 + o1 * w1 + o2 * w2;
         }
@@ -384,6 +502,8 @@ std::shared_ptr<PaintMaterialCompositeSurface> surface_build(const Mesh &mesh,
      * the island edge instead of nothing. They are part of the count for the same reason. */
     valid_count += surface_pad_islands(dst_positions,
                                        dst_generated,
+                                       dst_normals,
+                                       dst_tangents,
                                        dst_valid,
                                        size,
                                        size,
@@ -392,6 +512,34 @@ std::shared_ptr<PaintMaterialCompositeSurface> surface_build(const Mesh &mesh,
                                        valid_min_y,
                                        valid_max_x,
                                        valid_max_y);
+  }
+  /* The grid is object-space while it is rasterized; the shader reads a world-space normal. The
+   * transform is linear, so rotating the interpolated value is the same as rotating the three
+   * corner normals first. Zero normals (invalid texels) stay zero. */
+  math::transform_normals(float3x3(object.object_to_world()), dst_normals);
+  if (has_tangents) {
+    /* EEVEE transforms a mesh tangent with the object's inverse linear matrix (`attr_load_tangent`
+     * does `safe_normalize(tangent.xyz * vert.world_to_object)`), which in column-vector terms is
+     * `transpose(invert(linear))`: the same normal matrix the normals use. The result is
+     * renormalized because the matrix is not a similarity transform under an anisotropic scale.
+     * A negative determinant (a mirrored object) flips the bitangent handedness, which EEVEE's
+     * OBJECT_NEGATIVE_SCALE flag encodes; the UV layout's sign is corrected to match. */
+    const float3x3 linear = float3x3(object.object_to_world());
+    const float3x3 tangent_transform = math::transpose(math::invert(linear));
+    const float handedness = math::determinant(linear) < 0.0f ? -1.0f : 1.0f;
+    for (float4 &tangent : dst_tangents) {
+      const float3 transformed = tangent_transform * tangent.xyz();
+      const float length = math::length(transformed);
+      if (length > 0.0f) {
+        tangent.x = transformed.x / length;
+        tangent.y = transformed.y / length;
+        tangent.z = transformed.z / length;
+        tangent.w *= handedness;
+      }
+      else {
+        tangent.x = tangent.y = tangent.z = 0.0f;
+      }
+    }
   }
   surface->valid_texel_count = valid_count;
 
@@ -546,7 +694,8 @@ std::shared_ptr<const PaintMaterialCompositeSurface> BKE_paint_layers_gradient_s
 
   /* Rasterizing is O(UV area), so it runs outside the lock: other objects' lookups never wait on
    * it. Two threads missing the same key build twice and the first insert wins. */
-  std::shared_ptr<PaintMaterialCompositeSurface> built = surface_build(mesh,
+  std::shared_ptr<PaintMaterialCompositeSurface> built = surface_build(object,
+                                                                       mesh,
                                                                        uv_map_name,
                                                                        clamped_size,
                                                                        identity.key,
@@ -596,7 +745,8 @@ std::shared_ptr<const PaintMaterialCompositeSurface> BKE_paint_layers_gradient_s
                            identity.key;
   const double time_start = BLI_time_now_seconds();
   const size_t memory_start = MEM_get_memory_in_use();
-  std::shared_ptr<PaintMaterialCompositeSurface> built = surface_build(mesh,
+  std::shared_ptr<PaintMaterialCompositeSurface> built = surface_build(object,
+                                                                       mesh,
                                                                        uv_map_name,
                                                                        clamped_size,
                                                                        key,
@@ -615,16 +765,22 @@ std::shared_ptr<const PaintMaterialCompositeSurface> BKE_paint_layers_gradient_s
     const double seconds = BLI_time_now_seconds() - time_start;
     const double surface_mib = double(built->positions.size()) * double(sizeof(float3)) /
                                (1024.0 * 1024.0);
+    const double normals_mib = double(built->normals.size()) * double(sizeof(float3)) /
+                               (1024.0 * 1024.0);
+    const double tangents_mib = double(built->tangents.size()) * double(sizeof(float4)) /
+                                (1024.0 * 1024.0);
     const double generated_mib = double(built->generated_positions.size()) *
                                  double(sizeof(float3)) / (1024.0 * 1024.0);
     const double delta_mib = double(int64_t(MEM_get_memory_in_use()) - int64_t(memory_start)) /
                              (1024.0 * 1024.0);
     printf("[paint-layers bake surface] size=%d padding=%d time=%.3fs surface=%.1fMiB "
-           "generated=%.1fMiB delta=%.1fMiB peak=%.1fMiB\n",
+           "normals=%.1fMiB tangents=%.1fMiB generated=%.1fMiB delta=%.1fMiB peak=%.1fMiB\n",
            clamped_size,
            padding_texels,
            seconds,
            surface_mib,
+           normals_mib,
+           tangents_mib,
            generated_mib,
            delta_mib,
            double(MEM_get_peak_memory()) / (1024.0 * 1024.0));
@@ -688,9 +844,10 @@ static uint64_t content_hash_mix(uint64_t hash, const void *data, const size_t b
 
 /**
  * The identity of what a bake of the surface depends on, from the geometry's values alone: the
- * counts, every position, the topology, the UV layer and the texture space. Nothing here is an
- * address or a sharing version, so an evaluated mesh that was freed and rebuilt with the same shape
- * hashes the same.
+ * counts, every position, the topology, the UV layer, the texture space the generated coordinates
+ * read, the loop normals (which fold in sharp flags and custom normals) and the object's world
+ * transform (the stored normals are world-space). Nothing here is an address or a sharing version,
+ * so an evaluated mesh that was freed and rebuilt with the same shape hashes the same.
  */
 static uint64_t surface_content_hash(const Object &object,
                                      const Mesh &mesh,
@@ -704,6 +861,10 @@ static uint64_t surface_content_hash(const Object &object,
   hash = content_hash_mix(hash, positions.data(), size_t(positions.size()) * sizeof(float3));
   const Span<int> corner_verts = mesh.corner_verts();
   hash = content_hash_mix(hash, corner_verts.data(), size_t(corner_verts.size()) * sizeof(int));
+  const Span<float3> corner_normals = mesh.corner_normals();
+  hash = content_hash_mix(hash,
+                          corner_normals.data(),
+                          size_t(corner_normals.size()) * sizeof(float3));
   const bke::AttributeAccessor attributes = mesh.attributes();
   const bke::AttributeReader<float2> uv_attribute = attributes.lookup<float2>(
       uv_name, bke::AttrDomain::Corner);
@@ -715,7 +876,9 @@ static uint64_t surface_content_hash(const Object &object,
   float3 texspace_size(1.0f);
   BKE_paint_layers_gradient_generated_box_get(&object, mesh, texspace_location, texspace_size);
   hash = get_default_hash(hash, texspace_location.x, texspace_location.y, texspace_location.z);
-  return get_default_hash(hash, texspace_size.x, texspace_size.y, texspace_size.z);
+  hash = get_default_hash(hash, texspace_size.x, texspace_size.y, texspace_size.z);
+  const float4x4 object_to_world = object.object_to_world();
+  return content_hash_mix(hash, object_to_world.base_ptr(), sizeof(float4x4));
 }
 
 uint64_t BKE_paint_layers_gradient_surface_identity(const Object &object,
@@ -725,9 +888,9 @@ uint64_t BKE_paint_layers_gradient_surface_identity(const Object &object,
 {
   const int clamped_size = std::clamp(size, bake_surface_size_min, bake_surface_size_max);
   /* The address-based key of the preview cache moves whenever the depsgraph rebuilds the evaluated
-   * mesh, which a bake's own tags cause: comparing it would re-bake forever. The key is only the
-   * cheap test of "was the mesh rebuilt"; the value compared is the geometry's content, hashed again
-   * only when the key moved. */
+   * mesh or the object is transformed, which a bake's own tags cause: comparing it would re-bake
+   * forever. The key is only the cheap test of "was the mesh rebuilt or the object moved"; the value
+   * compared is the geometry's content, hashed again only when the key moved. */
   const uint64_t pointer_key = surface_identity(object, mesh, uv_map_name, clamped_size).key;
   static std::mutex content_mutex;
   static Map<uint32_t, std::pair<uint64_t, uint64_t>> content_cache;

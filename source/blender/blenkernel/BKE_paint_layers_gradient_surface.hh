@@ -52,9 +52,10 @@ struct Object;
  *
  * \param mesh: evaluated mesh; its triangles and positions are what the shader sees.
  * \param size: requested square resolution, clamped to 256..1024. The surface carries both the
- *             evaluated object-space position (for Object rows) and, when the mesh has a
- *             #CD_ORCO layer, the shader's generated coordinate input; the texture-space bounding
- *             box is the fallback for an undeformed mesh.
+ *             evaluated object-space position (for Object rows), the world-space surface normal,
+ *             the world-space tangent frame a tangent-space normal map reads, and, when the mesh
+ *             has a #CD_ORCO layer, the shader's generated coordinate input; the texture-space
+ *             bounding box is the fallback for an undeformed mesh.
  *
  * Repeated calls with the same object, UV map, size and geometry revision return the same shared
  * surface. The caller may hold it while the cache replaces its own entry.
@@ -72,9 +73,9 @@ BKE_paint_layers_gradient_surface_get(const Object &object,
  * pin in memory.
  *
  * \param size: requested square resolution, clamped to 256..4096. The surface carries the position
- *              grid and the valid mask (13 bytes a texel), plus the orco grid unless
- *              \a need_generated is false (25 bytes a texel): about 400 MiB at 4096, held only
- *              for as long as the bake runs.
+ *              grid, the world-space normal grid, the world-space tangent frame and the valid mask
+ *              (41 bytes a texel), plus the orco grid unless \a need_generated is false (53 bytes
+ *              a texel): about 850 MiB at 4096, held only for as long as the bake runs.
  * \param padding_texels: how far the islands are grown outward by copying their nearest valid
  *                        texel, one ring a pass. A written map is read with bilinear filtering and
  *                        mipmaps, which would otherwise blend the empty side of every UV border
@@ -121,18 +122,19 @@ Vector<int> BKE_paint_layers_gradient_surface_uv_tiles(const Mesh &mesh,
 int BKE_paint_layers_gradient_surface_object_tile(const Object *object);
 
 /**
- * The identity a surface is keyed on: the object, the UV map, the resolution and the geometry the
- * surface would be rasterized from (positions, topology and the UV layer, plus the texture space a
- * Generated coordinate reads).
+ * The identity a surface is keyed on: the object, the UV map, the resolution, the geometry the
+ * surface would be rasterized from (positions, topology, the UV layer, the shading attributes the
+ * normals read, plus the texture space a Generated coordinate reads) and the object's world
+ * transform, because the stored normals are world-space.
  *
- * A bake keeps the identity it rendered a row from and compares it with this one, so an edit of
- * the mesh or of its UV layer invalidates the maps while a moved object does not: object space and
- * generated space are both the object's own.
+ * A bake keeps the identity it rendered a row from and compares it with this one, so an edit of the
+ * mesh, of its UV layer, of its shading (sharp flags or custom normals) or a move/rotation of the
+ * object invalidates the maps.
  *
  * Computed from the geometry's values, never from addresses or sharing versions: the depsgraph
  * rebuilds the evaluated mesh on every update, and an identity that moved with it would make a bake
  * (whose own tags cause an update) stale again as soon as it lands. The hash is cached per object
- * and recomputed only when the mesh was rebuilt.
+ * and recomputed only when the mesh was rebuilt or the transform moved.
  */
 uint64_t BKE_paint_layers_gradient_surface_identity(const Object &object,
                                                    const Mesh &mesh,

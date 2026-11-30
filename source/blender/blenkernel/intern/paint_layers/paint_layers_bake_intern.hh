@@ -131,6 +131,22 @@ Vector<PaintLayersBakeTilePair> bake_target_tile_pairs(const PaintLayersBakeTarg
  */
 Vector<int> bake_targets_image_tiles(Span<PaintLayersBakeTarget> objects);
 
+/**
+ * Give every target its UDIM block: the bounding box of the UDIM tiles the object's UVs have
+ * geometry in, shelf-packed in rows of #BAKE_TILE_BLOCK_COLUMNS tiles and capped at
+ * #BAKE_TILE_BLOCK_TILES_MAX tiles in all. Fills `uv_tiles`, `uv_tile_min`, `block_size` and
+ * `block_origin` on success. On failure (a UV outside the grid, a block wider than the columns,
+ * more than the tile cap) returns false and leaves every target unchanged; callers report
+ * #PAINT_LAYERS_BAKE_OBJECTS_TILES.
+ *
+ * One placement rule for the row bake and for Frozen's per-object snapshot. \a start_column
+ * leaves the leading tiles of the first row free; Frozen passes one when more than one object is
+ * placed, so tile 1001 stays a defined empty fallback for objects that have no block yet, and zero
+ * for a lone object, whose block takes 1001 itself.
+ */
+bool paint_layers_bake_targets_blocks_assign(MutableSpan<PaintLayersBakeTarget> targets,
+                                             int start_column = 0);
+
 /** The map \a channel's bake stores as float rather than bytes; see #bake_service_image. */
 bool bake_channel_needs_float(const MaterialPaintLayer &layer,
                               const MaterialPaintChannelInfo &info);
@@ -390,9 +406,9 @@ struct BakeMaterialRuntime {
   Map<uint64_t, StartedRender> started;
   /**
    * The surface identity each Object/Generated row was rendered from, by row marker
-   * (#BKE_paint_layers_gradient_surface_identity). An edit of the geometry or of the UV layer
-   * moves it and the row's bake is stale without any description change; a moved object does not,
-   * since object space is the object's own.
+   * (#BKE_paint_layers_gradient_surface_identity). An edit of the geometry, of the UV layer or of
+   * the shading (sharp flags, custom normals), or a move/rotation of the object, moves it and the
+   * row's bake is stale without any description change, since the surface normals are world-space.
    */
   Map<UUID, uint64_t> object_identity;
   /**

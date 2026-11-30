@@ -491,6 +491,10 @@ bool paint_layers_status_report(Material &ma,
                                 const PaintLayersTargetStatus status,
                                 ReportList *reports)
 {
+  if (status == PaintLayersTargetStatus::Frozen) {
+    BKE_report(reports, RPT_ERROR, TIP_("Material stack is frozen. Turn off Frozen to edit it."));
+    return true;
+  }
   if (status != PaintLayersTargetStatus::Locked && status != PaintLayersTargetStatus::Hidden) {
     return false;
   }

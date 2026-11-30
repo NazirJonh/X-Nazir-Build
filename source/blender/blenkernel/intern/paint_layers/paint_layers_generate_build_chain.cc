@@ -30,6 +30,7 @@
 #include "BKE_node_tree_interface.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_object_mask.hh"
 #include "BKE_paint_material_composite.hh"
 
@@ -93,6 +94,23 @@ bNode *PaintLayersTreeBuilder::image_map_node_add(bNodeTree &tree, Image &image)
 
 NodeOutput PaintLayersTreeBuilder::bake_tile_uv_add(bNodeTree &tree, Vector<bNode *> &r_nodes)
 {
+  const std::string path = paint_layers_bake_tile_attribute_path(ma_);
+  const std::string row_path = paint_layers_bake_tile_row_attribute_path(ma_);
+  return this->tile_uv_add(tree, r_nodes, path.c_str(), row_path.c_str());
+}
+
+NodeOutput PaintLayersTreeBuilder::frozen_tile_uv_add(bNodeTree &tree, Vector<bNode *> &r_nodes)
+{
+  const std::string path = BKE_paint_layers_frozen_tile_attribute_path(ma_);
+  const std::string row_path = BKE_paint_layers_frozen_tile_row_attribute_path(ma_);
+  return this->tile_uv_add(tree, r_nodes, path.c_str(), row_path.c_str());
+}
+
+NodeOutput PaintLayersTreeBuilder::tile_uv_add(bNodeTree &tree,
+                                               Vector<bNode *> &r_nodes,
+                                               const char *path,
+                                               const char *row_path)
+{
   Vector<bNode *> created;
   const auto discard = [&]() {
     for (bNode *node : created) {
@@ -125,11 +143,11 @@ NodeOutput PaintLayersTreeBuilder::bake_tile_uv_add(bNodeTree &tree, Vector<bNod
 
   NodeShaderAttribute *attribute_data = static_cast<NodeShaderAttribute *>(attribute->storage);
   attribute_data->type = SHD_ATTRIBUTE_OBJECT;
-  STRNCPY(attribute_data->name, paint_layers_bake_tile_attribute_path(ma_).c_str());
+  STRNCPY(attribute_data->name, path);
   NodeShaderAttribute *attribute_row_data = static_cast<NodeShaderAttribute *>(
       attribute_row->storage);
   attribute_row_data->type = SHD_ATTRIBUTE_OBJECT;
-  STRNCPY(attribute_row_data->name, paint_layers_bake_tile_row_attribute_path(ma_).c_str());
+  STRNCPY(attribute_row_data->name, row_path);
   add->custom1 = NODE_MATH_ADD;
   add_row->custom1 = NODE_MATH_ADD;
 
@@ -172,6 +190,17 @@ NodeOutput PaintLayersTreeBuilder::bake_tile_uv_add(bNodeTree &tree, Vector<bNod
     r_nodes.append(node);
   }
   return {combine, com_out};
+}
+
+NodeOutput BKE_paint_layers_frozen_tile_uv_add(bNodeTree &tree,
+                                               const Material &ma,
+                                               Vector<bNode *> &r_nodes)
+{
+  /* The frozen tree is not a row build: the builder is only a carrier of the node pattern and the
+   * grid, and its context stays alive for the call. */
+  PaintLayersBuildContext ctx;
+  PaintLayersTreeBuilder builder(ma, tree, ctx);
+  return builder.frozen_tile_uv_add(tree, r_nodes);
 }
 
 /**

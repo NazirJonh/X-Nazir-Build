@@ -52,6 +52,7 @@
 #include "BKE_object.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_asset.hh"
 #include "BKE_paint_layers_edit.hh"
 #include "BKE_paint_layers_gradient.hh"
@@ -2779,7 +2780,9 @@ class PaintLayersStackSource final : public StackSource,
 
   bool can_reorder(const ID &owner) const override
   {
-    return this->is_editable(owner);
+    /* Reordering is a stack edit like any other: Frozen refuses it, while the rows stay readable
+     * and selectable. */
+    return this->is_editable(owner) && BKE_paint_layers_edit_allowed(layers_owner(owner));
   }
 
   bool row_reorder(bContext &C,

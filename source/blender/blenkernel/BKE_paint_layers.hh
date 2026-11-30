@@ -4071,11 +4071,11 @@ inline bool BKE_paint_layers_stack_is_tiled(const Span<int> tiles)
 
 /**
  * Collect the images of \a bmain a file write owns the pixels of into \a r_images, once each: the
- * bake caches #BKE_paint_layers_bake_cache_maps_collect names, plus every map an owned layer slot
- * holds that #BKE_paint_layers_pack_maps can embed -- an editable one, generated or an assigned
- * file. These are the images the save prompt and its disk write skip, because their edits belong
- * to the project. A map a linked library holds is not editable, so it stays out and keeps the
- * usual save prompt.
+ * bake caches #BKE_paint_layers_bake_cache_maps_collect names, every map an owned layer slot holds
+ * that #BKE_paint_layers_pack_maps can embed -- an editable one, generated or an assigned file -- and
+ * every channel image of a frozen snapshot. These are the images the save prompt and its disk write
+ * skip, because their edits belong to the project. A map a linked library holds is not editable, so
+ * it stays out and keeps the usual save prompt.
  */
 void BKE_paint_layers_internal_images_collect(const Main &bmain, Set<const Image *> &r_images);
 
@@ -4084,13 +4084,15 @@ void BKE_paint_layers_internal_images_collect(const Main &bmain, Set<const Image
  *
  * A generated map's pixels exist only in the buffer, and painting moves an assigned file map's
  * pixels away from the file on disk: both are embedded here, or the edits would be lost with the
- * project, and a layered material's maps always reopen complete. A map already current with the
- * file (or with its disk file) is left alone, so the cost follows what changed, not what exists.
- * Packing turns it into a packed file-source image.
+ * project, and a layered material's maps always reopen complete. A frozen snapshot's channel images
+ * have no rebuild path at all, so they are embedded even when they are not dirty; one already packed
+ * unchanged is left alone. A map already current with the file (or with its disk file) is left alone,
+ * so the cost follows what changed, not what exists. Packing turns it into a packed file-source
+ * image.
  *
  * \param for_autosave: write into the images' auto-save packed files instead, which leaves the
- * session's images as they are (auto-save and session recovery); only generated maps the image
- * editor's own auto-save flush did not cover are handled.
+ * session's images as they are (auto-save and session recovery); for ordinary maps, only generated
+ * maps the image editor's own auto-save flush did not cover are handled.
  * \return The number of maps packed. A map that could not be packed is reported to \a reports.
  */
 int BKE_paint_layers_pack_maps(const Main &bmain, bool for_autosave, ReportList *reports);

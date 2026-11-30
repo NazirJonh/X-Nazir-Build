@@ -788,6 +788,113 @@ bpy.types.WindowManager.material_layer_source_settings_expanded = bpy.props.Bool
     default=False,
 )
 
+# The Frozen panel's fold, on the WindowManager for the same reason as the two above: whether the
+# snapshot's details are unfolded is a view state of the window, not a saved property of a material.
+bpy.types.WindowManager.material_layer_frozen_settings_expanded = bpy.props.BoolProperty(
+    name="Frozen Settings",
+    description="Show the snapshot's storage, scope and pending-object details",
+    default=False,
+)
+
+
+class MATERIAL_PT_frozen(MaterialButtonsPanel, Panel):
+    """Freeze the layered stack into its snapshot, above every panel of the Material tab.
+
+    Shown only while the context material is layered. A headerless panel registered right after the
+    tab's material data-block panel, so the action sits under that data-block and above the Surface
+    and settings panels, reachable whether or not a panel below is open. The snapshot's settings and
+    status fold behind the chevron at the button's right, like the Channel Overview folds behind
+    its own; their state lives on the window manager, not in the material.
+
+    The snapshot behind the button may be filled by the shader bake (the UI path, shared or
+    per-object through the surface proxy) or by the CPU composite (window-less, background, or a
+    shader fallback). The panel describes both, because no runtime backend flag is exposed to RNA;
+    it deliberately makes no claim about which one produced a given snapshot.
+    """
+
+    bl_idname = "MATERIAL_PT_frozen"
+    bl_label = "Frozen"
+    bl_options = {'HIDE_HEADER'}
+    # The same set the Material tab's own panels use, so the Cycles add-on and external engines can
+    # join it the way they join them; the tab's panels are engine-independent data editors.
+    COMPAT_ENGINES = {'BLENDER_RENDER', 'BLENDER_EEVEE', 'BLENDER_WORKBENCH'}
+
+    @staticmethod
+    def _frozen_size_text(size):
+        """The snapshot's packed size, in the unit that keeps it short."""
+        value = float(max(size, 0))
+        for unit in ("B", "KiB", "MiB", "GiB"):
+            if value < 1024.0 or unit == "GiB":
+                if unit == "B":
+                    return "{:.0f} {:s}".format(value, unit)
+                return "{:.1f} {:s}".format(value, unit)
+            value /= 1024.0
+        return "{:.1f} GiB".format(value)
+
+    @classmethod
+    def poll(cls, context):
+        ma = context.material
+        return (ma is not None and ma.is_layered and not ma.grease_pencil and
+                context.engine in cls.COMPAT_ENGINES)
+
+    def draw(self, context):
+        owner = context.material
+        if owner is None:
+            return
+        layout = self.layout
+        layout.use_property_split = False
+        frozen = owner.paint_layers_frozen
+        wm = context.window_manager
+        expanded = wm.material_layer_frozen_settings_expanded
+
+        # One row for the action and its fold: the button is what the user comes here for, the
+        # chevron only unfolds what the snapshot holds. Unembossed like the Channel Overview's
+        # chevron and the Source Picker's grid toggle, so it reads as a fold arrow.
+        row = layout.row(align=True)
+        row.context_pointer_set("material", owner)
+        if frozen:
+            row.operator("paint.paint_layers_freeze_toggle",
+                         text="Unfreeze", icon='LOOP_BACK')
+        else:
+            row.operator("paint.paint_layers_freeze_toggle", text="Freeze", icon='FREEZE')
+        row.prop(wm,
+                 "material_layer_frozen_settings_expanded",
+                 text="",
+                 icon='DOWNARROW_HLT' if expanded else 'RIGHTARROW',
+                 emboss=False)
+        if not expanded:
+            return
+
+        col = layout.box().column(align=True)
+        col.use_property_split = True
+        # The canvas size of the maps the stack mints. A frozen snapshot has already been written
+        # at one -- by the shader bake or, on the CPU path, by the composite -- so it is shown but
+        # not editable until unfreeze.
+        size_row = col.row()
+        size_row.enabled = not frozen
+        size_row.prop(owner, "paint_layers_image_size")
+
+        if not frozen:
+            return
+        info = col.column(heading="Frozen")
+        scope = owner.paint_layers_frozen_scope
+        info.label(text="Shared snapshot" if scope == 'SHARED'
+                   else "Per-object snapshot", icon='FREEZE')
+        info.label(text="Snapshot size: {:s}".format(
+            self._frozen_size_text(owner.paint_layers_frozen_size)))
+        pending = owner.paint_layers_frozen_pending_objects
+        blocked = owner.paint_layers_frozen_blocked_objects
+        if pending > blocked:
+            info.label(text="{:d} object(s) pending a frozen tile".format(pending - blocked),
+                       icon='TIME')
+        if blocked:
+            info.label(text="{:d} object(s) cannot store a frozen tile".format(blocked),
+                       icon='ERROR')
+        info.label(text="Node-tree and source-material edits apply only after unfreeze",
+                   icon='INFO')
+        if owner.source_cache_is_stale:
+            info.label(text="Source-graph cache is stale", icon='ERROR')
+
 
 def draw_material_row_source_slot(layout, context, layer):
     """The Source Material slot of a Material row, with its source settings.
@@ -849,6 +956,7 @@ class LAYER_MATERIAL_PT_row_opacity(LayerMaterialButtonsPanel, Panel):
             return
         layout = self.layout
         layout.use_property_split = True
+        self._disable_editing_if_frozen(layout, owner)
         overview = (context.window_manager, material_layer_visible_channels(owner))
         LAYER_MATERIAL_PT_layers._draw_opacity_lock(layout, layer, overview)
 
@@ -876,11 +984,12 @@ class LAYER_MATERIAL_PT_fill_source(LayerMaterialButtonsPanel, Panel):
         return layer.source in {'CONSTANT', 'MATERIAL'}
 
     def draw(self, context):
-        _owner, layer = self._active_layer(context)
+        owner, layer = self._active_layer(context)
         if layer is None:
             return
         layout = self.layout
         layout.use_property_split = True
+        self._disable_editing_if_frozen(layout, owner)
         draw_material_layer_fill_source(layout, layer)
         if layer.source == 'MATERIAL':
             draw_material_row_source_slot(layout, context, layer)
@@ -969,6 +1078,7 @@ class LAYER_MATERIAL_PT_layers(LayerMaterialButtonsPanel, Panel):
         owner, layer = self._active_layer(context)
         if owner is None:
             return
+        self._disable_editing_if_frozen(layout, owner)
         if layer is None:
             layout.label(text="No active layer", icon='INFO')
             return
@@ -1234,6 +1344,7 @@ class LAYER_MATERIAL_PT_smart_asset_params(LayerMaterialButtonsPanel, Panel):
     def draw(self, context):
         layout = self.layout
         ma = self._owner_material(context)
+        self._disable_editing_if_frozen(layout, ma)
         # The instance the active row belongs to opens its section and marks its header; -1 reads
         # as "no row active" and leaves every section closed. A mask item answers for its Smart
         # Mask instance the same way a stack row does for its own.
@@ -1304,6 +1415,7 @@ class LAYER_MATERIAL_PT_smart_asset_expose(LayerMaterialButtonsPanel, Panel):
     def draw(self, context):
         layout = self.layout
         ma = self._owner_material(context)
+        self._disable_editing_if_frozen(layout, ma)
         if not draw_material_smart_asset_expose(layout, ma):
             layout.label(text="No parameters to expose", icon='INFO')
 
@@ -1388,6 +1500,7 @@ class LAYER_MATERIAL_PT_mapping(LayerMaterialButtonsPanel, Panel):
         row = self._shown_row(context)
         if row is None:
             return
+        self._disable_editing_if_frozen(self.layout, self._owner_material(context))
         draw_material_layer_mapping(self.layout, context, row)
 
 
@@ -1457,6 +1570,7 @@ class LAYER_MATERIAL_PT_decal(LayerMaterialButtonsPanel, Panel):
 
     def draw(self, context):
         layout = self.layout
+        self._disable_editing_if_frozen(layout, self._owner_material(context))
         col = layout.column(align=True)
         row = col.row(align=True)
         row.operator("paint.decal_add", text="Add Decal...", icon='ADD')
@@ -1568,6 +1682,7 @@ class LAYER_MATERIAL_PT_mapping_advanced(LayerMaterialButtonsPanel, Panel):
         row = LAYER_MATERIAL_PT_mapping._shown_row(context)
         if row is None:
             return
+        self._disable_editing_if_frozen(layout, self._owner_material(context))
 
         col = layout.column(align=True)
         col.prop(row, "projection_center", text="Center")
@@ -1644,6 +1759,7 @@ class LAYER_MATERIAL_PT_mapping_mirror(LayerMaterialButtonsPanel, Panel):
         row = LAYER_MATERIAL_PT_mapping._shown_row(context)
         if row is None:
             return
+        self._disable_editing_if_frozen(layout, self._owner_material(context))
 
         # Mirror: fold around a center point on U and/or V axes. The fold makes both sides show the
         # same content in real time, useful for symmetric painting.
@@ -1738,6 +1854,7 @@ class LAYER_MATERIAL_PT_text_decal(LayerMaterialButtonsPanel, Panel):
         layer = self._shown_row(context)
         if layer is None or layer.text_decal is None:
             return
+        self._disable_editing_if_frozen(layout, self._owner_material(context))
         payload = layer.text_decal
 
         col = layout.column(align=True)
@@ -1872,6 +1989,7 @@ class LAYER_MATERIAL_PT_curve_patch(LayerMaterialButtonsPanel, Panel):
         _owner, layer = self._curve_patch_subject(context)
         if layer is None or layer.curve_patch is None:
             return
+        self._disable_editing_if_frozen(self.layout, _owner)
         # Where the effect's curves live: two buttons, since the choice is a mode of the tool and
         # not a value to pick from a list. The brush slot is drawn above, outside this panel.
         row = self.layout.row(align=True)
@@ -1907,6 +2025,7 @@ class LAYER_MATERIAL_PT_curve_patch_channels(LayerMaterialButtonsPanel, Panel):
         owner, layer = self._active_layer(context)
         if owner is None or layer is None:
             return
+        self._disable_editing_if_frozen(layout, owner)
         draw_material_layer_channels(layout, context, owner, layer, draw_buttons=False)
 
 
@@ -1946,6 +2065,7 @@ class LAYER_MATERIAL_PT_source_surface(LayerMaterialButtonsPanel, Panel):
         owner, layer = self._active_layer(context)
         if layer is None:
             return
+        self._disable_editing_if_frozen(layout, owner)
         item = self._shown_mask_item(context, owner, layer)
         subject = item if item is not None else layer
         if subject.material is None:
@@ -2013,6 +2133,7 @@ class LAYER_MATERIAL_PT_anchor_point(LayerMaterialButtonsPanel, Panel):
         row = self._shown_row(context)
         if row is None:
             return
+        self._disable_editing_if_frozen(layout, self._owner_material(context))
         if row.is_anchor_point_reader:
             if row.anchor_point_takes_row:
                 # Each mode lists only its own sources: the points of the stack, or the layers
@@ -2070,6 +2191,7 @@ class LAYER_MATERIAL_PT_layer_advanced(LayerMaterialButtonsPanel, Panel):
         owner, layer = self._active_layer(context)
         if owner is None or layer is None:
             return
+        self._disable_editing_if_frozen(layout, owner)
         # A mask item is edited instead of the row: its own blend is drawn by the mask panel, and
         # it has no Height record of its own. The bake sub-panels below still draw for a mask
         # Anchor Point Reader.
@@ -2115,6 +2237,7 @@ class LAYER_MATERIAL_PT_bake(LayerMaterialButtonsPanel, Panel):
         owner, layer = self._active_layer(context)
         if layer is None:
             return
+        self._disable_editing_if_frozen(layout, owner)
         item = self._shown_mask_item(context, owner, layer)
         subject = item if item is not None else layer
 
@@ -2229,6 +2352,7 @@ class LAYER_MATERIAL_PT_row_result(LayerMaterialButtonsPanel, Panel):
         owner, layer = self._active_layer(context)
         if layer is None:
             return
+        self._disable_editing_if_frozen(layout, owner)
         layout.label(text="Bake a row's result into \"{:s}\"".format(layer.name), icon='INFO')
         layout.context_pointer_set("material", owner)
         source = owner.paint_layers.find(layer.row_result_source)
@@ -2246,7 +2370,11 @@ class LAYER_MATERIAL_PT_row_result(LayerMaterialButtonsPanel, Panel):
 
 
 class LAYER_MATERIAL_PT_channels(LayerMaterialButtonsPanel, Panel):
-    """The settings of the layered material as a whole; its sections are sub-panels."""
+    """The settings of the layered material as a whole; its sections are sub-panels.
+
+    The Freeze action and its snapshot details live in #MATERIAL_PT_frozen, in the Material tab
+    above its panels; this panel keeps the material-level status a live stack needs.
+    """
 
     bl_idname = "LAYER_MATERIAL_PT_channels"
     bl_label = "Layer Material Settings"
@@ -2264,7 +2392,7 @@ class LAYER_MATERIAL_PT_channels(LayerMaterialButtonsPanel, Panel):
             return
         layout = self.layout
         layout.use_property_split = True
-        layout.prop(owner, "paint_layers_image_size")
+        frozen = owner.paint_layers_frozen
 
         # Preview Cache Only: every Material row reads the maps rendered off its source, never the
         # source's graph live -- the same answer an Always row's bake mode gives that row alone.
@@ -2281,7 +2409,9 @@ class LAYER_MATERIAL_PT_channels(LayerMaterialButtonsPanel, Panel):
             col = layout.column(heading="Source-Graph Cache")
             col.context_pointer_set("material", owner)
             col.label(text="Outdated", icon='TIME')
-            col.operator("material.source_cache_update", text="Update Now", icon='FILE_REFRESH')
+            update_row = col.row()
+            update_row.enabled = not frozen
+            update_row.operator("material.source_cache_update", text="Update Now", icon='FILE_REFRESH')
 
 
 class LAYER_MATERIAL_PT_advanced(LayerMaterialButtonsPanel, Panel):
@@ -2335,6 +2465,7 @@ class LAYER_MATERIAL_PT_normal_height(LayerMaterialButtonsPanel, Panel):
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
+        self._disable_editing_if_frozen(layout, owner)
         if owner.paint_layers_has_bump:
             layout.prop(owner, "paint_layers_bump_strength", text="Bump Strength")
             layout.prop(owner, "paint_layers_bump_distance", text="Bump Distance")
@@ -2450,6 +2581,7 @@ class LAYER_MATERIAL_PT_active_channel(LayerMaterialButtonsPanel, Panel):
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = False
+        self._disable_editing_if_frozen(layout, self._owner_material(context))
         draw_material_channel_set(layout, self._owner_material(context))
 
 
@@ -2537,6 +2669,9 @@ class LAYER_MATERIAL_PT_object_mask(LayerMaterialButtonsPanel, Panel):
         header = layout.row()
         header.prop(context.scene.tool_settings.paint_mode, "layer_object_mask_edit",
                     text="Edit Mesh Mask", toggle=True)
+        # Frozen locks the per-object mask too, but the header above stays live so the user can
+        # leave the mask-only tab. Elements added after this point inherit the disabled state.
+        self._disable_editing_if_frozen(layout, mat)
         # Names the row being configured; same kind icons as the Outliner (folder / fill / layer).
         if layer.source == 'STACK':
             kind_icon = 'FILE_FOLDER'
@@ -2602,6 +2737,7 @@ classes = (
     MATERIAL_UL_matslots,
     MATERIAL_PT_preview,
     EEVEE_MATERIAL_PT_context_material,
+    MATERIAL_PT_frozen,
     EEVEE_MATERIAL_PT_surface,
     EEVEE_MATERIAL_PT_volume,
     EEVEE_MATERIAL_PT_displacement,

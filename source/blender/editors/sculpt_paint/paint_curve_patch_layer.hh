@@ -435,6 +435,14 @@ void curve_patch_layer_commit_live_session(bContext &C, Object &ob);
 void curve_patch_layer_commit_live_sessions(bContext &C, const bUUID *target_marker = nullptr);
 
 /**
+ * Commit the live Curve Patch session of \a ma, if one runs, and make the session's owning stack
+ * layer the active row. Used before Freeze: a session the user has not applied yet edits the live
+ * row's PaintVector, and freezing the displayed result without it would capture the previous state.
+ * Returns true when a session was committed.
+ */
+bool curve_patch_layer_commit_live_for_material(bContext &C, Material &ma);
+
+/**
  * The data-level activation of a stack row, shared by the Outliner's row click and the viewport
  * pick: a live Curve Patch session of ANOTHER row refuses the switch (nothing changes, the reason
  * is reported), the row becomes the active one, a Curve Patch effect enters its tool, the target

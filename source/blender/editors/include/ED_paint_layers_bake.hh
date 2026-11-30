@@ -26,6 +26,8 @@
  * `Material.paint_layers_is_stale` never sees "fresh" while a job it cannot see is still writing.
  */
 
+#include <cstdint>
+
 #include "BLI_span.hh"
 #include "BLI_vector.hh"
 
@@ -33,6 +35,8 @@ namespace blender {
 struct Main;
 struct Material;
 struct MaterialPaintLayer;
+struct PaintLayersFreezeState;
+struct ReportList;
 struct wmOperatorType;
 struct wmWindow;
 struct wmWindowManager;
@@ -48,6 +52,138 @@ namespace blender::ed::material_bake {
  * its debounce window is left to the timer's tick.
  */
 void paint_layers_bake_jobs_ensure(wmWindowManager &wm, wmWindow *win, Main &bmain);
+
+/**
+ * Whether \a ma has a freeze in flight: a #WM_JOB_TYPE_PAINT_LAYERS_FREEZE job (an initial freeze or
+ * the pending tiles of an already frozen per-object snapshot), or a shader bake of the shared stack
+ * (a #WM_JOB_TYPE_MATERIAL_IMAGES_BAKE job started by #paint_layers_freeze_job_start).
+ */
+bool paint_layers_freeze_job_in_flight(const wmWindowManager &wm, const Material &ma);
+
+/**
+ * Whether \a state is still waiting for a shader bake that can fill it: true for a shared state and
+ * for a per-object state, since a per-object freeze is one surface bake per object tile. False once
+ * the state has finished.
+ */
+bool paint_layers_freeze_can_use_shader_bake(const Material &ma,
+                                             const PaintLayersFreezeState &state);
+
+/**
+ * Start the renders the Material rows of \a ma are due for, so their maps land before a freeze
+ * reads them. Non-blocking: the renderer runs its own jobs and this returns immediately. The freeze
+ * operator checks #BKE_paint_layers_frozen_material_rows_need_maps before it starts the job and
+ * records a deferred freeze when a Canvas or narrowed row still needs its maps; the deferred tick
+ * calls this again until they are there. A blocking render here would hold the UI for as long as the
+ * source takes. No-op for a stack without Material rows or with all their maps current.
+ */
+void paint_layers_freeze_rows_ensure(Main &bmain, Material &ma);
+
+/**
+ * Record a Freeze the user asked for while a Material row's source render is still landing, and
+ * start those renders. The next #paint_layers_freeze_jobs_ensure that finds the rows ready starts
+ * the freeze, so one press of Freeze shows the bake and then the freeze in the status bar. The
+ * request expires after a couple of minutes, and #paint_layers_freeze_defer_cancel drops it.
+ */
+void paint_layers_freeze_defer(Main &bmain, Material &ma);
+
+/**
+ * Drop a deferred Freeze of \a ma. An Unfreeze cancels it, and so does a Freeze that can start at
+ * once (it takes the request over). Cheap; safe for a material with no request.
+ */
+void paint_layers_freeze_defer_cancel(const Material &ma);
+
+/**
+ * Freeze \a ma on a worker, reporting progress and cancellable from the window. A shared stack fills
+ * its channels through one shader bake (#material_bake_to_images, non-blocking); a per-object stack
+ * fills them through one surface bake per object tile. A stack the shader preparation refuses, a
+ * per-object stack with too many object tiles to batch, or one whose first bake cannot even be
+ * started falls back to the CPU composite job. A shader bake that is accepted and then lands
+ * nothing aborts quietly and is retried on the CPU by #paint_layers_freeze_jobs_ensure: a CPU job
+ * may not be started from the bake's done callback. The preparation runs on this (main) thread; the
+ * pixel work runs in the jobs, and the commit runs on the main thread when the last one ends. No
+ * undo step is pushed here: the ending pushes one, so the user gets a single step for the whole
+ * snapshot.
+ * Returns false when a job or a bake already owns the material, or when the preparation refused,
+ * with its reason in \a reports. A CPU fallback whose preparation would wait for a Material row's
+ * rendered map records a deferred freeze (#paint_layers_freeze_defer) and returns false too, with
+ * \a r_deferred set when it is non-null: #paint_layers_freeze_jobs_ensure starts it once the map
+ * lands. A true refusal leaves \a r_deferred false.
+ */
+bool paint_layers_freeze_job_start(wmWindowManager &wm,
+                                   wmWindow *win,
+                                   Main &bmain,
+                                   Material &ma,
+                                   ReportList *reports,
+                                   bool *r_deferred = nullptr);
+
+/**
+ * Start a freeze job for the pending objects of every frozen per-object material of \a bmain.
+ * Called from #paint_layers_bake_jobs_ensure on the scene update's deferred tick. A material is
+ * rescanned at most once a second, and a refused scan waits longer; a running job or bake skips it.
+ * Objects that cannot store a tile (linked, non-mesh) are left pending for the panel's status line.
+ *
+ * A per-object shader freeze starts one #WM_JOB_TYPE_MATERIAL_IMAGES_BAKE job per (object, UV tile),
+ * each keyed on its own stack object so it does not restart the others, and runs them one at a time
+ * through a one-shot #BLI_timer after each bake's done callback: a job may not be started from
+ * inside another job's free path. Those jobs are deliberately not listed in the status bar; only the
+ * window's aggregate progress is shown. The preparation builds the first surface and releases it to
+ * the first launch; every later surface is built and freed with its own bake, so the chain's peak
+ * memory is one object's surface rather than the whole batch.
+ */
+void paint_layers_freeze_jobs_ensure(wmWindowManager &wm, wmWindow *win, Main &bmain);
+
+/**
+ * Estimated bytes a surface proxy vertex costs: the six float3 attributes, the tangent-sign scalar,
+ * the per-corner UVs and the computed edges (#bake_surface_proxy_mesh documents the same figure).
+ * The freeze budget below is an estimate of the surfaces it holds at once, not an exact allocation.
+ */
+inline constexpr int64_t PAINT_LAYERS_FREEZE_SURFACE_BYTES_PER_TEXEL = 166;
+
+/**
+ * The most surface-proxy memory one per-object shader freeze may hold at once. The chain keeps a
+ * single surface (and its localized material copy) alive, so a batch of several objects only needs
+ * one surface to fit. One 2048-side surface is already about 0.65 GiB; above this limit the freeze
+ * falls back to the CPU composite.
+ */
+inline constexpr int64_t PAINT_LAYERS_FREEZE_SURFACE_BYTES_MAX = int64_t(1) << 30;
+
+/** The outcome of #paint_layers_freeze_batch_decide. */
+struct PaintLayersFreezeBatchDecision {
+  /** Whether the per-object shader batch may start. */
+  bool shader = false;
+  /** A static explanation, for reports and tests; never null. */
+  const char *reason = "";
+};
+
+/**
+ * The part of the admission rule that needs no surface yet: everything except the surface-build
+ * gate, which only the decision taken after the build can answer. Production uses this precheck to
+ * refuse an impossible batch before it allocates a surface; it then refuses on the first surface
+ * that fails to build, so it never reaches the post-build gate below.
+ */
+PaintLayersFreezeBatchDecision paint_layers_freeze_batch_precheck(int target_count,
+                                                                 int size,
+                                                                 bool retarget_supported);
+
+/**
+ * The complete admission rule: only when there is something to bake, the surface proxy accepts the
+ * side, the material's coordinates can be retargeted onto the proxy, the first surface was built,
+ * and that one surface's estimated memory stays under
+ * #PAINT_LAYERS_FREEZE_SURFACE_BYTES_MAX. Pure: no window, GPU or DNA access. Production does not
+ * call it -- it refuses on the first null surface instead -- so this is the test-facing post-build
+ * gate that keeps the admission answer testable on its own.
+ */
+PaintLayersFreezeBatchDecision paint_layers_freeze_batch_decide(int target_count,
+                                                               int size,
+                                                               bool retarget_supported,
+                                                               bool surfaces_built);
+
+/**
+ * Register the load/undo pre-callbacks that release a running freeze job before the file or the undo
+ * step replaces the materials the job holds. Called once from the editor startup init
+ * (#paint_layers_bake_undo_callback_init), beside the other paint-layer callback registrations.
+ */
+void paint_layers_freeze_callbacks_init();
 
 /**
  * Start the source-graph cache bake of \a ma, or settle a cache its graph can no longer fill, the
@@ -121,6 +257,21 @@ bool paint_layers_bake_job_is_excluded(const void *owner,
                                        int job_type,
                                        const void *exclude_owner,
                                        int exclude_job_type);
+
+/**
+ * Whether \a ma has a paint-layer bake job in flight: its heavy bake, a "bake to images" job of its
+ * own, or the render of one of its Material rows. \a exclude_owner / \a exclude_job_type name a job
+ * that `WM_jobs_test` still reports as running from inside its own free callback and that must be
+ * treated as gone; every other caller passes null and zero (the value of `WM_JOB_TYPE_ANY`, which
+ * this header cannot name without pulling the window-manager API in).
+ *
+ * The freeze planner asks it before it starts a freeze (the two would race over the same maps), and
+ * #ED_paint_layers_stale_or_pending uses it.
+ */
+bool paint_layers_bake_jobs_in_flight(const wmWindowManager &wm,
+                                      const Material &ma,
+                                      const void *exclude_owner = nullptr,
+                                      int exclude_job_type = 0);
 
 /**
  * Whether \a ma's paint-layer bake is not the one its current stack would produce, counting both

@@ -36,6 +36,7 @@
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_composite.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generator.hh"
 #include "BKE_paint_layers_gradient_surface.hh"
 #include "BKE_paint_layers_object_mask.hh"
@@ -212,6 +213,11 @@ PaintLayersTargetStatus BKE_paint_layers_target_resolve(Material &ma,
 {
   if (!BKE_paint_layers_is_layered(ma)) {
     return PaintLayersTargetStatus::NotLayered;
+  }
+  /* Frozen is a material-level refusal: the stack is a snapshot and no row takes a stroke until it
+   * is unfrozen. Answer before any row-specific reason, and leave the target unfilled. */
+  if (BKE_paint_layers_is_frozen(ma)) {
+    return PaintLayersTargetStatus::Frozen;
   }
   if (channel < 0 || channel >= PAINT_MATERIAL_CHANNEL_NUM) {
     return PaintLayersTargetStatus::InvalidChannel;

@@ -324,6 +324,16 @@ add_blender_test(
 )
 
 add_blender_test(
+  script_paint_layers_frozen
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_paint_layers_frozen.py
+)
+
+add_blender_test(
+  script_paint_layers_frozen_shader
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_paint_layers_frozen_shader.py
+)
+
+add_blender_test(
   script_paint_add_favorites
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_paint_add_favorites.py
 )

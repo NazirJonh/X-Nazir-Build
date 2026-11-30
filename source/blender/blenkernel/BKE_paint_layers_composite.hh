@@ -284,22 +284,31 @@ void BKE_paint_layers_normal_to_mask_cut_apply(ImBuf &buffer,
                                                const PaintLayerNormalToMaskParams &params);
 
 /**
- * Composite \a channel of \a ma into \a r_dst, which must be byte RGBA of the stack's dimensions.
+ * Composite \a channel of \a ma into \a r_dst, which must be byte RGBA of the stack's dimensions
+ * (or, when \a eval_width / \a eval_height are non-zero, of that resolution).
  *
  * The result is encoded in \a r_dst's own colorspace; a buffer that names none gets the channel's
  * own (sRGB for a colour channel, data for a scalar or Normal one).
  *
  * \param region: when given, only this rectangle is recomputed, exactly as
  *                #BKE_paint_material_composite_eval_linear takes it.
+ * \param eval_width / \a eval_height: the resolution to evaluate at, for a stack that has no
+ *                map-backed layer to take one from. Zero keeps the stack's own dimensions.
+ * \param surface: the object's surface, as #BKE_paint_layers_composite_image takes it: it gives an
+ *                Object or Generated generator the texel's real coordinate instead of its UV.
  * \return false when the channel is not compositable from the description (see
  *         #BKE_paint_layers_composite_image_layers).
  */
-bool BKE_paint_layers_composite_channel(const Material &ma,
-                                        int channel,
-                                        ImBuf &r_dst,
-                                        const rcti *region = nullptr,
-                                        int tile_number = PAINT_TILE_NUMBER_BASE,
-                                        PaintLayerSurfaceRef painted_object = nullptr);
+bool BKE_paint_layers_composite_channel(
+    const Material &ma,
+    int channel,
+    ImBuf &r_dst,
+    const rcti *region = nullptr,
+    int tile_number = PAINT_TILE_NUMBER_BASE,
+    PaintLayerSurfaceRef painted_object = nullptr,
+    int eval_width = 0,
+    int eval_height = 0,
+    std::shared_ptr<const PaintMaterialCompositeSurface> surface = nullptr);
 
 /**
  * Composite \a channel of \a ma into \a dst, for a caller that holds an #Image rather than a bare
@@ -314,6 +323,20 @@ bool BKE_paint_layers_composite_channel(const Material &ma,
  * does not have to.
  *
  * \param region: when given, only this rectangle is written.
+ * \param tile_number: the destination tile: the tile of \a dst the result is written into (the
+ *        per-object block tile of a frozen snapshot, for example).
+ * \param painted_object: the object a projected row or a per-object mask reads.
+ * \param source_tile_number: the tile the stack's source maps are read on. Negative keeps
+ *        \a tile_number, which is what a shared snapshot wants; a per-object snapshot passes the
+ *        object's UV tile here while \a tile_number names its block, because the block tile is not
+ *        where the source maps live.
+ * \param eval_width / \a eval_height: the resolution to evaluate at, when non-zero. A stack with no
+ *        map-backed layer (a Fill or constant-only channel, say) has no dimensions of its own; a
+ *        caller that already knows its canvas -- the frozen snapshot's recorded size -- passes it
+ *        here instead of failing on the missing dimensions.
+ * \param surface: the object's surface, when the caller composites a per-object block and the stack
+ *        lays an Object or Generated generator. Its position/orco grids give those generators the
+ *        texel's coordinate; null reads the texel's UV, the preview approximation.
  * \return false, with a report, when the channel is not a compositable stack or the destination
  *         has no usable buffer.
  */
@@ -323,7 +346,12 @@ bool BKE_paint_layers_composite_image(const Material &ma,
                                       const rcti *region = nullptr,
                                       ReportList *reports = nullptr,
                                       int tile_number = PAINT_TILE_NUMBER_BASE,
-                                      PaintLayerSurfaceRef painted_object = nullptr);
+                                      PaintLayerSurfaceRef painted_object = nullptr,
+                                      int source_tile_number = -1,
+                                      int eval_width = 0,
+                                      int eval_height = 0,
+                                      std::shared_ptr<const PaintMaterialCompositeSurface> surface =
+                                          nullptr);
 
 /**
  * The row's mask items as the evaluator reads them, bottom to top: the same description

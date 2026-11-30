@@ -38,6 +38,7 @@
 #include "BKE_node_tree_update.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_material_composite.hh"
 #include "BKE_paint_material_resolve.hh"
 
@@ -923,6 +924,12 @@ const PaintLayersResponseValueInfo *paint_layers_response_info(const ePaintLayer
 void paint_layers_response_nodes_sync(Material &ma)
 {
   if (ma.nodetree == nullptr) {
+    return;
+  }
+  /* Frozen locks the generator-owned response nodes: their sockets are the values the snapshot was
+   * taken with (see #BKE_paint_layers_frozen_response_fold), and a value sync -- including the one
+   * the evaluation runs on its copy -- must not move them back to the neutral deltas. */
+  if (BKE_paint_layers_is_frozen(ma)) {
     return;
   }
   /* A pure socket write: the evaluation calls this on an evaluated copy, where nothing may be

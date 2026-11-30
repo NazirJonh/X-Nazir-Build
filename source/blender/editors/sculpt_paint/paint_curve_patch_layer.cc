@@ -3251,6 +3251,44 @@ void curve_patch_layer_commit_live_sessions(bContext &C, const bUUID *target_mar
   });
 }
 
+bool curve_patch_layer_commit_live_for_material(bContext &C, Material &ma)
+{
+  Main *bmain = CTX_data_main(&C);
+  if (bmain == nullptr) {
+    return false;
+  }
+  bool committed = false;
+  for_each_live_curve_patch_session(*bmain, [&](const LiveCurvePatchSession view) {
+    if (view.row_material() != &ma) {
+      return true;
+    }
+    const bUUID row_marker = view.row_marker();
+    if (view.session != nullptr) {
+      curve_patch_layer_commit_live_session(C, *view.ob);
+    }
+    else {
+      image_curve_patch_session_commit(&C, view.session_2d);
+    }
+    /* The effect can hang on a stack row or on one of its corrections/mask items; the user should
+     * land on the row that owns the slice, not on the effect itself. */
+    MaterialPaintLayer *row = BKE_paint_layers_find(ma, row_marker);
+    if (row != nullptr) {
+      MaterialPaintLayer *owner = BKE_paint_layers_correction_owner(ma, *row);
+      if (owner == nullptr) {
+        owner = BKE_paint_layers_mask_item_owner(ma, *row);
+      }
+      if (owner == nullptr) {
+        owner = row;
+      }
+      BKE_paint_layers_active_set(ma, owner->marker);
+    }
+    committed = true;
+    /* One material has at most one live session; its commit ends the walk. */
+    return false;
+  });
+  return committed;
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */

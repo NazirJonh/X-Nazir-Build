@@ -2069,6 +2069,13 @@ uint64_t paint_layers_bake_row_identity(const Material &ma,
                                         int size);
 
 /**
+ * The 16-hex-digit key a material's per-object tile properties are named with, derived from its
+ * stable owner UUID (or its name when it has none). The row bake and Frozen share it and differ in
+ * the prefix of the property path alone, so the two schemes can never collide.
+ */
+std::string paint_layers_material_property_key(const Material &ma);
+
+/**
  * The object property path the generated graph reads with an Attribute node
  * (`SHD_ATTRIBUTE_OBJECT`) to learn which UDIM tile of the row's bake belongs to the object being
  * shaded.

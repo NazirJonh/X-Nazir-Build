@@ -1958,11 +1958,12 @@ class StackSource {
    * `can_remove` predicates reduced to: none of them ever asked anything #is_editable did not
    * already answer, once "is this implemented at all" became #editor's business instead of a
    * predicate's.
+   *
+   * A Frozen material, or one whose freeze job is still capturing it, is refused here, without
+   * asking its source: every stack-row mutation the Outliner offers goes through this one call,
+   * while view-only operations (row activation, selection, expansion) and the Frozen toggle do not.
    */
-  bool can_edit(const ID &owner) const
-  {
-    return this->editor() != nullptr && this->is_editable(owner);
-  }
+  bool can_edit(const ID &owner) const;
 };
 
 /* The built-in sources. Defined in their own files, listed by `outliner_stack_source.cc`. */

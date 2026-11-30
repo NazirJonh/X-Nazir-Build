@@ -91,6 +91,13 @@ TEST(PaintShapePattern, SdfRelief)
   const float4 near_edge = tile_sample(buffer, 128, float2(0.72f, 0.5f));
   EXPECT_GT(near_edge.y, 0.0f);
   EXPECT_LT(near_edge.y, 1.0f);
+  /* Deeper than the coverage margin the rasterizer used before the relief band was declared
+   * (`feather + 2` texels), but still inside the 5% relief band: the depth must follow the real
+   * inward distance there, not saturate at the old margin. Its center is ~5.5 px from the edge,
+   * so the 6.4 px band puts it near 0.86. */
+  const float4 deep = tile_sample(buffer, 128, float2(90.5f / 128.0f, 0.5f));
+  EXPECT_GT(deep.y, 0.7f);
+  EXPECT_LT(deep.y, 1.0f);
   /* Without the flag the G channel follows the coverage (a flat plateau). */
   PaintShapeCurvePattern flat = default_pattern(128);
   Array<float> flat_buffer(size_t(128) * 128 * 4, 0.0f);
@@ -156,12 +163,13 @@ TEST(PaintShapePattern, StrokeRidgeRelief)
   ShapeSpline spline;
   spline.cyclic = false;
   spline.is_bezier = false;
-  /* A horizontal line across the tile's middle (tile px). */
+  /* A horizontal line across the tile's middle, on the pixel center the center sample reads
+   * (tile px). */
   ShapePoint a;
-  a.co = float2(12.8f, 64.0f);
+  a.co = float2(12.8f, 64.5f);
   a.corner = true;
   ShapePoint b;
-  b.co = float2(115.2f, 64.0f);
+  b.co = float2(115.2f, 64.5f);
   b.corner = true;
   spline.points.append(a);
   spline.points.append(b);

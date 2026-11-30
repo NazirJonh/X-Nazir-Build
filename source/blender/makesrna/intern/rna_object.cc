@@ -25,6 +25,7 @@
 #include "BKE_material.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_object_mask.hh"
 #include "BKE_sculpt_history.hh"
 
@@ -2652,6 +2653,12 @@ static bool rna_Object_is_layered_material_isolated_get(PointerRNA *ptr)
   return ed::sculpt_paint::hide::layered_material_isolate_is_active(*ob);
 }
 
+static bool rna_Object_paint_layers_frozen_pending_get(PointerRNA *ptr)
+{
+  const Object *ob = id_cast<Object *>(ptr->owner_id);
+  return (ob != nullptr) && BKE_paint_layers_frozen_object_pending(*ob);
+}
+
 static int rna_Object_sculpt_layer_sync_group_name_editable(const PointerRNA *ptr,
                                                             const char ** /*r_info*/)
 {
@@ -4267,6 +4274,15 @@ static void rna_def_object_mesh_maps(BlenderRNA *brna, StructRNA *srna)
 static void rna_def_object_paint_layer_masks(BlenderRNA *brna, StructRNA *srna)
 {
   PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "paint_layers_frozen_pending", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop, "rna_Object_paint_layers_frozen_pending_get", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Frozen Tile Pending",
+      "The object uses a frozen per-object layered material but has no tile block in its snapshot "
+      "yet; the editor adds one when the object is editable and has a UV surface");
 
   prop = RNA_def_property(srna, "paint_layer_masks", PROP_COLLECTION, PROP_NONE);
   RNA_def_property_struct_type(prop, "ObjectPaintLayerMask");

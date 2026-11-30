@@ -5,15 +5,20 @@
 #include "testing/testing.h"
 
 #include "BKE_gtest_base.hh"
+#include "BKE_attribute.hh"
 #include "BKE_global.hh"
 #include "BKE_image.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_material.hh"
+#include "BKE_mesh.hh"
+#include "BKE_mesh_maps.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
+#include "BKE_object.hh"
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generate.hh"
 
 #include "ED_material_bake.hh"
@@ -26,15 +31,20 @@
 
 #include "BLI_index_range.hh"
 #include "BLI_listbase.h"
+#include "BLI_math_matrix.hh"
 #include "BLI_math_vector.h"
+#include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 #include "BLI_string.h"
+#include "BLI_string_ref.hh"
 #include "BLI_timer.h"
 #include "BLI_ustring.hh"
 #include "BLI_vector.hh"
 
+#include "DNA_image_types.h"
 #include "DNA_material_types.h"
 #include "DNA_node_types.h"
+#include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
 #include "IMB_colormanagement.hh"
@@ -87,6 +97,28 @@ class MaterialBakeTest : public bke::BlenderGTestBase {
     return ma;
   }
 
+  /** A layered material with one painted row over its shared UV atlas. */
+  Material *add_shared_uv_layered_material(const char *name)
+  {
+    Material *ma = add_material_with_principled(name);
+    ma->paint_layers_flag |= MA_PAINT_LAYERED;
+    MaterialPaintLayer *row = BKE_paint_layers_add(*ma, "Paint", nullptr, PaintLayerPlace::Above);
+    EXPECT_NE(row, nullptr);
+    if (row == nullptr) {
+      return ma;
+    }
+    EXPECT_NE(BKE_paint_layers_channel_add(*ma, row, PAINT_MATERIAL_CHANNEL_BASE_COLOR), nullptr);
+    const float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    Image *image = BKE_image_add_generated(
+        bmain, 8, 8, "SharedUVMap", 32, false, IMA_GENTYPE_BLANK, color, false, false, false);
+    EXPECT_NE(image, nullptr);
+    if (image != nullptr) {
+      EXPECT_TRUE(
+          BKE_paint_layers_channel_set_image(*ma, row, PAINT_MATERIAL_CHANNEL_BASE_COLOR, image));
+    }
+    return ma;
+  }
+
   /** Every texel of \a image equals \a color, alpha included, within the fill tolerance. */
   static void expect_image_is_solid_color(Image &image, const float color[4])
   {
@@ -126,7 +158,123 @@ class MaterialBakeTest : public bke::BlenderGTestBase {
     }
     return rendered;
   }
+
+  /** One RGBA component of \a image's byte buffer at (\a x, \a y), or -1 when it has none. */
+  static int byte_component(Image &image, const int x, const int y, const int component)
+  {
+    int value = -1;
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(&image, nullptr, &lock);
+    if (ibuf != nullptr && ibuf->byte_data() != nullptr) {
+      value = int(ibuf->byte_data()[(int64_t(y) * ibuf->x + x) * 4 + component]);
+    }
+    BKE_image_release_ibuf(&image, ibuf, lock);
+    return value;
+  }
 };
+
+/**
+ * Records how a bake's done callback fired, so a test can assert exactly-once and the verdict.
+ */
+static int g_done_calls = 0;
+static bool g_done_landed = false;
+static bool g_done_cancelled = false;
+
+static void done_probe(void *, bool landed, bool cancelled)
+{
+  g_done_calls++;
+  g_done_landed = landed;
+  g_done_cancelled = cancelled;
+}
+
+/** An all-constant bake makes no job: the callback still fires, before the call returns. */
+TEST_F(MaterialBakeTest, done_callback_runs_once_for_an_all_constant_bake)
+{
+  g_done_calls = 0;
+  g_done_landed = false;
+  g_done_cancelled = false;
+
+  /* The default Base Color is a plain value, so nothing renders. */
+  BakeTargetSpec spec;
+  spec.channel = PAINT_MATERIAL_CHANNEL_BASE_COLOR;
+  MaterialBakeToImagesParams params;
+  params.material = material;
+  params.targets = Span<BakeTargetSpec>(&spec, 1);
+  params.size = 64;
+  params.blocking = true;
+  params.on_finished = done_probe;
+  const MaterialBakeToImagesResult result = material_bake_to_images(*bmain, nullptr, nullptr, params);
+
+  EXPECT_TRUE(result.ok);
+  EXPECT_EQ(g_done_calls, 1);
+  EXPECT_TRUE(g_done_landed);
+  EXPECT_FALSE(g_done_cancelled);
+}
+
+/** A preflight refusal creates no target and makes no job, so nothing reports. */
+TEST_F(MaterialBakeTest, done_callback_is_silent_when_preflight_refuses)
+{
+  g_done_calls = 0;
+  g_done_landed = false;
+  g_done_cancelled = false;
+
+  MaterialBakeToImagesParams params;
+  params.material = material;
+  /* Height has no stack Bump here: the only requested channel is skipped before any target. */
+  BakeTargetSpec spec;
+  spec.channel = PAINT_MATERIAL_CHANNEL_HEIGHT;
+  params.targets = Span<BakeTargetSpec>(&spec, 1);
+  params.size = 64;
+  params.blocking = true;
+  params.on_finished = done_probe;
+  const MaterialBakeToImagesResult result = material_bake_to_images(*bmain, nullptr, nullptr, params);
+
+  EXPECT_FALSE(result.ok);
+  EXPECT_EQ(g_done_calls, 0);
+}
+
+/** Explicit tiles replace the base-square derivation: the constant fill touches exactly them. */
+TEST_F(MaterialBakeTest, explicit_tiles_replace_the_row_tile_list)
+{
+  const int tiles[2] = {1001, 1002};
+
+  /* A target that already is UDIM takes the per-tile writes the explicit list asks for. */
+  const uint64_t hash = material_bake_source_node_tree_hash(*material);
+  Image *image = bake_target_image_create(*bmain,
+                                          *material,
+                                          PAINT_MATERIAL_CHANNEL_BASE_COLOR,
+                                          16,
+                                          "test-layer",
+                                          hash,
+                                          BakeTargetKind::Row,
+                                          /*tiled=*/true);
+  ASSERT_NE(image, nullptr);
+  ASSERT_EQ(image->source, IMA_SRC_TILED);
+  ASSERT_NE(BKE_image_get_tile(image, PAINT_TILE_NUMBER_BASE), nullptr);
+
+  g_done_calls = 0;
+  g_done_landed = false;
+  g_done_cancelled = false;
+  BakeTargetSpec spec;
+  spec.channel = PAINT_MATERIAL_CHANNEL_BASE_COLOR;
+  spec.existing = image;
+  MaterialBakeToImagesParams params;
+  params.material = material;
+  params.targets = Span<BakeTargetSpec>(&spec, 1);
+  params.size = 16;
+  params.blocking = true;
+  params.tiles = Span<const int>(tiles, 2);
+  params.on_finished = done_probe;
+  const MaterialBakeToImagesResult result = material_bake_to_images(*bmain, nullptr, nullptr, params);
+
+  EXPECT_TRUE(result.ok);
+  /* The second tile exists only because the explicit list named it; the base derivation would
+   * have covered 1001 alone. */
+  EXPECT_NE(BKE_image_get_tile(image, 1002), nullptr);
+  EXPECT_EQ(g_done_calls, 1);
+  EXPECT_TRUE(g_done_landed);
+  EXPECT_FALSE(g_done_cancelled);
+}
 
 TEST_F(MaterialBakeTest, constant_channel_is_filled_without_a_render)
 {
@@ -273,6 +421,197 @@ TEST_F(MaterialBakeTest, baked_data_map_stores_the_value_unchanged)
   EXPECT_NEAR(ibuf->float_data()[0], 0.3f, 1e-3f);
   BKE_image_release_ibuf(image, ibuf, lock);
   IMB_freeImBuf(rendered);
+}
+
+/**
+ * A byte target takes the float render through its own colorspace: a color map encodes the
+ * scene-linear pixels to sRGB bytes, a data map quantizes them unchanged.
+ */
+TEST_F(MaterialBakeTest, write_back_converts_a_float_render_into_a_byte_map)
+{
+  const float blank[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *color = BKE_image_add_generated(
+      bmain, 2, 2, "ByteColor", 32, false, IMA_GENTYPE_BLANK, blank, false, false, false);
+  ASSERT_NE(color, nullptr);
+  Image *data = BKE_image_add_generated(
+      bmain, 2, 2, "ByteData", 32, false, IMA_GENTYPE_BLANK, blank, false, true, false);
+  ASSERT_NE(data, nullptr);
+
+  ImBuf *rendered = make_rendered_buffer(2, 0.5f, 0.5f, 0.5f);
+  ASSERT_NE(rendered, nullptr);
+  bake_target_image_write_back(*color, *rendered);
+  bake_target_image_write_back(*data, *rendered);
+
+  {
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(color, nullptr, &lock);
+    ASSERT_NE(ibuf, nullptr);
+    EXPECT_EQ(ibuf->float_data(), nullptr);
+    EXPECT_NE(ibuf->byte_data(), nullptr);
+    BKE_image_release_ibuf(color, ibuf, lock);
+  }
+  /* 0.5 scene linear is about 188 in sRGB, not the 128 an unencoded copy would give. */
+  EXPECT_NEAR(byte_component(*color, 0, 0, 0), 188, 2);
+  EXPECT_NEAR(byte_component(*color, 1, 1, 2), 188, 2);
+  EXPECT_EQ(byte_component(*color, 0, 0, 3), 255);
+  /* Data stores the value unchanged. */
+  EXPECT_NEAR(byte_component(*data, 0, 0, 0), 128, 1);
+  EXPECT_EQ(byte_component(*data, 1, 1, 3), 255);
+
+  IMB_freeImBuf(rendered);
+}
+
+/**
+ * A detached target belongs to the caller: its pixels land, but no bake link is written, so
+ * nothing in the file points back to the material it was baked from.
+ */
+TEST_F(MaterialBakeTest, a_detached_target_gets_pixels_but_no_bake_link)
+{
+  const float blank[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      bmain, 16, 16, "Detached", 32, true, IMA_GENTYPE_BLANK, blank, false, true, false);
+  ASSERT_NE(image, nullptr);
+
+  /* Constant channel: no render. */
+  BakeTargetSpec spec;
+  spec.channel = PAINT_MATERIAL_CHANNEL_ROUGHNESS;
+  spec.existing = image;
+  spec.detached = true;
+  MaterialBakeToImagesParams params;
+  params.material = material;
+  params.targets = Span<BakeTargetSpec>(&spec, 1);
+  params.size = 16;
+  params.blocking = true;
+  const MaterialBakeToImagesResult result = material_bake_to_images(
+      *bmain, nullptr, nullptr, params);
+
+  ASSERT_TRUE(result.ok);
+  ASSERT_EQ(result.created.size(), 1);
+  EXPECT_EQ(result.created[0], image);
+  ImageMaterialSource source;
+  EXPECT_FALSE(BKE_image_material_source_get(*image, source));
+
+  /* The constant landed in the caller's image: the blank fill was 0, Roughness defaults to 0.5. */
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+  ASSERT_NE(ibuf, nullptr);
+  ASSERT_NE(ibuf->float_data(), nullptr);
+  EXPECT_NEAR(ibuf->float_data()[0], 0.5f, 1e-3f);
+  BKE_image_release_ibuf(image, ibuf, lock);
+}
+
+/**
+ * The detached case for a byte map and a color channel: the constant is written into the byte
+ * buffer, encoded into the image's colorspace, and still earns no bake link.
+ */
+TEST_F(MaterialBakeTest, a_detached_byte_color_target_is_filled_without_a_link)
+{
+  const float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+  bNode *principled = nullptr;
+  for (bNode &node : material->nodetree->nodes) {
+    if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+      principled = &node;
+    }
+  }
+  ASSERT_NE(principled, nullptr);
+  bNodeSocket *base_color = bke::node_find_socket(*principled, SOCK_IN, "Base Color"_ustr);
+  ASSERT_NE(base_color, nullptr);
+  copy_v4_v4(static_cast<bNodeSocketValueRGBA *>(base_color->default_value)->value, blue);
+
+  const float blank[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      bmain, 16, 16, "DetachedByte", 32, false, IMA_GENTYPE_BLANK, blank, false, false, false);
+  ASSERT_NE(image, nullptr);
+
+  BakeTargetSpec spec;
+  spec.channel = PAINT_MATERIAL_CHANNEL_BASE_COLOR;
+  spec.existing = image;
+  spec.detached = true;
+  MaterialBakeToImagesParams params;
+  params.material = material;
+  params.targets = Span<BakeTargetSpec>(&spec, 1);
+  params.size = 16;
+  params.blocking = true;
+  const MaterialBakeToImagesResult result = material_bake_to_images(
+      *bmain, nullptr, nullptr, params);
+
+  ASSERT_TRUE(result.ok);
+  ASSERT_EQ(result.created.size(), 1);
+  EXPECT_EQ(result.created[0], image);
+  ImageMaterialSource source;
+  EXPECT_FALSE(BKE_image_material_source_get(*image, source));
+
+  EXPECT_EQ(byte_component(*image, 0, 0, 0), 0);
+  EXPECT_NEAR(byte_component(*image, 0, 0, 2), 255, 1);
+  EXPECT_EQ(byte_component(*image, 0, 0, 3), 255);
+}
+
+/**
+ * A detached target drops a link it already carried: the caller may hand in a map baked earlier
+ * (or one the bake created in a previous call), and "detached" must still mean the finished image
+ * points back at nothing and the carry-over lookup cannot pick it up again.
+ */
+TEST_F(MaterialBakeTest, a_detached_target_clears_a_link_it_already_carried)
+{
+  const float blank[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      bmain, 16, 16, "PreviouslyLinked", 32, true, IMA_GENTYPE_BLANK, blank, false, true, false);
+  ASSERT_NE(image, nullptr);
+
+  ImageMaterialSource link;
+  link.material = material;
+  link.channel = int(PAINT_MATERIAL_CHANNEL_ROUGHNESS);
+  link.bake_size = 16;
+  BKE_image_material_source_set(*image, link);
+  ImageMaterialSource before;
+  ASSERT_TRUE(BKE_image_material_source_get(*image, before));
+
+  BakeTargetSpec spec;
+  spec.channel = PAINT_MATERIAL_CHANNEL_ROUGHNESS;
+  spec.existing = image;
+  spec.detached = true;
+  MaterialBakeToImagesParams params;
+  params.material = material;
+  params.targets = Span<BakeTargetSpec>(&spec, 1);
+  params.size = 16;
+  params.blocking = true;
+  const MaterialBakeToImagesResult result = material_bake_to_images(
+      *bmain, nullptr, nullptr, params);
+
+  ASSERT_TRUE(result.ok);
+  ASSERT_EQ(result.created.size(), 1);
+  EXPECT_EQ(result.created[0], image);
+  ImageMaterialSource after;
+  EXPECT_FALSE(BKE_image_material_source_get(*image, after));
+
+  /* The pixels still landed: Roughness defaults to 0.5. */
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+  ASSERT_NE(ibuf, nullptr);
+  ASSERT_NE(ibuf->float_data(), nullptr);
+  EXPECT_NEAR(ibuf->float_data()[0], 0.5f, 1e-3f);
+  BKE_image_release_ibuf(image, ibuf, lock);
+}
+
+/** A detached target needs an image to write into: without one the bake creates nothing. */
+TEST_F(MaterialBakeTest, a_detached_target_without_an_image_creates_nothing)
+{
+  const int images_before = BLI_listbase_count(&bmain->images);
+
+  BakeTargetSpec spec;
+  spec.channel = PAINT_MATERIAL_CHANNEL_ROUGHNESS;
+  spec.detached = true;
+  MaterialBakeToImagesParams params;
+  params.material = material;
+  params.targets = Span<BakeTargetSpec>(&spec, 1);
+  params.size = 16;
+  params.blocking = true;
+  const MaterialBakeToImagesResult result = material_bake_to_images(
+      *bmain, nullptr, nullptr, params);
+
+  EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(result.created.is_empty());
+  EXPECT_EQ(BLI_listbase_count(&bmain->images), images_before);
 }
 
 
@@ -736,6 +1075,984 @@ TEST(EffectFieldFormatTest, reduce_pair_is_half_canvas)
   const int2 reduce_one = effect_reduce_texture_size(int2(1, 1));
   EXPECT_EQ(reduce_one.x, 1);
   EXPECT_EQ(reduce_one.y, 1);
+}
+
+/**
+ * The shader bake fills one square set of images, which a shared UV stack can take. The decision is
+ * the one #paint_layers_freeze_job_start makes before it starts the bake.
+ */
+TEST_F(MaterialBakeTest, freeze_can_use_shader_bake_for_a_shared_uv_stack)
+{
+  Material *layered = add_shared_uv_layered_material("SharedUV");
+  ASSERT_NE(layered, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *layered));
+  ASSERT_FALSE(BKE_paint_layers_stack_object_dependent(*layered));
+
+  PaintLayersFreezeState *state = BKE_paint_layers_freeze_state_create(
+      *bmain, *layered, PaintLayersFreezeBackend::ShaderBake);
+  ASSERT_NE(state, nullptr);
+  ASSERT_FALSE(BKE_paint_layers_freeze_state_finished(*state));
+  ASSERT_FALSE(BKE_paint_layers_freeze_state_per_object(*state));
+  EXPECT_TRUE(paint_layers_freeze_can_use_shader_bake(*layered, *state));
+
+  BKE_paint_layers_freeze_state_abort(*state);
+  BKE_paint_layers_freeze_state_free(*state);
+}
+
+/**
+ * A per-object state is filled by the shader bake too: one surface render per object tile instead of
+ * one square set. The decision is still the one #paint_layers_freeze_job_start makes before it
+ * starts the bake, so it only requires the state to be waiting for its bake.
+ */
+TEST_F(MaterialBakeTest, freeze_can_use_shader_bake_for_a_per_object_state)
+{
+  Material *shared = add_shared_uv_layered_material("SharedRef");
+  ASSERT_NE(shared, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *shared));
+  PaintLayersFreezeState *shared_state = BKE_paint_layers_freeze_state_create(
+      *bmain, *shared, PaintLayersFreezeBackend::ShaderBake);
+  ASSERT_NE(shared_state, nullptr);
+  ASSERT_FALSE(BKE_paint_layers_freeze_state_finished(*shared_state));
+  ASSERT_FALSE(BKE_paint_layers_freeze_state_per_object(*shared_state));
+  EXPECT_TRUE(paint_layers_freeze_can_use_shader_bake(*shared, *shared_state));
+
+  /* A Mesh Map row reads the owning object's geometry atlas: the stack cannot be one shared image.
+   * One mesh object uses it below, so the preparation lays a per-object block. */
+  Material *per_object = add_material_with_principled("PerObject");
+  per_object->paint_layers_flag |= MA_PAINT_LAYERED;
+  MaterialPaintLayer *row = BKE_paint_layers_add(
+      *per_object, "Mesh Map", nullptr, PaintLayerPlace::Above);
+  ASSERT_NE(row, nullptr);
+  row->source = MA_PAINT_LAYER_SOURCE_MESH_MAP;
+  row->mesh_map_type = MA_MESH_MAP_AO;
+  ASSERT_NE(BKE_paint_layers_channel_add(
+                *per_object, row, PAINT_MATERIAL_CHANNEL_BASE_COLOR),
+            nullptr);
+  const float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      bmain, 8, 8, "MeshMap", 32, false, IMA_GENTYPE_BLANK, color, false, false, false);
+  ASSERT_NE(image, nullptr);
+  ASSERT_TRUE(
+      BKE_paint_layers_channel_set_image(*per_object, row, PAINT_MATERIAL_CHANNEL_BASE_COLOR, image));
+  /* One mesh object uses the material so the per-object preparation has a block to lay. */
+  Object *object = BKE_object_add_only_object(bmain, OB_MESH, "PerObjectMesh");
+  ASSERT_NE(object, nullptr);
+  Mesh *mesh = BKE_mesh_add(bmain, "PerObjectMesh");
+  ASSERT_NE(mesh, nullptr);
+  object->data = &mesh->id;
+  id_us_plus(&mesh->id);
+  BKE_object_material_assign(bmain, object, per_object, 1, BKE_MAT_ASSIGN_OBDATA);
+  /* The atlas makes the row build a real image node, so the stack regenerates like a live one. */
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*per_object, MA_MESH_MAP_AO, image));
+  ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *per_object));
+  ASSERT_TRUE(BKE_paint_layers_stack_object_dependent(*per_object));
+
+  PaintLayersFreezeState *per_object_state = BKE_paint_layers_freeze_state_create(
+      *bmain, *per_object, PaintLayersFreezeBackend::ShaderBake);
+  ASSERT_NE(per_object_state, nullptr);
+  ASSERT_FALSE(BKE_paint_layers_freeze_state_finished(*per_object_state));
+  EXPECT_TRUE(BKE_paint_layers_freeze_state_per_object(*per_object_state));
+  /* A prepared per-object state is a shader-bake candidate; the object targets are what the editor
+   * then renders one by one. */
+  EXPECT_TRUE(paint_layers_freeze_can_use_shader_bake(*per_object, *per_object_state));
+
+  /* A state that already finished cannot take a bake. */
+  BKE_paint_layers_freeze_state_abort(*per_object_state);
+  ASSERT_TRUE(BKE_paint_layers_freeze_state_finished(*per_object_state));
+  EXPECT_FALSE(paint_layers_freeze_can_use_shader_bake(*per_object, *per_object_state));
+
+  BKE_paint_layers_freeze_state_free(*per_object_state);
+  BKE_paint_layers_freeze_state_abort(*shared_state);
+  BKE_paint_layers_freeze_state_free(*shared_state);
+}
+
+/**
+ * The retarget rewires every coordinate source of a copy and leaves the material the user owns
+ * alone: the copy's Texture Coordinate consumers read the proxy's attributes, the original keeps
+ * its links. No render is involved.
+ */
+TEST_F(MaterialBakeTest, retarget_replaces_texcoord_outputs_without_touching_the_source)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *tex_coord = bke::node_add_static_node(nullptr, tree, SH_NODE_TEX_COORD);
+  ASSERT_NE(tex_coord, nullptr);
+
+  struct ExpectedOutput {
+    const char *socket;
+    const char *attribute;
+  };
+  const ExpectedOutput expected[] = {
+      {"Object", "paint_bake_position"},
+      {"Generated", "paint_bake_generated"},
+      {"UV", "paint_bake_uv"},
+      {"Normal", "paint_bake_normal"},
+  };
+  for (const ExpectedOutput &output : expected) {
+    bNodeSocket *from = nullptr;
+    for (bNodeSocket &socket : tex_coord->outputs) {
+      if (STREQ(socket.identifier, output.socket)) {
+        from = &socket;
+      }
+    }
+    ASSERT_NE(from, nullptr) << output.socket;
+    bNode *aov = bke::node_add_static_node(nullptr, tree, SH_NODE_OUTPUT_AOV);
+    ASSERT_NE(aov, nullptr);
+    bNodeSocket *to = bke::node_find_socket(*aov, SOCK_IN, "Color"_ustr);
+    ASSERT_NE(to, nullptr);
+    bke::node_add_link(tree, *tex_coord, *from, *aov, *to);
+  }
+  /* A second consumer of one output: the retarget has to relink both, and share one Attribute
+   * node between them rather than making one per link. */
+  {
+    bNodeSocket *uv_out = nullptr;
+    for (bNodeSocket &socket : tex_coord->outputs) {
+      if (STREQ(socket.identifier, "UV")) {
+        uv_out = &socket;
+      }
+    }
+    ASSERT_NE(uv_out, nullptr);
+    bNode *aov = bke::node_add_static_node(nullptr, tree, SH_NODE_OUTPUT_AOV);
+    ASSERT_NE(aov, nullptr);
+    bke::node_add_link(
+        tree, *tex_coord, *uv_out, *aov, *bke::node_find_socket(*aov, SOCK_IN, "Color"_ustr));
+  }
+  /* A node whose `id` is not a node tree (a Texture Image holds an Image): the group walk must not
+   * cast it. */
+  const float blank[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      bmain, 8, 8, "RetargetImage", 32, false, IMA_GENTYPE_BLANK, blank, false, false, false);
+  ASSERT_NE(image, nullptr);
+  bNode *texture = bke::node_add_static_node(nullptr, tree, SH_NODE_TEX_IMAGE);
+  ASSERT_NE(texture, nullptr);
+  texture->id = &image->id;
+
+  /* Five links from the coordinate node, and no attribute node yet. */
+  int tex_coord_links = 0;
+  for (const bNodeLink &link : tree.links) {
+    tex_coord_links += link.fromnode == tex_coord ? 1 : 0;
+  }
+  EXPECT_EQ(tex_coord_links, 5);
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  ASSERT_NE(copy->nodetree, nullptr);
+  ASSERT_TRUE(bake_surface_coordinates_retarget(*bmain, *copy));
+
+  /* Every expected attribute exists, geometry-typed, and no link leaves a Texture Coordinate node
+   * for one of the four outputs any more. */
+  Vector<StringRefNull> attributes;
+  for (const bNode &node : copy->nodetree->nodes) {
+    if (node.type_legacy == SH_NODE_ATTRIBUTE) {
+      const NodeShaderAttribute *storage = static_cast<const NodeShaderAttribute *>(node.storage);
+      ASSERT_NE(storage, nullptr);
+      EXPECT_EQ(storage->type, int(SHD_ATTRIBUTE_GEOMETRY));
+      attributes.append(StringRefNull(storage->name));
+    }
+  }
+  EXPECT_EQ(attributes.size(), 4);
+  for (const ExpectedOutput &output : expected) {
+    EXPECT_TRUE(attributes.contains(StringRefNull(output.attribute))) << output.attribute;
+    bool still_linked = false;
+    for (const bNodeLink &link : copy->nodetree->links) {
+      if (link.fromnode != nullptr && link.fromnode->type_legacy == SH_NODE_TEX_COORD &&
+          STREQ(link.fromsock->identifier, output.socket))
+      {
+        still_linked = true;
+      }
+    }
+    EXPECT_FALSE(still_linked) << output.socket;
+  }
+  /* The consumers moved to the Attribute nodes: each AOV's Color input now starts at one, and the
+   * two UV consumers share one Attribute node. */
+  int rewired = 0;
+  for (const bNodeLink &link : copy->nodetree->links) {
+    if (link.fromnode != nullptr && link.fromnode->type_legacy == SH_NODE_ATTRIBUTE) {
+      rewired++;
+    }
+  }
+  EXPECT_EQ(rewired, 5);
+
+  /* The user's tree is untouched: the links and the absence of attribute nodes are as built. */
+  tex_coord_links = 0;
+  int source_attributes = 0;
+  for (const bNodeLink &link : tree.links) {
+    tex_coord_links += link.fromnode == tex_coord ? 1 : 0;
+  }
+  for (const bNode &node : tree.nodes) {
+    source_attributes += node.type_legacy == SH_NODE_ATTRIBUTE ? 1 : 0;
+  }
+  EXPECT_EQ(tex_coord_links, 5);
+  EXPECT_EQ(source_attributes, 0);
+
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/** A linked Camera coordinate cannot be carried by the proxy: the retarget refuses, and the copy
+ * it was asked to rewrite keeps its graph. */
+TEST_F(MaterialBakeTest, retarget_refuses_a_camera_coordinate_and_leaves_the_copy_alone)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *tex_coord = bke::node_add_static_node(nullptr, tree, SH_NODE_TEX_COORD);
+  ASSERT_NE(tex_coord, nullptr);
+  bNodeSocket *camera = nullptr;
+  for (bNodeSocket &socket : tex_coord->outputs) {
+    if (STREQ(socket.identifier, "Camera")) {
+      camera = &socket;
+    }
+  }
+  ASSERT_NE(camera, nullptr);
+  bNode *aov = bke::node_add_static_node(nullptr, tree, SH_NODE_OUTPUT_AOV);
+  ASSERT_NE(aov, nullptr);
+  bke::node_add_link(
+      tree, *tex_coord, *camera, *aov, *bke::node_find_socket(*aov, SOCK_IN, "Color"_ustr));
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  EXPECT_FALSE(bake_surface_coordinates_retarget(*bmain, *copy));
+
+  int tex_links = 0;
+  int attributes = 0;
+  for (const bNodeLink &link : copy->nodetree->links) {
+    tex_links += link.fromnode != nullptr && link.fromnode->type_legacy == SH_NODE_TEX_COORD ? 1 : 0;
+  }
+  for (const bNode &node : copy->nodetree->nodes) {
+    attributes += node.type_legacy == SH_NODE_ATTRIBUTE ? 1 : 0;
+  }
+  EXPECT_EQ(tex_links, 1);
+  EXPECT_EQ(attributes, 0);
+
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/** The material tree's Principled node, which the tests wire their normal chains into. */
+static bNode *principled_node(bNodeTree &tree)
+{
+  for (bNode &node : tree.nodes) {
+    if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+      return &node;
+    }
+  }
+  return nullptr;
+}
+
+/** How many Attribute nodes of geometry type \a tree holds, appending their names. */
+static int collect_geometry_attributes(const bNodeTree &tree, Vector<StringRefNull> &r_names)
+{
+  int count = 0;
+  for (const bNode &node : tree.nodes) {
+    if (node.type_legacy != SH_NODE_ATTRIBUTE || node.storage == nullptr) {
+      continue;
+    }
+    const NodeShaderAttribute *storage = static_cast<const NodeShaderAttribute *>(node.storage);
+    if (storage->type != SHD_ATTRIBUTE_GEOMETRY) {
+      continue;
+    }
+    count++;
+    r_names.append(StringRefNull(storage->name));
+  }
+  return count;
+}
+
+static int count_node_type(const bNodeTree &tree, const int type_legacy)
+{
+  int count = 0;
+  for (const bNode &node : tree.nodes) {
+    count += node.type_legacy == type_legacy ? 1 : 0;
+  }
+  return count;
+}
+
+/**
+ * A tangent-space Normal Map is no longer a refusal: its output is the coefficients of the
+ * surface's TBN frame, so each consumer is moved behind an inline `normalize(T*x + B*y + N*z)`
+ * remap reading the proxy's tangent frame attributes. The source material keeps its own graph.
+ */
+TEST_F(MaterialBakeTest, retarget_remaps_a_tangent_space_normal_map_through_the_tbn)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *principled = principled_node(tree);
+  ASSERT_NE(principled, nullptr);
+
+  bNode *tex_coord = bke::node_add_static_node(nullptr, tree, SH_NODE_TEX_COORD);
+  bNode *texture = bke::node_add_static_node(nullptr, tree, SH_NODE_TEX_IMAGE);
+  bNode *normal_map = bke::node_add_static_node(nullptr, tree, SH_NODE_NORMAL_MAP);
+  ASSERT_NE(tex_coord, nullptr);
+  ASSERT_NE(texture, nullptr);
+  ASSERT_NE(normal_map, nullptr);
+  ASSERT_NE(normal_map->storage, nullptr);
+  static_cast<NodeShaderNormalMap *>(normal_map->storage)->space = SHD_SPACE_TANGENT;
+
+  const float blank[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      bmain, 8, 8, "NormalMapImage", 32, false, IMA_GENTYPE_BLANK, blank, false, false, false);
+  ASSERT_NE(image, nullptr);
+  texture->id = &image->id;
+
+  bke::node_add_link(tree,
+                     *tex_coord,
+                     *bke::node_find_socket(*tex_coord, SOCK_OUT, "UV"_ustr),
+                     *texture,
+                     *bke::node_find_socket(*texture, SOCK_IN, "Vector"_ustr));
+  bke::node_add_link(tree,
+                     *texture,
+                     *bke::node_find_socket(*texture, SOCK_OUT, "Color"_ustr),
+                     *normal_map,
+                     *bke::node_find_socket(*normal_map, SOCK_IN, "Color"_ustr));
+  bke::node_add_link(tree,
+                     *normal_map,
+                     *bke::node_find_socket(*normal_map, SOCK_OUT, "Normal"_ustr),
+                     *principled,
+                     *bke::node_find_socket(*principled, SOCK_IN, "Normal"_ustr));
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  ASSERT_TRUE(bake_surface_coordinates_retarget(*bmain, *copy));
+
+  bNode *copy_principled = principled_node(*copy->nodetree);
+  ASSERT_NE(copy_principled, nullptr);
+  const bNodeLink *to_normal = nullptr;
+  for (const bNodeLink &link : copy->nodetree->links) {
+    if (link.tonode == copy_principled && STREQ(link.tosock->identifier, "Normal")) {
+      to_normal = &link;
+    }
+  }
+  ASSERT_NE(to_normal, nullptr);
+  ASSERT_NE(to_normal->fromnode, nullptr);
+  EXPECT_EQ(to_normal->fromnode->type_legacy, SH_NODE_VECTOR_MATH);
+  EXPECT_EQ(to_normal->fromnode->custom1, NODE_VECTOR_MATH_NORMALIZE);
+
+  /* The remap reads the three TBN attributes and the coordinate rewire adds the UV one. */
+  Vector<StringRefNull> attributes;
+  EXPECT_EQ(collect_geometry_attributes(*copy->nodetree, attributes), 4);
+  EXPECT_TRUE(attributes.contains(StringRefNull("paint_bake_tangent")));
+  EXPECT_TRUE(attributes.contains(StringRefNull("paint_bake_normal")));
+  EXPECT_TRUE(attributes.contains(StringRefNull("paint_bake_tangent_sign")));
+  EXPECT_TRUE(attributes.contains(StringRefNull("paint_bake_uv")));
+  EXPECT_EQ(count_node_type(*copy->nodetree, SH_NODE_SEPXYZ), 1);
+
+  /* The Normal Map itself stays, feeding the remap's Separate XYZ. */
+  EXPECT_EQ(count_node_type(*copy->nodetree, SH_NODE_NORMAL_MAP), 1);
+  int normal_map_links = 0;
+  for (const bNodeLink &link : copy->nodetree->links) {
+    normal_map_links += link.fromnode != nullptr &&
+                                link.fromnode->type_legacy == SH_NODE_NORMAL_MAP ?
+                            1 :
+                            0;
+  }
+  EXPECT_EQ(normal_map_links, 1);
+
+  /* The user's tree is untouched: no remap nodes, and the Normal Map still feeds Principled. */
+  Vector<StringRefNull> source_attributes;
+  EXPECT_EQ(collect_geometry_attributes(tree, source_attributes), 0);
+  EXPECT_EQ(count_node_type(tree, SH_NODE_VECTOR_MATH), 0);
+  int source_normal_links = 0;
+  for (const bNodeLink &link : tree.links) {
+    source_normal_links += link.tonode == principled && STREQ(link.tosock->identifier, "Normal") ?
+                              1 :
+                              0;
+  }
+  EXPECT_EQ(source_normal_links, 1);
+
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/**
+ * A Bump node goes through the same remap. Its relief strength is an approximation on the proxy
+ * (the height derivatives are taken in proxy UV space, not divided by the surface's |dPdu|/|dPdv|)
+ * but the direction it perturbs is the surface's own.
+ */
+TEST_F(MaterialBakeTest, retarget_remaps_a_bump_chain_through_the_tbn)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *principled = principled_node(tree);
+  ASSERT_NE(principled, nullptr);
+  bNode *tex_coord = bke::node_add_static_node(nullptr, tree, SH_NODE_TEX_COORD);
+  bNode *texture = bke::node_add_static_node(nullptr, tree, SH_NODE_TEX_IMAGE);
+  bNode *bump = bke::node_add_static_node(nullptr, tree, SH_NODE_BUMP);
+  ASSERT_NE(tex_coord, nullptr);
+  ASSERT_NE(texture, nullptr);
+  ASSERT_NE(bump, nullptr);
+
+  const float blank[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      bmain, 8, 8, "BumpImage", 32, false, IMA_GENTYPE_BLANK, blank, false, false, false);
+  ASSERT_NE(image, nullptr);
+  texture->id = &image->id;
+
+  bke::node_add_link(tree,
+                     *tex_coord,
+                     *bke::node_find_socket(*tex_coord, SOCK_OUT, "UV"_ustr),
+                     *texture,
+                     *bke::node_find_socket(*texture, SOCK_IN, "Vector"_ustr));
+  bke::node_add_link(tree,
+                     *texture,
+                     *bke::node_find_socket(*texture, SOCK_OUT, "Color"_ustr),
+                     *bump,
+                     *bke::node_find_socket(*bump, SOCK_IN, "Height"_ustr));
+  bke::node_add_link(tree,
+                     *bump,
+                     *bke::node_find_socket(*bump, SOCK_OUT, "Normal"_ustr),
+                     *principled,
+                     *bke::node_find_socket(*principled, SOCK_IN, "Normal"_ustr));
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  ASSERT_TRUE(bake_surface_coordinates_retarget(*bmain, *copy));
+
+  bNode *copy_principled = principled_node(*copy->nodetree);
+  ASSERT_NE(copy_principled, nullptr);
+  const bNodeLink *to_normal = nullptr;
+  for (const bNodeLink &link : copy->nodetree->links) {
+    if (link.tonode == copy_principled && STREQ(link.tosock->identifier, "Normal")) {
+      to_normal = &link;
+    }
+  }
+  ASSERT_NE(to_normal, nullptr);
+  ASSERT_NE(to_normal->fromnode, nullptr);
+  EXPECT_EQ(to_normal->fromnode->type_legacy, SH_NODE_VECTOR_MATH);
+  EXPECT_EQ(to_normal->fromnode->custom1, NODE_VECTOR_MATH_NORMALIZE);
+
+  Vector<StringRefNull> attributes;
+  EXPECT_EQ(collect_geometry_attributes(*copy->nodetree, attributes), 4);
+  EXPECT_TRUE(attributes.contains(StringRefNull("paint_bake_tangent")));
+  EXPECT_TRUE(attributes.contains(StringRefNull("paint_bake_normal")));
+  EXPECT_TRUE(attributes.contains(StringRefNull("paint_bake_tangent_sign")));
+
+  EXPECT_EQ(count_node_type(*copy->nodetree, SH_NODE_BUMP), 1);
+  EXPECT_EQ(count_node_type(tree, SH_NODE_VECTOR_MATH), 0);
+
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/** An Object-space Normal Map is an absolute direction the proxy's plane cannot carry: refuse the
+ * whole graph and leave the copy untouched. */
+TEST_F(MaterialBakeTest, retarget_refuses_an_object_space_normal_map)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *normal_map = bke::node_add_static_node(nullptr, tree, SH_NODE_NORMAL_MAP);
+  ASSERT_NE(normal_map, nullptr);
+  ASSERT_NE(normal_map->storage, nullptr);
+  static_cast<NodeShaderNormalMap *>(normal_map->storage)->space = SHD_SPACE_OBJECT;
+  bNode *aov = bke::node_add_static_node(nullptr, tree, SH_NODE_OUTPUT_AOV);
+  ASSERT_NE(aov, nullptr);
+  bke::node_add_link(tree,
+                     *normal_map,
+                     *bke::node_find_socket(*normal_map, SOCK_OUT, "Normal"_ustr),
+                     *aov,
+                     *bke::node_find_socket(*aov, SOCK_IN, "Color"_ustr));
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  EXPECT_FALSE(bake_surface_coordinates_retarget(*bmain, *copy));
+
+  Vector<StringRefNull> attributes;
+  EXPECT_EQ(collect_geometry_attributes(*copy->nodetree, attributes), 0);
+  EXPECT_EQ(count_node_type(*copy->nodetree, SH_NODE_VECTOR_MATH), 0);
+  int normal_map_links = 0;
+  for (const bNodeLink &link : copy->nodetree->links) {
+    normal_map_links += link.fromnode != nullptr &&
+                                link.fromnode->type_legacy == SH_NODE_NORMAL_MAP ?
+                            1 :
+                            0;
+  }
+  EXPECT_EQ(normal_map_links, 1);
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/**
+ * A Tangent node's UV-map output is the surface's world tangent, which the proxy carries as an
+ * attribute; the radial/orco mode (the node's default) is not that frame and is tested separately.
+ */
+TEST_F(MaterialBakeTest, retarget_moves_a_uv_map_tangent_node_to_the_proxy_attribute)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *tangent = bke::node_add_static_node(nullptr, tree, SH_NODE_TANGENT);
+  bNode *aov = bke::node_add_static_node(nullptr, tree, SH_NODE_OUTPUT_AOV);
+  ASSERT_NE(tangent, nullptr);
+  ASSERT_NE(aov, nullptr);
+  ASSERT_NE(tangent->storage, nullptr);
+  NodeShaderTangent *tangent_storage = static_cast<NodeShaderTangent *>(tangent->storage);
+  tangent_storage->direction_type = SHD_TANGENT_UVMAP;
+  tangent_storage->uv_map[0] = 0;
+  bke::node_add_link(tree,
+                     *tangent,
+                     *bke::node_find_socket(*tangent, SOCK_OUT, "Tangent"_ustr),
+                     *aov,
+                     *bke::node_find_socket(*aov, SOCK_IN, "Color"_ustr));
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  ASSERT_TRUE(bake_surface_coordinates_retarget(*bmain, *copy));
+
+  const bNodeLink *to_color = nullptr;
+  for (const bNode &node : copy->nodetree->nodes) {
+    if (node.type_legacy != SH_NODE_OUTPUT_AOV) {
+      continue;
+    }
+    for (const bNodeLink &link : copy->nodetree->links) {
+      if (link.tonode == &node && STREQ(link.tosock->identifier, "Color")) {
+        to_color = &link;
+      }
+    }
+  }
+  ASSERT_NE(to_color, nullptr);
+  ASSERT_NE(to_color->fromnode, nullptr);
+  EXPECT_EQ(to_color->fromnode->type_legacy, SH_NODE_ATTRIBUTE);
+  const NodeShaderAttribute *storage = static_cast<const NodeShaderAttribute *>(
+      to_color->fromnode->storage);
+  ASSERT_NE(storage, nullptr);
+  EXPECT_STREQ(storage->name, "paint_bake_tangent");
+
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/**
+ * The generated Normal+Height layout links a Normal Map into the Bump's Normal input. That Bump's
+ * output already perturbs a world-space normal, so re-reading it as tangent-space coefficients
+ * would apply the TBN twice: the whole retarget refuses, atomically, and the copy stays as built.
+ */
+TEST_F(MaterialBakeTest, retarget_refuses_a_bump_with_a_linked_normal_input)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *principled = principled_node(tree);
+  ASSERT_NE(principled, nullptr);
+  bNode *normal_map = bke::node_add_static_node(nullptr, tree, SH_NODE_NORMAL_MAP);
+  bNode *bump = bke::node_add_static_node(nullptr, tree, SH_NODE_BUMP);
+  ASSERT_NE(normal_map, nullptr);
+  ASSERT_NE(bump, nullptr);
+  ASSERT_NE(normal_map->storage, nullptr);
+  static_cast<NodeShaderNormalMap *>(normal_map->storage)->space = SHD_SPACE_TANGENT;
+
+  bke::node_add_link(tree,
+                     *normal_map,
+                     *bke::node_find_socket(*normal_map, SOCK_OUT, "Normal"_ustr),
+                     *bump,
+                     *bke::node_find_socket(*bump, SOCK_IN, "Normal"_ustr));
+  bke::node_add_link(tree,
+                     *bump,
+                     *bke::node_find_socket(*bump, SOCK_OUT, "Normal"_ustr),
+                     *principled,
+                     *bke::node_find_socket(*principled, SOCK_IN, "Normal"_ustr));
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  EXPECT_FALSE(bake_surface_coordinates_retarget(*bmain, *copy));
+
+  Vector<StringRefNull> attributes;
+  EXPECT_EQ(collect_geometry_attributes(*copy->nodetree, attributes), 0);
+  EXPECT_EQ(count_node_type(*copy->nodetree, SH_NODE_VECTOR_MATH), 0);
+  bNode *copy_principled = principled_node(*copy->nodetree);
+  ASSERT_NE(copy_principled, nullptr);
+  const bNodeLink *to_normal = nullptr;
+  for (const bNodeLink &link : copy->nodetree->links) {
+    if (link.tonode == copy_principled && STREQ(link.tosock->identifier, "Normal")) {
+      to_normal = &link;
+    }
+  }
+  ASSERT_NE(to_normal, nullptr);
+  ASSERT_NE(to_normal->fromnode, nullptr);
+  EXPECT_EQ(to_normal->fromnode->type_legacy, SH_NODE_BUMP);
+
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/** A world-space Normal Map is an absolute direction, independent of the surface, so it is left as
+ * it is rather than remapped. */
+TEST_F(MaterialBakeTest, retarget_keeps_a_world_space_normal_map)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *normal_map = bke::node_add_static_node(nullptr, tree, SH_NODE_NORMAL_MAP);
+  bNode *aov = bke::node_add_static_node(nullptr, tree, SH_NODE_OUTPUT_AOV);
+  ASSERT_NE(normal_map, nullptr);
+  ASSERT_NE(aov, nullptr);
+  ASSERT_NE(normal_map->storage, nullptr);
+  static_cast<NodeShaderNormalMap *>(normal_map->storage)->space = SHD_SPACE_WORLD;
+  bke::node_add_link(tree,
+                     *normal_map,
+                     *bke::node_find_socket(*normal_map, SOCK_OUT, "Normal"_ustr),
+                     *aov,
+                     *bke::node_find_socket(*aov, SOCK_IN, "Color"_ustr));
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  EXPECT_TRUE(bake_surface_coordinates_retarget(*bmain, *copy));
+
+  Vector<StringRefNull> attributes;
+  EXPECT_EQ(collect_geometry_attributes(*copy->nodetree, attributes), 0);
+  EXPECT_EQ(count_node_type(*copy->nodetree, SH_NODE_VECTOR_MATH), 0);
+  int normal_map_links = 0;
+  for (const bNodeLink &link : copy->nodetree->links) {
+    normal_map_links += link.fromnode != nullptr &&
+                                link.fromnode->type_legacy == SH_NODE_NORMAL_MAP ?
+                            1 :
+                            0;
+  }
+  EXPECT_EQ(normal_map_links, 1);
+
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/** The Tangent node's radial/orco mode is not the surface's UV tangent: it is a refusal, and the
+ * copy keeps its link. */
+TEST_F(MaterialBakeTest, retarget_refuses_a_radial_tangent_node)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *tangent = bke::node_add_static_node(nullptr, tree, SH_NODE_TANGENT);
+  bNode *aov = bke::node_add_static_node(nullptr, tree, SH_NODE_OUTPUT_AOV);
+  ASSERT_NE(tangent, nullptr);
+  ASSERT_NE(aov, nullptr);
+  ASSERT_NE(tangent->storage, nullptr);
+  static_cast<NodeShaderTangent *>(tangent->storage)->direction_type = SHD_TANGENT_RADIAL;
+  bke::node_add_link(tree,
+                     *tangent,
+                     *bke::node_find_socket(*tangent, SOCK_OUT, "Tangent"_ustr),
+                     *aov,
+                     *bke::node_find_socket(*aov, SOCK_IN, "Color"_ustr));
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  EXPECT_FALSE(bake_surface_coordinates_retarget(*bmain, *copy));
+  Vector<StringRefNull> attributes;
+  EXPECT_EQ(collect_geometry_attributes(*copy->nodetree, attributes), 0);
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/** EEVEE's New Geometry Tangent is the orco-radial tangent, not the surface's UV tangent the proxy
+ * carries, so a linked one is a refusal and the copy keeps its link. */
+TEST_F(MaterialBakeTest, retarget_refuses_a_new_geometry_tangent)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *geometry = bke::node_add_static_node(nullptr, tree, SH_NODE_NEW_GEOMETRY);
+  bNode *aov = bke::node_add_static_node(nullptr, tree, SH_NODE_OUTPUT_AOV);
+  ASSERT_NE(geometry, nullptr);
+  ASSERT_NE(aov, nullptr);
+  bNodeSocket *tangent_out = bke::node_find_socket(*geometry, SOCK_OUT, "Tangent"_ustr);
+  ASSERT_NE(tangent_out, nullptr);
+  bNodeSocket *color_in = bke::node_find_socket(*aov, SOCK_IN, "Color"_ustr);
+  ASSERT_NE(color_in, nullptr);
+  bke::node_add_link(tree, *geometry, *tangent_out, *aov, *color_in);
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  EXPECT_FALSE(bake_surface_coordinates_retarget(*bmain, *copy));
+
+  Vector<StringRefNull> attributes;
+  EXPECT_EQ(collect_geometry_attributes(*copy->nodetree, attributes), 0);
+  EXPECT_EQ(count_node_type(*copy->nodetree, SH_NODE_VECTOR_MATH), 0);
+
+  const bNodeLink *to_color = nullptr;
+  for (const bNode &node : copy->nodetree->nodes) {
+    if (node.type_legacy != SH_NODE_OUTPUT_AOV) {
+      continue;
+    }
+    for (const bNodeLink &link : copy->nodetree->links) {
+      if (link.tonode == &node && STREQ(link.tosock->identifier, "Color")) {
+        to_color = &link;
+      }
+    }
+  }
+  ASSERT_NE(to_color, nullptr);
+  ASSERT_NE(to_color->fromnode, nullptr);
+  EXPECT_EQ(to_color->fromnode->type_legacy, SH_NODE_NEW_GEOMETRY);
+
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/** A Tangent node in UV-map mode naming a specific map reads a map the proxy does not carry, so it
+ * is a refusal too. */
+TEST_F(MaterialBakeTest, retarget_refuses_a_tangent_node_with_a_named_uv_map)
+{
+  bNodeTree &tree = *material->nodetree;
+  bNode *tangent = bke::node_add_static_node(nullptr, tree, SH_NODE_TANGENT);
+  bNode *aov = bke::node_add_static_node(nullptr, tree, SH_NODE_OUTPUT_AOV);
+  ASSERT_NE(tangent, nullptr);
+  ASSERT_NE(aov, nullptr);
+  ASSERT_NE(tangent->storage, nullptr);
+  NodeShaderTangent *storage = static_cast<NodeShaderTangent *>(tangent->storage);
+  storage->direction_type = SHD_TANGENT_UVMAP;
+  STRNCPY(storage->uv_map, "OtherUV");
+  bke::node_add_link(tree,
+                     *tangent,
+                     *bke::node_find_socket(*tangent, SOCK_OUT, "Tangent"_ustr),
+                     *aov,
+                     *bke::node_find_socket(*aov, SOCK_IN, "Color"_ustr));
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  EXPECT_FALSE(bake_surface_coordinates_retarget(*bmain, *copy));
+  Vector<StringRefNull> attributes;
+  EXPECT_EQ(collect_geometry_attributes(*copy->nodetree, attributes), 0);
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/** The walk descends into a group tree reached through a group node, and only through a node that
+ * really holds a #bNodeTree. */
+TEST_F(MaterialBakeTest, retarget_reaches_a_nested_group_tree)
+{
+  bNodeTree *group_tree = bke::node_tree_add_tree(bmain, "NG Retarget", "ShaderNodeTree");
+  ASSERT_NE(group_tree, nullptr);
+  bNode *group_tex = bke::node_add_static_node(nullptr, *group_tree, SH_NODE_TEX_COORD);
+  bNode *group_math = bke::node_add_static_node(nullptr, *group_tree, SH_NODE_VECTOR_MATH);
+  ASSERT_NE(group_tex, nullptr);
+  ASSERT_NE(group_math, nullptr);
+  bNodeSocket *object_out = nullptr;
+  for (bNodeSocket &socket : group_tex->outputs) {
+    if (STREQ(socket.identifier, "Object")) {
+      object_out = &socket;
+    }
+  }
+  ASSERT_NE(object_out, nullptr);
+  bNodeSocket *vector_in = bke::node_find_socket(*group_math, SOCK_IN, "Vector"_ustr);
+  ASSERT_NE(vector_in, nullptr);
+  bke::node_add_link(*group_tree, *group_tex, *object_out, *group_math, *vector_in);
+
+  Material *copy = id_cast<Material *>(BKE_id_copy_ex(nullptr,
+                                                      &material->id,
+                                                      nullptr,
+                                                      LIB_ID_CREATE_LOCAL |
+                                                          LIB_ID_COPY_LOCALIZE |
+                                                          LIB_ID_COPY_NO_ANIMDATA));
+  ASSERT_NE(copy, nullptr);
+  bNode *instance = bke::node_add_node(nullptr, *copy->nodetree, "ShaderNodeGroup"_ustr);
+  ASSERT_NE(instance, nullptr);
+  instance->id = &group_tree->id;
+  ASSERT_TRUE(bake_surface_coordinates_retarget(*bmain, *copy));
+
+  int group_attributes = 0;
+  int group_tex_links = 0;
+  for (const bNode &node : group_tree->nodes) {
+    group_attributes += node.type_legacy == SH_NODE_ATTRIBUTE ? 1 : 0;
+  }
+  for (const bNodeLink &link : group_tree->links) {
+    group_tex_links += link.fromnode != nullptr && link.fromnode->type_legacy == SH_NODE_TEX_COORD ?
+                           1 :
+                           0;
+  }
+  EXPECT_EQ(group_attributes, 1);
+  EXPECT_EQ(group_tex_links, 0);
+
+  instance->id = nullptr;
+  BKE_id_free(nullptr, &copy->id);
+}
+
+/** The proxy carries the surface's coordinates as point attributes over a (w+1)x(h+1) grid. */
+TEST_F(MaterialBakeTest, proxy_mesh_carries_the_surface_attributes)
+{
+  PaintMaterialCompositeSurface surface;
+  surface.width = 2;
+  surface.height = 2;
+  surface.tile_number = PAINT_TILE_NUMBER_BASE;
+  surface.object_to_world = math::from_location<float4x4>(float3(10.0f, 0.0f, 0.0f));
+  for (const int y : IndexRange(2)) {
+    for (const int x : IndexRange(2)) {
+      surface.positions.append(float3(float(x), float(y), 0.0f));
+      surface.generated_positions.append(float3(float(x) - 0.5f, float(y) - 0.5f, 0.0f));
+      surface.normals.append(float3(0.0f, 0.0f, 1.0f));
+      surface.tangents.append(float4(1.0f, 0.0f, 0.0f, -1.0f));
+      surface.valid.append(1);
+    }
+  }
+
+  Mesh *mesh = bake_surface_proxy_mesh(*bmain, surface);
+  ASSERT_NE(mesh, nullptr);
+  EXPECT_EQ(mesh->verts_num, 9);
+  EXPECT_EQ(mesh->faces_num, 4);
+
+  const bke::AttributeReader<float3> normal = mesh->attributes().lookup<float3>(
+      "paint_bake_normal", bke::AttrDomain::Point);
+  ASSERT_TRUE(normal);
+  ASSERT_EQ(normal.varray.size(), int64_t(mesh->verts_num));
+  EXPECT_FLOAT_EQ(normal.varray[0].z, 1.0f);
+  EXPECT_FLOAT_EQ(normal.varray[0].x, 0.0f);
+
+  /* The tangent frame travels in its own two attributes: a vector and the bitangent sign. */
+  const bke::AttributeReader<float3> tangent = mesh->attributes().lookup<float3>(
+      "paint_bake_tangent", bke::AttrDomain::Point);
+  ASSERT_TRUE(tangent);
+  ASSERT_EQ(tangent.varray.size(), int64_t(mesh->verts_num));
+  EXPECT_FLOAT_EQ(tangent.varray[0].x, 1.0f);
+  EXPECT_FLOAT_EQ(tangent.varray[0].y, 0.0f);
+  const bke::AttributeReader<float> tangent_sign = mesh->attributes().lookup<float>(
+      "paint_bake_tangent_sign", bke::AttrDomain::Point);
+  ASSERT_TRUE(tangent_sign);
+  ASSERT_EQ(tangent_sign.varray.size(), int64_t(mesh->verts_num));
+  EXPECT_FLOAT_EQ(tangent_sign.varray[0], -1.0f);
+
+  const bke::AttributeReader<float3> generated = mesh->attributes().lookup<float3>(
+      "paint_bake_generated", bke::AttrDomain::Point);
+  ASSERT_TRUE(generated);
+  /* orco -0.5 maps to generated 0.25, the surface's `* 0.5 + 0.5`. */
+  EXPECT_FLOAT_EQ(generated.varray[0].x, 0.25f);
+
+  const bke::AttributeReader<float3> world = mesh->attributes().lookup<float3>(
+      "paint_bake_world_position", bke::AttrDomain::Point);
+  ASSERT_TRUE(world);
+  /* The surface transform is a translation of 10 on X: object 0 becomes world 10. */
+  EXPECT_FLOAT_EQ(world.varray[0].x, 10.0f);
+
+  const bke::AttributeReader<float2> uv = mesh->attributes().lookup<float2>(
+      "UVMap", bke::AttrDomain::Corner);
+  ASSERT_TRUE(uv);
+  EXPECT_FLOAT_EQ(uv.varray[0].x, 0.0f);
+  EXPECT_FLOAT_EQ(uv.varray[13].x, 1.0f);
+
+  /* Above the cap the caller gets null and stays on the CPU path. */
+  PaintMaterialCompositeSurface too_large;
+  too_large.width = BAKE_SURFACE_PROXY_MAX_SIDE + 1;
+  too_large.height = 1;
+  EXPECT_EQ(bake_surface_proxy_mesh(*bmain, too_large), nullptr);
+
+  /* A cell touching an invalid texel is dropped, so the island's edge is not blended with zeros.
+   * In a 3x3 grid the four cells around the center texel are the ones that touch it, leaving
+   * five. */
+  PaintMaterialCompositeSurface partial_surface;
+  partial_surface.width = 3;
+  partial_surface.height = 3;
+  for (const int i : IndexRange(9)) {
+    partial_surface.positions.append(float3(float(i), 0.0f, 0.0f));
+    partial_surface.valid.append(1);
+  }
+  partial_surface.valid[4] = 0;
+  Mesh *partial = bake_surface_proxy_mesh(*bmain, partial_surface);
+  ASSERT_NE(partial, nullptr);
+  EXPECT_EQ(partial->verts_num, 16);
+  EXPECT_EQ(partial->faces_num, 5);
+  /* A surface built by hand without tangents still carries the attributes, zeroed with a +1
+   * sign, so the retarget's TBN remap never reads an out-of-range value. */
+  const bke::AttributeReader<float3> partial_tangent = partial->attributes().lookup<float3>(
+      "paint_bake_tangent", bke::AttrDomain::Point);
+  ASSERT_TRUE(partial_tangent);
+  EXPECT_EQ(partial_tangent.varray[0], float3(0.0f));
+  const bke::AttributeReader<float> partial_sign = partial->attributes().lookup<float>(
+      "paint_bake_tangent_sign", bke::AttrDomain::Point);
+  ASSERT_TRUE(partial_sign);
+  EXPECT_FLOAT_EQ(partial_sign.varray[0], 1.0f);
+}
+
+/**
+ * The per-object batch admission is a pure decision: no window, GPU or DNA. The coordinator runs
+ * #paint_layers_freeze_batch_precheck before it builds any surface and #paint_layers_freeze_batch_decide
+ * with the build's answer afterwards; the CPU fallback is exactly a refusal.
+ */
+TEST(PaintLayersFreezeBatch, accepts_a_batch_the_proxy_can_hold)
+{
+  const PaintLayersFreezeBatchDecision decision = paint_layers_freeze_batch_decide(
+      /*target_count=*/2, /*size=*/1024, /*retarget_supported=*/true, /*surfaces_built=*/true);
+  EXPECT_TRUE(decision.shader);
+  EXPECT_STREQ(decision.reason, "the object tiles fit the surface proxy memory budget");
+}
+
+/**
+ * The pre-check is the decision without the surface-build gate: the coordinator runs it before any
+ * surface is allocated, and a build failure is still refused afterwards.
+ */
+TEST(PaintLayersFreezeBatch, precheck_leaves_the_surface_gate_to_the_post_build_decision)
+{
+  EXPECT_TRUE(paint_layers_freeze_batch_precheck(/*target_count=*/1,
+                                                 /*size=*/1024,
+                                                 /*retarget_supported=*/true)
+                  .shader);
+  EXPECT_TRUE(paint_layers_freeze_batch_decide(1, 1024, true, /*surfaces_built=*/true).shader);
+  const PaintLayersFreezeBatchDecision not_built = paint_layers_freeze_batch_decide(
+      1, 1024, true, /*surfaces_built=*/false);
+  EXPECT_FALSE(not_built.shader);
+  EXPECT_STREQ(not_built.reason, "a surface could not be built");
+}
+
+TEST(PaintLayersFreezeBatch, refuses_an_empty_batch)
+{
+  const PaintLayersFreezeBatchDecision decision = paint_layers_freeze_batch_decide(
+      0, 1024, true, true);
+  EXPECT_FALSE(decision.shader);
+  EXPECT_STREQ(decision.reason, "there is no object tile to bake");
+}
+
+TEST(PaintLayersFreezeBatch, refuses_a_stack_the_proxy_cannot_retarget)
+{
+  const PaintLayersFreezeBatchDecision decision = paint_layers_freeze_batch_decide(
+      1, 1024, /*retarget_supported=*/false, true);
+  EXPECT_FALSE(decision.shader);
+  EXPECT_STREQ(decision.reason,
+               "the stack's coordinates cannot be retargeted to the surface proxy");
+}
+
+TEST(PaintLayersFreezeBatch, refuses_a_side_above_the_proxy_limit)
+{
+  const PaintLayersFreezeBatchDecision decision = paint_layers_freeze_batch_decide(
+      1, BAKE_SURFACE_PROXY_MAX_SIDE + 1, true, true);
+  EXPECT_FALSE(decision.shader);
+  EXPECT_STREQ(decision.reason, "the surface proxy caps the bake side at 2048");
+}
+
+TEST(PaintLayersFreezeBatch, refuses_when_a_surface_could_not_be_built)
+{
+  const PaintLayersFreezeBatchDecision decision = paint_layers_freeze_batch_decide(
+      1, 1024, true, /*surfaces_built=*/false);
+  EXPECT_FALSE(decision.shader);
+  EXPECT_STREQ(decision.reason, "a surface could not be built");
+}
+
+TEST(PaintLayersFreezeBatch, keeps_the_surface_budget_per_live_surface)
+{
+  /* The chain keeps one surface alive at a time, so the budget is per surface, not per object. */
+  EXPECT_TRUE(paint_layers_freeze_batch_decide(2, 2048, true, true).shader);
+  EXPECT_TRUE(
+      paint_layers_freeze_batch_decide(1, BAKE_SURFACE_PROXY_MAX_SIDE, true, true).shader);
 }
 
 }  // namespace blender::ed::material_bake::tests

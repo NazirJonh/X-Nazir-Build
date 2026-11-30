@@ -44,6 +44,7 @@
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_composite.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generator_registry.hh"
 #include "BKE_paint_layers_gradient.hh"
 #include "BKE_paint_material_composite.hh"
@@ -976,6 +977,11 @@ bool BKE_paint_layers_view_pass_available(const Material &ma, const int pass)
 
 bool BKE_paint_layers_view_pass_set(Material &ma, const int pass)
 {
+  /* Pass switching is a live-stack feature: the frozen snapshot is always shown combined, and its
+   * remembered pass is restored by unfreeze. */
+  if (BKE_paint_layers_is_frozen(ma)) {
+    return false;
+  }
   if (pass != PAINT_LAYER_PASS_COMBINED && !BKE_paint_layers_view_pass_available(ma, pass)) {
     return false;
   }
@@ -1755,6 +1761,11 @@ void BKE_paint_layers_alpha_checker_set(Main *bmain, Material &ma, const bool en
   if (enabled && !BKE_paint_layers_is_layered(ma)) {
     return;
   }
+  /* Frozen shows the snapshot, not the live viewer chain: the checker is a painting aid for the
+   * live stack, and arming it would cover the snapshot with a transparency pattern. */
+  if (enabled && BKE_paint_layers_is_frozen(ma)) {
+    return;
+  }
   const bool was = (ma.paint_layers_flag & MA_PAINT_LAYERS_ALPHA_CHECKER) != 0;
   if (was == enabled) {
     /* The value node may still be stale after a copy or an undo: the sync is idempotent and keeps
@@ -1856,6 +1867,32 @@ bool BKE_paint_layers_regenerate(Main &bmain,
 #if PBR_LAYERS_DIAGNOSTICS
   const double regen_start = BLI_time_now_seconds();
 #endif
+
+  /* A freeze job in flight is capturing the live tree as it stands. Rebuilding it now would make
+   * the pixels describe a different stack than the one the snapshot claims, and #instance_ensure
+   * would also move the instance. The job's own pre-freeze regeneration ran before the runtime lock
+   * was set; every later pass waits for the commit or abort. */
+  if (BKE_paint_layers_is_freezing(ma)) {
+    ma.paint_layers_flag &= ~(MA_PAINT_LAYERS_REGEN | MA_PAINT_LAYERS_BLEND_SYNC);
+    report_out();
+    return true;
+  }
+
+  /* Frozen is a snapshot: the live tree is not evaluated, so a pass must neither rebuild it nor let
+   * #instance_ensure repoint the material's instance away from the frozen tree. A valid snapshot is
+   * left exactly as it is. An invalid one -- a missing frozen tree, a channel image gone, a damaged
+   * file -- must not trap the user: it is dropped first and the normal rebuild below takes over. */
+  if (BKE_paint_layers_is_frozen(ma)) {
+    if (BKE_paint_layers_frozen_validate(ma)) {
+      /* The snapshot is what renders; a pending rebuild tag is spurious while Frozen (edits are
+       * refused before they tag) and would otherwise keep asking on every update, especially while
+       * the live tree is missing or stale. */
+      ma.paint_layers_flag &= ~(MA_PAINT_LAYERS_REGEN | MA_PAINT_LAYERS_BLEND_SYNC);
+      report_out();
+      return true;
+    }
+    BKE_paint_layers_unfreeze(bmain, ma, nullptr);
+  }
 
   /* A regeneration can move nodes in place (a map, a ramp, a blend mode) without moving the root's
    * topology hash, so a build kept for "values only" could not tell. Whatever ran this, the update

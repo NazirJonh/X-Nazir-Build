@@ -3648,15 +3648,18 @@ static bool composite_stack_build_linear(Span<PaintMaterialCompositeImageLayer> 
                                          const int eval_width,
                                          const int eval_height)
 {
-  if (!BKE_paint_material_composite_stack_dimensions(image_layers, r_stack.width, r_stack.height))
-  {
-    return false;
-  }
+  const bool stack_has_dimensions = BKE_paint_material_composite_stack_dimensions(
+      image_layers, r_stack.width, r_stack.height);
   /* A reduced grid replaces the stack's own dimensions: every buffer is brought onto it by
-   * #composite_layers_acquire, and a Gradient reads the grid's own UVs. */
+   * #composite_layers_acquire, and a Gradient reads the grid's own UVs. A stack with no map-backed
+   * layer (a constant-only channel) has no dimensions at all; an explicit grid is then the only
+   * canvas there is. */
   if (eval_width > 0 && eval_height > 0) {
     r_stack.width = eval_width;
     r_stack.height = eval_height;
+  }
+  else if (!stack_has_dimensions) {
+    return false;
   }
   if (!composite_layers_acquire(
           image_layers, r_stack.width, r_stack.height, r_locks, r_stack.layers))

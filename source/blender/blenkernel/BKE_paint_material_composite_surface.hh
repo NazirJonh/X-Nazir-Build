@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "BLI_index_range.hh"
+#include "BLI_math_matrix_types.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_vector.hh"
 
@@ -49,6 +50,13 @@ struct PaintMaterialCompositeSurface {
    */
   int tile_number = 1001;
   /**
+   * The world transform of the object the surface was rasterized from. #positions are object
+   * space; a shader coordinate that is world space (New Geometry's Position) is
+   * `object_to_world * positions[texel]`. Identity on a surface assembled by hand or without an
+   * object, which is the same answer as "the object sits at the origin".
+   */
+  float4x4 object_to_world = float4x4::identity();
+  /**
    * Monotonic content revision, bumped every time this surface is rebuilt. The map cache key stays
    * #key, but the composite caches need this to notice a rebuilt surface under an unchanged
    * identity: without it a notifier-cleared surface would be sampled through an old ImBuf.
@@ -66,7 +74,23 @@ struct PaintMaterialCompositeSurface {
    * EEVEE's `Generated` output reads for a deformed mesh.
    */
   Vector<float3> generated_positions;
-  /** 1 when the texel lies inside a UV island, 0 outside. Shared by both position arrays. */
+  /**
+   * The surface normal of the texel, in world space, with the same indexing as #positions: only
+   * meaningful where #valid is non-zero, and zeroed elsewhere. Empty on a surface assembled by
+   * hand that did not compute one, like #generated_positions.
+   */
+  Vector<float3> normals;
+  /**
+   * The surface tangent of the texel, in world space, with the same indexing as #positions: `xyz`
+   * is the normalized tangent and `w` the bitangent sign (`B = w * cross(N, T)`), which is what a
+   * tangent-space normal map's TBN frame reads. Only meaningful where #valid is non-zero; invalid
+   * texels are `(0, 0, 0, 1)` so an absent tangent still has a finite sign. The sign is flipped by
+   * a negative-determinant object transform, as EEVEE does for a mirrored object. Empty on a
+   * surface assembled by hand that did not compute one, and on a mesh whose tangents could not be
+   * computed (see #BKE_paint_layers_gradient_surface_build).
+   */
+  Vector<float4> tangents;
+  /** 1 when the texel lies inside a UV island, 0 outside. Shared by the per-texel arrays above. */
   Vector<uint8_t> valid;
   /**
    * How many texels #valid marks, or -1 when nobody has counted them (a surface assembled by hand,

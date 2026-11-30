@@ -311,6 +311,7 @@ set(SRC
   intern/paint_layers/paint_layers_effect_kernels.cc
   intern/paint_layers/paint_layers_effect_footprint.cc
   intern/paint_layers/paint_layers_edit.cc
+  intern/paint_layers/paint_layers_frozen.cc
   intern/paint_layers/paint_layers_gradient.cc
   intern/paint_layers/paint_layers_gradient_surface.cc
   intern/paint_layers/paint_layers_generate_build.cc
@@ -323,6 +324,7 @@ set(SRC
   intern/paint_layers/paint_layers_generator_registry.cc
   intern/paint_layers/paint_layers_kind_generators.cc
   intern/paint_layers/paint_layers_generate_common.cc
+  intern/paint_layers/paint_layers_generate_frozen.cc
   intern/paint_layers/paint_layers_generate_intern.hh
   intern/paint_layers/paint_layers_generate_layout.cc
   intern/paint_layers/paint_layers_generate_layout.hh
@@ -636,6 +638,7 @@ set(SRC
   BKE_paint_layers_curve_patch_object.hh
   BKE_paint_layers_edit.hh
   BKE_paint_layers_export.hh
+  BKE_paint_layers_frozen.hh
   BKE_paint_layers_generate.hh
   BKE_paint_layers_generator.hh
   BKE_paint_layers_generator_registry.hh
@@ -996,6 +999,7 @@ if(WITH_GTESTS)
     intern/paint_layers/tests/paint_layers_material_source_test.cc
     intern/paint_layers/tests/paint_layers_filter_kinds_test.cc
     intern/paint_layers/tests/paint_layers_export_test.cc
+    intern/paint_layers/tests/paint_layers_frozen_test.cc
     intern/paint_layers/tests/paint_layers_object_mask_test.cc
     intern/paint_layers/tests/paint_layers_projection_test.cc
     intern/paint_layers/tests/paint_layers_refactor_test.cc

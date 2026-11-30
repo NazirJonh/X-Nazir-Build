@@ -79,6 +79,17 @@ class LayerMaterialButtonsPanel:
         return None
 
     @staticmethod
+    def _disable_editing_if_frozen(layout, owner):
+        """Keep a stack-editing panel's widgets off while the material is Frozen.
+
+        The BKE edit guard is the real lock; greying the widgets out keeps the tab from offering
+        an edit that would be refused. Only the Freeze/Unfreeze toggle and its chevron, which live
+        in #MATERIAL_PT_frozen in the Material tab, stay enabled.
+        """
+        if owner is not None and owner.paint_layers_frozen:
+            layout.enabled = False
+
+    @staticmethod
     def _curve_patch_subject(context):
         """The row whose Curve Patch panel is shown: the active mask item when it is one, else
         the active row. The resolver is shared with the 3D View's Curve Patch Curves panel so both
@@ -1359,7 +1370,8 @@ def draw_material_layer_channels(layout, context, material, layer, *,
                 )
                 op.marker = layer.marker
                 op.channel = channel_id
-        if first:
+        if not any((records.get(channel_id) is not None and
+                    records[channel_id].use) for channel_id in channel_ids):
             layout.label(text="No enabled channels", icon='INFO')
         return
 

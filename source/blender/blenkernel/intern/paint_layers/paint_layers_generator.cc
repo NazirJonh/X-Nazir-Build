@@ -25,6 +25,7 @@
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_edit.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generator.hh"
 #include "BKE_paint_layers_gradient.hh"
 #include "BKE_paint_layers_node_group.hh"
@@ -429,6 +430,9 @@ bool BKE_paint_layers_generator_kind_set(Material &ma,
                                          const eMaterialPaintLayerGenerator generator,
                                          Main *bmain)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!generator_row_owned(ma, row) || !BKE_paint_layers_generator_supported(row)) {
     return false;
   }
@@ -535,6 +539,9 @@ bool BKE_paint_layers_generator_set_channel_scalars(Material &ma,
                                                     const float start,
                                                     const float end)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!std::isfinite(start) || !std::isfinite(end) ||
       !BKE_paint_layers_generator_supported(row))
   {

@@ -24,6 +24,7 @@
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_edit.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generator.hh"
 #include "BKE_paint_layers_gradient.hh"
 #include "BKE_paint_layers_gradient_surface.hh"
@@ -320,6 +321,9 @@ bool BKE_paint_layers_gradient_set_type(Material &ma,
                                         MaterialPaintLayer &layer,
                                         const eMaterialPaintLayerGradientType type)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer) ||
       !ELEM(type, MA_PAINT_LAYER_GRADIENT_LINEAR, MA_PAINT_LAYER_GRADIENT_RADIAL))
   {
@@ -338,6 +342,9 @@ bool BKE_paint_layers_gradient_set_repeat(Material &ma,
                                           MaterialPaintLayer &layer,
                                           const eMaterialPaintLayerGradientRepeat repeat)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer) ||
       !ELEM(repeat,
             MA_PAINT_LAYER_GRADIENT_REPEAT_NONE,
@@ -366,6 +373,9 @@ bool BKE_paint_layers_gradient_set_distribution(
     MaterialPaintLayer &layer,
     const eMaterialPaintLayerGradientDistribution distribution)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer) ||
       !ELEM(distribution,
             MA_PAINT_LAYER_GRADIENT_DISTRIBUTION_MIDPOINT,
@@ -426,6 +436,9 @@ bool BKE_paint_layers_gradient_set_gizmo_channel(Material &ma,
                                                  MaterialPaintLayer &layer,
                                                  const eMaterialPaintChannel channel)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer) || channel == PAINT_MATERIAL_CHANNEL_NORMAL) {
     return false;
   }
@@ -446,6 +459,9 @@ bool BKE_paint_layers_gradient_set_gizmo_display(
     MaterialPaintLayer &layer,
     const eMaterialPaintLayerGradientGizmoDisplay display)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer) ||
       !ELEM(display,
             MA_PAINT_LAYER_GRADIENT_GIZMO_PAINT_ONLY,
@@ -466,6 +482,9 @@ bool BKE_paint_layers_gradient_set_midpoint(Material &ma,
                                             MaterialPaintLayer &layer,
                                             const float midpoint)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer) || !std::isfinite(midpoint)) {
     return false;
   }
@@ -482,6 +501,9 @@ bool BKE_paint_layers_gradient_set_space(Material &ma,
                                          MaterialPaintLayer &layer,
                                          const eMaterialPaintLayerGradientSpace space)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer) ||
       !ELEM(space,
             MA_PAINT_LAYER_GRADIENT_SPACE_UV,
@@ -567,6 +589,9 @@ bool BKE_paint_layers_gradient_convert_space(Material &ma,
                                              bool &r_converted)
 {
   r_converted = false;
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer) ||
       !ELEM(space,
             MA_PAINT_LAYER_GRADIENT_SPACE_UV,
@@ -621,6 +646,9 @@ bool BKE_paint_layers_gradient_set_gizmo_shown(Material &ma,
                                                MaterialPaintLayer &layer,
                                                const bool shown)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer)) {
     return false;
   }
@@ -639,6 +667,9 @@ bool BKE_paint_layers_gradient_set_start(Material &ma,
                                          MaterialPaintLayer &layer,
                                          const float start[3])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer)) {
     return false;
   }
@@ -660,6 +691,9 @@ bool BKE_paint_layers_gradient_set_end(Material &ma,
                                        MaterialPaintLayer &layer,
                                        const float end[3])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer)) {
     return false;
   }
@@ -710,6 +744,9 @@ bool BKE_paint_layers_gradient_set_stop_position(Material &ma,
                                                  const int index,
                                                  const float position)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer)) {
     return false;
   }
@@ -726,6 +763,9 @@ bool BKE_paint_layers_gradient_set_channel_stop_position(Material &ma,
                                                          const int index,
                                                          const float position)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer)) {
     return false;
   }
@@ -741,6 +781,9 @@ bool BKE_paint_layers_gradient_set_line(Material &ma,
                                         const float start[3],
                                         const float end[3])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer)) {
     return false;
   }
@@ -765,6 +808,9 @@ bool BKE_paint_layers_gradient_set_channel_scalars(Material &ma,
                                                    const float start,
                                                    const float end)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer)) {
     return false;
   }
@@ -778,6 +824,9 @@ bool BKE_paint_layers_gradient_sync_channel_ramp(Material &ma,
                                                  MaterialPaintLayer &layer,
                                                  const eMaterialPaintChannel channel)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!gradient_owned(ma, layer) || !BKE_paint_layers_generator_supported(layer)) {
     return false;
   }

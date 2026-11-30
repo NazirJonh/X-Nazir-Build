@@ -69,9 +69,11 @@
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_composite.hh"
 #include "BKE_paint_layers_edit.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generate.hh"
 #include "BKE_paint_layers_target.hh"
 #include "BKE_paint_material_composite.hh"
+#include "BKE_paint_material_resolve.hh"
 #include "BKE_paint_material_sync.hh"
 #include "BKE_paint_types.hh"
 #include "BKE_report.hh"
@@ -1220,7 +1222,12 @@ static bool stack_layer_clipboard_poll(bContext *C)
 
 static bool stack_layer_paste_poll(bContext *C)
 {
-  return stack_layer_clipboard.material_uid != 0 && stack_layer_clipboard_poll(C);
+  if (stack_layer_clipboard.material_uid == 0 || !stack_layer_clipboard_poll(C)) {
+    return false;
+  }
+  /* A paste adds a row: like the Outliner's paste, it is a stack edit and Frozen refuses it. */
+  Material *ma = BKE_paint_layers_active_material_get(CTX_data_active_object(C));
+  return ma != nullptr && BKE_paint_layers_edit_allowed(*ma);
 }
 
 static wmOperatorStatus stack_layer_copy_exec(bContext *C, wmOperator *op)
@@ -2962,6 +2969,201 @@ void PAINT_OT_material_view_pass_cycle(wmOperatorType *ot)
 
 /** \} */
 
+/* -------------------------------------------------------------------- */
+/** \name Freeze / Unfreeze a Layered Stack
+ * \{ */
+
+/** The material the Layer Material tab shows: the context's, or the active object's active one. */
+static Material *paint_layers_freeze_material_get(bContext *C)
+{
+  if (Material *ma = static_cast<Material *>(
+          CTX_data_pointer_get_type(C, "material", RNA_Material).data))
+  {
+    return ma;
+  }
+  Object *ob = CTX_data_active_object(C);
+  return (ob != nullptr) ? BKE_object_material_get(ob, ob->actcol) : nullptr;
+}
+
+/**
+ * Poll of the toggle: a layered, editable material. Freezing also needs a Principled BSDF the
+ * frozen stack can wire into. Unfrozen OR frozen, the material must stay reachable: the poll never
+ * validates the snapshot, and a material already frozen answers true even without a Principled
+ * (node-tree edits are allowed while frozen, so the user can remove it; Unfreeze must still be
+ * available to get back to a live stack).
+ */
+static bool paint_layers_freeze_toggle_poll(bContext *C)
+{
+  Material *ma = paint_layers_freeze_material_get(C);
+  if (ma == nullptr || !BKE_paint_layers_is_layered(*ma)) {
+    return false;
+  }
+  if (!ID_IS_EDITABLE(&ma->id) || ID_IS_OVERRIDE_LIBRARY(&ma->id)) {
+    return false;
+  }
+  if (BKE_paint_layers_is_frozen(*ma)) {
+    return true;
+  }
+  ChannelUnavailableReason reason = ChannelUnavailableReason::None;
+  return BKE_paint_material_principled_find(*ma, reason) != nullptr;
+}
+
+/**
+ * Start the source-graph cache bake a freeze is waiting on, through the existing manual operator.
+ * Its own context lookup and poll resolve the same material this panel shows, so it is invoked
+ * with this operator's context unchanged. \return true when a bake was started.
+ */
+static bool paint_layers_freeze_source_cache_update_start(bContext *C, wmOperator *op)
+{
+  wmOperatorType *cache_ot = WM_operatortype_find("MATERIAL_OT_source_cache_update", false);
+  if (cache_ot == nullptr || !WM_operator_poll(C, cache_ot)) {
+    return false;
+  }
+  const wmOperatorStatus status = WM_operator_name_call(
+      C, "MATERIAL_OT_source_cache_update", wm::OpCallContext::ExecDefault, nullptr, nullptr);
+  if ((status & OPERATOR_FINISHED) == 0) {
+    return false;
+  }
+  BKE_report(op->reports,
+             RPT_WARNING,
+             "The material's source-graph cache bake has started; press Freeze again when it "
+             "lands. The material is still live");
+  return true;
+}
+
+static wmOperatorStatus paint_layers_freeze_toggle_exec(bContext *C, wmOperator *op)
+{
+  Material *ma = paint_layers_freeze_material_get(C);
+  if (ma == nullptr) {
+    BKE_report(op->reports, RPT_ERROR, "No active layered material to freeze");
+    return OPERATOR_CANCELLED;
+  }
+  Main &bmain = *CTX_data_main(C);
+  /* The edit guard lives in BKE as well; this is the same refusal stated before any work starts,
+   * so a linked material never reaches the freeze pipeline. */
+  if (!ID_IS_EDITABLE(&ma->id) || ID_IS_OVERRIDE_LIBRARY(&ma->id)) {
+    BKE_report(op->reports, RPT_ERROR, "A linked material cannot be frozen or unfrozen");
+    return OPERATOR_CANCELLED;
+  }
+  /* A fresh press supersedes any deferred Freeze of this material: the branches below either start
+   * one now, defer it again because the source is still rendering, or unfreeze. */
+  ed::material_bake::paint_layers_freeze_defer_cancel(*ma);
+
+  const bool frozen = BKE_paint_layers_is_frozen(*ma);
+  if (frozen) {
+    /* Unfreeze always succeeds on a material this file owns, including on a damaged snapshot: a
+     * half-built snapshot must never trap the user in Frozen mode. */
+    if (!BKE_paint_layers_unfreeze(bmain, *ma, op->reports)) {
+      return OPERATOR_CANCELLED;
+    }
+    BKE_report(op->reports, RPT_INFO, "The material stack is live again");
+  }
+  else {
+    /* A live Curve Patch session holds edits the user has not applied yet. Freeze captures the
+     * material's current result, so apply the session first and land on the row that owns it;
+     * otherwise the snapshot would silently describe the previous curve state. */
+    if (ed::sculpt_paint::curve_patch_layer_commit_live_for_material(*C, *ma)) {
+      BKE_report(op->reports, RPT_INFO, "Applied the live Curve Patch edit before freezing");
+    }
+    /* A source-graph stack composites over its cache; a stale or missing cache would freeze a
+     * permanently wrong bottom. Do not refuse silently: name the requirement and, when this
+     * context can run it, start the cache bake the user would otherwise have to find. */
+    if (!BKE_paint_layers_frozen_source_ready(*ma)) {
+      BKE_report(op->reports,
+                 RPT_WARNING,
+                 "The material's source-graph cache is not up to date; it has to be baked before "
+                 "freezing");
+      if (!paint_layers_freeze_source_cache_update_start(C, op)) {
+        BKE_report(op->reports,
+                   RPT_ERROR,
+                   "The source-graph cache cannot be updated from here; update it with "
+                   "MATERIAL_OT_source_cache_update and freeze again. The material is left live");
+        return OPERATOR_CANCELLED;
+      }
+      return OPERATOR_CANCELLED;
+    }
+    /* A Canvas or narrowed Material row lays the maps its render produced, so the shader bake has to
+     * wait for them. A Live row's source graph is evaluated by the bake itself, so its missing map
+     * does not block a window freeze (the CPU composite, the fallback, still needs it and defers
+     * from there). Start the due Canvas/narrowed renders and defer the freeze until they land:
+     * rendering synchronously here would hold the UI for as long as the source takes, which on a 4K
+     * material is minutes. */
+    if (BKE_paint_layers_frozen_material_rows_need_maps(*ma)) {
+      /* One press: the source renders start now and the freeze follows when they land, both with
+       * the status bar's progress. */
+      ed::material_bake::paint_layers_freeze_defer(bmain, *ma);
+      BKE_report(op->reports,
+                 RPT_INFO,
+                 "Baking the Material layer's source; the stack will freeze when it lands");
+      return OPERATOR_FINISHED;
+    }
+    /* A window runs the freeze as a progress job: channel composites and the commit are heavy
+     * enough to block the UI on a large stack, and the job's end callback pushes the one undo step
+     * the whole snapshot needs. Background and script calls keep the synchronous wrapper below. */
+    wmWindowManager *wm = CTX_wm_manager(C);
+    wmWindow *win = CTX_wm_window(C);
+    if (wm != nullptr && win != nullptr) {
+      if (ed::material_bake::paint_layers_freeze_job_in_flight(*wm, *ma)) {
+        BKE_report(op->reports, RPT_WARNING, "The material stack is already being frozen");
+        return OPERATOR_CANCELLED;
+      }
+      bool deferred = false;
+      if (!ed::material_bake::paint_layers_freeze_job_start(
+              *wm, win, bmain, *ma, op->reports, &deferred))
+      {
+        if (deferred) {
+          /* The CPU fallback would read a Live row's rendered map that is still landing. The
+           * deferral is already queued; this is a Freeze that will happen, not a refusal. */
+          BKE_report(op->reports,
+                     RPT_INFO,
+                     "Baking the Material layer's source; the stack will freeze when it lands");
+          WM_event_add_notifier(C, NC_MATERIAL | ND_SHADING, &ma->id);
+          return OPERATOR_FINISHED;
+        }
+        /* The refusal (a running freeze, a bake of this material, or no window) is reported. */
+        return OPERATOR_CANCELLED;
+      }
+      WM_event_add_notifier(C, NC_MATERIAL | ND_SHADING, &ma->id);
+      BKE_report(op->reports, RPT_INFO, "Freezing the material stack...");
+      return OPERATOR_FINISHED;
+    }
+    if (!BKE_paint_layers_freeze(bmain, *ma, op->reports)) {
+      /* The pipeline reports its own reason and has already restored the live stack. */
+      return OPERATOR_CANCELLED;
+    }
+    /* Report the size the user just committed to; the panel shows the same number. */
+    const double frozen_mib = double(BKE_paint_layers_frozen_size_bytes(*ma)) / (1024.0 * 1024.0);
+    BKE_reportf(op->reports,
+                RPT_INFO,
+                "The material stack is frozen (%.1f MiB)",
+                frozen_mib);
+  }
+
+  WM_event_add_notifier(C, NC_MATERIAL | ND_SHADING, &ma->id);
+  /* Same undo pattern as #material_paint_source_material_set and
+   * #brush_layer_source_assign_from_stack_exec in this file: the step is pushed by hand and the
+   * operator carries #OPTYPE_REGISTER only, so one undo step puts the flag, the snapshot, the
+   * instance and the packed images back together. */
+  ED_undo_push(C, frozen ? "Unfreeze Material Stack" : "Freeze Material Stack");
+  return OPERATOR_FINISHED;
+}
+
+void PAINT_OT_paint_layers_freeze_toggle(wmOperatorType *ot)
+{
+  ot->name = "Freeze Material Stack";
+  ot->idname = "PAINT_OT_paint_layers_freeze_toggle";
+  ot->description =
+      "Freeze the layered material into packed channel images, or unfreeze it and restore live "
+      "stack editing";
+
+  ot->exec = paint_layers_freeze_toggle_exec;
+  ot->poll = paint_layers_freeze_toggle_poll;
+
+  ot->flag = OPTYPE_REGISTER;
+}
+
+/** \} */
+
 void PAINT_OT_material_paint_source_mode_set(wmOperatorType *ot)
 {
   /* Mirrors #prop_source_mode_items in `rna_brush.cc`; the panel draws its own labels, so these
@@ -3805,6 +4007,7 @@ void ED_operatortypes_paint()
   WM_operatortype_append(PAINT_OT_material_paint_channels_assign_images);
   WM_operatortype_append(PAINT_OT_material_canvas_cycle);
   WM_operatortype_append(PAINT_OT_material_view_pass_cycle);
+  WM_operatortype_append(PAINT_OT_paint_layers_freeze_toggle);
   WM_operatortype_append(PAINT_OT_scene_light_rotate);
   WM_operatortype_append(PAINT_OT_paint_layer_gradient);
   WM_operatortype_append(PAINT_OT_paint_layer_gradient_space_set);

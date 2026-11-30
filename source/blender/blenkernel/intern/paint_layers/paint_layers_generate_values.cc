@@ -41,6 +41,7 @@
 #include "BKE_node_tree_interface.hh"
 #include "BKE_node_tree_update.hh"
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generator.hh"
 #include "BKE_paint_layers_gradient.hh"
 #include "BKE_paint_material_composite.hh"
@@ -1373,6 +1374,10 @@ static bool paint_layers_response_value_set(Material &ma,
                                             const float new_value)
 {
   if (!BKE_paint_layers_is_layered(ma)) {
+    return false;
+  }
+  /* The response values belong to the frozen snapshot while Frozen; the setters are stack edits. */
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
     return false;
   }
   const PaintLayersResponseValueInfo *info = paint_layers_response_info(value);

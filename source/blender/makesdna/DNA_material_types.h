@@ -171,6 +171,19 @@ enum eMaterialPaintLayersFlag : short {
    * load back with the checker on. A memfile undo keeps it, so Ctrl+Z keeps the display aid.
    */
   MA_PAINT_LAYERS_ALPHA_CHECKER = 1 << 12,
+  /**
+   * The material is in Frozen mode: #Material::paint_layers_frozen holds the authoritative snapshot
+   * of the stack's per-channel results, and the live stack is not evaluated. Persisted: a frozen
+   * material opens frozen and does not re-bake. Meaningful only together with #MA_PAINT_LAYERED.
+   */
+  MA_PAINT_LAYERS_FROZEN = 1 << 13,
+  /**
+   * A freeze job is capturing the stack right now. The material is still live (the snapshot is not
+   * committed and #MA_PAINT_LAYERS_FROZEN is not set), so every edit and every regeneration must be
+   * refused until the job commits or aborts, or the live tree could be rebuilt under the pixels
+   * being composited. Runtime only: a file never carries it.
+   */
+  MA_PAINT_LAYERS_FREEZING = 1 << 14,
 };
 ENUM_OPERATORS(eMaterialPaintLayersFlag)
 
@@ -2623,6 +2636,71 @@ struct MaterialPaintExport {
   char _pad[6] = {};
 };
 
+/**
+ * One wired channel of a frozen snapshot. The image is the material's own (one user): the shared
+ * UDIM map every object samples, or the per-object map when #MaterialPaintLayerFrozen::scope is
+ * per-object. #size and #size_y are the tile size the snapshot was written at.
+ */
+struct MaterialPaintLayerFrozenChannel {
+  DNA_DEFINE_CXX_METHODS(MaterialPaintLayerFrozenChannel)
+
+  struct Image *image = nullptr;
+  int size = 0;
+  int size_y = 0;
+  /** Pads the element to the pointer boundary makesdna requires for the array below. */
+  char _pad[8] = {};
+};
+
+/**
+ * One object's tile block in a per-object frozen snapshot. The object is a persistent ID reference
+ * (never #ID.session_uid), so it relinks across save/load and is pruned by `foreach_id`.
+ */
+struct MaterialPaintLayerFrozenObject {
+  DNA_DEFINE_CXX_METHODS(MaterialPaintLayerFrozenObject)
+
+  struct MaterialPaintLayerFrozenObject *next = nullptr, *prev = nullptr;
+  struct Object *object = nullptr;
+  /** UDIM tile coordinates: tile number is 1001 + tile[0] + 10 * tile[1]. */
+  int tile[2] = {};
+  /**
+   * The block's size in tiles, appended so older files keep their layout. Zero on a record written
+   * before this field existed; the reader derives the size from the object's UVs then, and a record
+   * whose object is gone falls back to one tile.
+   */
+  int block_size[2] = {};
+};
+
+/**
+ * The material-owned snapshot of a frozen layered stack. The tree is the frozen generated group
+ * swapped into the material's instance node; the channel images hold its per-channel results. Both
+ * are ID references with one user each (see the material's `foreach_id`), copied with the material
+ * and freed with it. Appended to #Material last so no earlier DNA offset moves.
+ */
+struct MaterialPaintLayerFrozen {
+  DNA_DEFINE_CXX_METHODS(MaterialPaintLayerFrozen)
+
+  MaterialPaintLayerFrozenChannel channels[18 /*PAINT_MATERIAL_CHANNEL_NUM*/] = {};
+  struct bNodeTree *tree = nullptr;
+  /** The stack description hash at freeze time, low word first. */
+  uint32_t stack_hash[2] = {};
+  /** 0 shared, 1 per object. */
+  int8_t scope = 0;
+  int8_t _pad_scope[3] = {};
+  int16_t size = 0;
+  int16_t size_y = 0;
+  /* Response state at freeze time, restored on unfreeze. */
+  float response_bump_strength = 0.0f;
+  float response_bump_distance = 0.0f;
+  float response_normal_strength = 0.0f;
+  /** Whether the three values above are the folded ones: the deltas were zeroed at freeze time. */
+  int8_t response_folded = 0;
+  char _pad_response[1] = {};
+  /** The view pass the material was showing before freeze forced Combined. */
+  int16_t view_pass_prev = 0;
+  /** The per-object tile records of a per-object snapshot; empty for a shared one. */
+  ListBaseT<MaterialPaintLayerFrozenObject> objects = {nullptr, nullptr};
+};
+
 struct Material {
 #ifdef __cplusplus
   DNA_DEFINE_CXX_METHODS(Material)
@@ -2861,6 +2939,21 @@ struct Material {
   ListBaseT<MaterialMeshMapIdColor> mesh_map_id_colors = {nullptr, nullptr};
   /** Final-texture export: which template names the files, where they go, the global overrides. */
   MaterialPaintExport paint_layers_export = {};
+  /**
+   * The material's frozen snapshot, or null while the material is not frozen. Owned by the material
+   * (one user for the tree and each channel image); see #MaterialPaintLayerFrozen. Appended last so
+   * the offsets of the earlier fields do not move.
+   */
+  struct MaterialPaintLayerFrozen *paint_layers_frozen = nullptr;
+  /**
+   * Padding, and specifically a *pointer* rather than more bytes.
+   *
+   * The members above raise this struct's alignment to 8 on 32-bit builds too, so its size must be
+   * a multiple of 8 there as well as on 64-bit. The frozen pointer left the 32-bit size at 4 mod 8;
+   * a byte pad would move both sizes together and keep the mismatch. One more pointer fixes both at
+   * once (32-bit +4, 64-bit +8). This is the case #makesdna reports as "add padding pointer".
+   */
+  void *_pad_frozen_pointer = nullptr;
 };
 
 }  // namespace blender

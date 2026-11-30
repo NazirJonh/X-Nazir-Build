@@ -324,8 +324,8 @@ bool mask_target_image_create_if_missing(Main *bmain, Object &ob, const PaintMod
 
 /**
  * The one place a resolve status becomes a message: report the active row as locked or hidden when
- * \a status says so. The blocker is looked up the same way the status was decided, so the message
- * names what actually blocked. False for any other status.
+ * \a status says so, or that the stack is Frozen. The blocker is looked up the same way the status
+ * was decided, so the message names what actually blocked. False for any other status.
  */
 bool paint_layers_status_report(Material &ma,
                                 PaintLayersTargetStatus status,

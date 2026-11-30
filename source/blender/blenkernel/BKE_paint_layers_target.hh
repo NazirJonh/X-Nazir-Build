@@ -102,6 +102,11 @@ enum class PaintLayersTargetStatus : int8_t {
   InvalidChannel,
   /** The material has no active row. */
   NoActiveRow,
+  /**
+   * The material is Frozen: its stack is a snapshot and takes no stroke, whatever row or channel
+   * would otherwise answer. The target is not filled in, as for a refusal that precedes the row.
+   */
+  Frozen,
   /** The row owns no map a stroke could write: a filter or a row that reads a material (Content),
    * a Gradient or a Fill mask correction (Mask). */
   RowTakesNoStrokes,
@@ -213,7 +218,8 @@ bool BKE_paint_layers_target_get(Material &ma,
 
 /**
  * As #BKE_paint_layers_target_get for \a mode, reporting why a target is refused. \a r_target is
- * only meaningful when #PaintLayersTargetStatus::Ok is returned.
+ * only meaningful when #PaintLayersTargetStatus::Ok is returned. A Frozen material refuses with
+ * #PaintLayersTargetStatus::Frozen before any row-specific reason and leaves \a r_target empty.
  */
 PaintLayersTargetStatus BKE_paint_layers_target_resolve(Material &ma,
                                                         int channel,

@@ -21,6 +21,8 @@
 #include "BKE_main.hh"
 #include "BKE_material.hh"
 #include "BKE_paint_layers.hh"
+/* The Frozen edit guard every stack-writing entry point consults. */
+#include "BKE_paint_layers_frozen.hh"
 /* The curve-patch object an asset Material carries has to land invalidated, the way the copy
  * and the import land it. */
 #include "BKE_paint_layers_curve_patch_object.hh"
@@ -724,6 +726,9 @@ const char *BKE_paint_layers_asset_default_catalog(const PaintLayerAssetType typ
 
 void BKE_paint_layers_asset_type_set(Material &ma, const PaintLayerAssetType type)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   id_properties_ensure(ma);
   id_property_set_int(ma.id.properties, ASSET_TYPE_PROP, int(type));
   id_property_set_int(ma.id.properties, ASSET_VERSION_PROP, ASSET_VERSION);
@@ -738,6 +743,9 @@ void BKE_paint_layers_asset_metadata_apply(Material &asset,
                                            const bUUID &catalog_id,
                                            const StringRef catalog_simple_name)
 {
+  if (!BKE_paint_layers_edit_guard(asset, nullptr)) {
+    return;
+  }
   /* Mirror the tag into the asset metadata now that it exists, so the Asset Browser sees it too. */
   BKE_paint_layers_asset_type_set(asset, type);
   AssetMetaData *meta = asset.id.asset_data;
@@ -760,6 +768,9 @@ void BKE_paint_layers_asset_metadata_apply(Material &asset,
 
 void BKE_paint_layers_asset_type_clear(Material &ma)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   id_property_remove(ma.id.properties, ASSET_TYPE_PROP);
   id_property_remove(ma.id.properties, ASSET_VERSION_PROP);
   if (ma.id.asset_data != nullptr) {
@@ -1434,6 +1445,9 @@ bool BKE_paint_layers_asset_insert(Main &bmain,
                                    PaintLayerImportResult *r_result,
                                    const bool append_mask)
 {
+  if (!BKE_paint_layers_edit_guard(dst, nullptr)) {
+    return false;
+  }
   if (!BKE_paint_layers_asset_can_insert(dst, asset, anchor, place)) {
     return false;
   }
@@ -1504,6 +1518,9 @@ bool BKE_paint_layers_asset_params_has(const Material &ma)
 
 void BKE_paint_layers_asset_params_expose(Material &ma)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   id_properties_ensure(ma);
   /* The author's own selection lives in the list a first build wrote: a re-save that rebuilt from
    * scratch would expose everything again and reset every parameter the author trimmed on the
@@ -1573,6 +1590,9 @@ void BKE_paint_layers_asset_param_expose_set(Material &ma,
                                              const char *param_name,
                                              const bool expose)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   /* The list in the material's own custom properties is the one an import reads; the asset
    * metadata only mirrors it for the browser. No list here means the material is not a smart
    * asset, and there is nothing to select on. */
@@ -1650,6 +1670,9 @@ void BKE_paint_layers_asset_params_mark_imported(
 
 void BKE_paint_layers_asset_params_unbind(Material &ma, const int instance_id)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   /* An id of 0 is never a record's: it names every instance, the asset-create path that must not
    * leave a label of a material that is an asset of its own. */
   const bool unbind_all = (instance_id <= 0);
@@ -1961,6 +1984,10 @@ int BKE_paint_layers_asset_instance_record(Material &ma,
                                            const PaintLayerAssetType type,
                                            const Span<const MaterialPaintLayer *> imported_rows)
 {
+  /* No instance id is 0, so a refusal returns a value no record can carry. */
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return 0;
+  }
   /* A drop is a write: the one-instance label of an older file becomes instance 1 here, so this
    * drop reads as #2 instead of replacing it. */
   legacy_instance_migrate(ma);
@@ -1999,6 +2026,10 @@ int BKE_paint_layers_asset_instance_record_mask(Material &ma,
                                                 const bool add_corrections,
                                                 const Span<const MaterialPaintLayer *> imported_items)
 {
+  /* No instance id is 0, so a refusal returns a value no record can carry. */
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return 0;
+  }
   /* The same numbering a row drop uses: the mask instance reads as "<name> #<next>" beside them.
    * A one-instance label of an older file becomes instance 1 on this first write, the same way. */
   legacy_instance_migrate(ma);
@@ -2044,6 +2075,10 @@ int BKE_paint_layers_asset_instance_record_filter_mask(
     const MaterialPaintLayer &target,
     const Span<const MaterialPaintLayer *> imported_items)
 {
+  /* No instance id is 0, so a refusal returns a value no record can carry. */
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return 0;
+  }
   /* The same record a Smart Mask drop leaves, for a Smart Filter's mask landing: the instance
    * names the target row by its marker (as `mask_target`, never in a `rows` set, so the row keeps
    * answering for whatever row instance it belonged to) and the laid chain item by its marker (as
@@ -2097,6 +2132,9 @@ PaintLayerAssetReloadResult BKE_paint_layers_asset_reload(Main &bmain,
                                                           Material &ma,
                                                           const int instance_id)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return PaintLayerAssetReloadResult::ImportFailed;
+  }
   const IDProperty *instance = BKE_paint_layers_asset_instance_find(ma, instance_id);
   if (instance == nullptr) {
     return PaintLayerAssetReloadResult::NoSource;

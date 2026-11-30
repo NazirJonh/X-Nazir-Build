@@ -25,6 +25,7 @@
 #include "DNA_curves_types.h"
 #include "DNA_gpencil_legacy_types.h"
 #include "DNA_grease_pencil_types.h"
+#include "DNA_image_types.h"
 #include "DNA_material_types.h"
 #include "DNA_meta_types.h"
 #include "DNA_node_types.h"
@@ -38,6 +39,7 @@
 #include "BLI_array_utils.h"
 #include "BLI_enum_flags.hh"
 #include "BLI_listbase.h"
+#include "BLI_map.hh"
 #include "BLI_math_color.h"
 #include "BLI_math_color_blend.h"
 #include "BLI_math_vector.h"
@@ -77,6 +79,7 @@
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_curve_patch_object.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generate.hh"
 #include "BKE_paint_layers_generator.hh"
 #include "BKE_paint_layers_gradient.hh"
@@ -431,6 +434,14 @@ static void material_paint_layers_blend_write(BlendWriter *writer, const Materia
   }
   writer->write_struct_list(&material.mesh_map_slots);
   writer->write_struct_list(&material.mesh_map_id_colors);
+
+  /* The frozen snapshot's struct and object records are owned sub-data, written in that order and
+   * read back the same way. Its tree and channel images are IDs in Main: the struct references them
+   * and the ID writer stores them, so they are never written here. */
+  if (material.paint_layers_frozen != nullptr) {
+    writer->write_struct(material.paint_layers_frozen);
+    writer->write_struct_list(&material.paint_layers_frozen->objects);
+  }
 }
 
 static void material_paint_layer_blend_read(BlendDataReader *reader, MaterialPaintLayer &layer)
@@ -529,7 +540,8 @@ static void material_paint_layers_blend_read(BlendDataReader *reader, Material &
   material.paint_layers_flag &=
       ~(MA_PAINT_LAYERS_BAKE_STALE | MA_PAINT_LAYERS_BAKE_CANCELLED |
         MA_PAINT_LAYERS_BAKE_SCHEDULED | MA_PAINT_LAYERS_PREVIEW_WANTED |
-        MA_PAINT_LAYERS_VALUES_ONLY | MA_PAINT_LAYERS_RAMP_ONLY | MA_PAINT_LAYERS_SOURCE_STALE);
+        MA_PAINT_LAYERS_VALUES_ONLY | MA_PAINT_LAYERS_RAMP_ONLY | MA_PAINT_LAYERS_SOURCE_STALE |
+        MA_PAINT_LAYERS_FREEZING);
   if (!BLO_read_data_is_undo(reader)) {
     /* The paint-mode alpha checker belongs to the live mode, not to the material: a file saved
      * while painting must not bring the checker back as a render-time effect. An undo keeps it, so
@@ -542,9 +554,168 @@ static void material_paint_layers_blend_read(BlendDataReader *reader, Material &
   }
   BLO_read_struct_list(reader, MaterialMeshMapSlot, &material.mesh_map_slots);
   BLO_read_struct_list(reader, MaterialMeshMapIdColor, &material.mesh_map_id_colors);
+
+  /* Written after the description by #material_paint_layers_blend_write, in the same order: the
+   * snapshot struct, then its object records. A file that predates the snapshot leaves the pointer
+   * null and reads as live; the flag is left as the file has it, so a snapshot that fails to read is
+   * dropped by #BKE_paint_layers_frozen_after_load rather than silently at this stage. */
+  BLO_read_struct(reader, MaterialPaintLayerFrozen, &material.paint_layers_frozen);
+  if (material.paint_layers_frozen != nullptr) {
+    BLO_read_struct_list(
+        reader, MaterialPaintLayerFrozenObject, &material.paint_layers_frozen->objects);
+  }
 }
 
 /** \} */
+
+/**
+ * The frozen snapshot's struct and object records are owned sub-data and are never shared between
+ * materials: even an evaluated copy gets its own, so its `foreach_id` walk cannot mutate the
+ * original. A real copy also owns duplicates of the channel images and the tree; an evaluated (or
+ * otherwise user-count-less) copy keeps the original's ID pointers, because those IDs belong to the
+ * original and the copy must not free them.
+ *
+ * #BKE_id_copy hands back a reference of its own; the generic copy pass that runs after copy_data
+ * adds the single reference the material owns for each IDWALK_CB_USER pointer, so the construction
+ * reference is dropped here.
+ */
+static void material_paint_layers_frozen_copy(Main *bmain,
+                                              const int flag,
+                                              Material &dst,
+                                              const Material &src)
+{
+  MaterialPaintLayerFrozen *frozen_src = src.paint_layers_frozen;
+  if (frozen_src == nullptr) {
+    /* The source carries the flag without a snapshot (a damaged file, or an interrupted build):
+     * a copy must stay live, or it would be Frozen with nothing to render. */
+    dst.paint_layers_frozen = nullptr;
+    dst.paint_layers_flag &= ~(MA_PAINT_LAYERS_FROZEN | MA_PAINT_LAYERS_FREEZING);
+    return;
+  }
+  if ((src.paint_layers_flag & MA_PAINT_LAYERS_FROZEN) == 0) {
+    /* A snapshot without the flag is the leftover of an interrupted build, not something the
+     * source renders from. Do not hand it to the copy: it would render the stale snapshot while
+     * its own stack still looks live and editable. The IDs belong to the source, so only drop the
+     * duplicate. */
+    dst.paint_layers_frozen = nullptr;
+    dst.paint_layers_flag &= ~(MA_PAINT_LAYERS_FROZEN | MA_PAINT_LAYERS_FREEZING);
+    return;
+  }
+
+  MaterialPaintLayerFrozen *frozen = static_cast<MaterialPaintLayerFrozen *>(
+      MEM_dupalloc(frozen_src));
+  /* The duplicate carried the source's list heads: the records are owned sub-data, so each gets
+   * one of its own. */
+  frozen->objects = {nullptr, nullptr};
+  for (const MaterialPaintLayerFrozenObject &record_src : frozen_src->objects) {
+    MaterialPaintLayerFrozenObject *record = static_cast<MaterialPaintLayerFrozenObject *>(
+        MEM_dupalloc(&record_src));
+    record->next = nullptr;
+    record->prev = nullptr;
+    BLI_addtail(&frozen->objects, record);
+  }
+
+  constexpr int view_flags = LIB_ID_CREATE_NO_MAIN | LIB_ID_CREATE_NO_USER_REFCOUNT |
+                             LIB_ID_COPY_SET_COPIED_ON_WRITE;
+  const bool owns_ids = bmain != nullptr && (flag & view_flags) == 0;
+  if (!owns_ids) {
+    /* The channel images and the tree are the original's IDs; the duplicate keeps the pointers. */
+    dst.paint_layers_frozen = frozen;
+    return;
+  }
+
+  /* A per-object snapshot is keyed by the source material's owner uid and by Object properties.
+   * The copy has a fresh uid and no properties of its own, so the duplicated snapshot would sample
+   * blocks that no longer belong to it: keep the copy live instead. #BKE_paint_layers_generate_copy_data
+   * already gave it a correct copy of the live tree. */
+  if (frozen_src->scope == PAINT_LAYERS_FROZEN_SCOPE_PER_OBJECT) {
+    /* The duplicate still names the source's tree and images. Release only the duplicate struct
+     * and its object records: the IDs belong to the source material and must not be freed with
+     * this copy. #BKE_paint_layers_frozen_free_data nulls the duplicated ID pointers without
+     * touching the IDs themselves. The copy goes live, so the response values the source folded
+     * have to become its deltas first, or the copied stack loses its Bump and Normal strength. The
+     * flag goes before the restore: the response sync is a no-op while Frozen. */
+    dst.paint_layers_frozen = frozen;
+    dst.paint_layers_flag &= ~(MA_PAINT_LAYERS_FROZEN | MA_PAINT_LAYERS_FREEZING);
+    BKE_paint_layers_frozen_response_restore(dst);
+    BKE_paint_layers_frozen_free_data(dst);
+    return;
+  }
+
+  /* The channel images are pixels: a copy must own its own, not paint into the source's. The
+   * module's duplicate helper wraps #BKE_id_copy and carries the buffers, which #BKE_id_copy alone
+   * does not. The map lets the copied tree's Image Texture nodes follow the duplicates below. */
+  Map<Image *, Image *> image_copies;
+  bool incomplete = false;
+  int channel_index = 0;
+  for (const MaterialPaintLayerFrozenChannel &channel_src : frozen_src->channels) {
+    MaterialPaintLayerFrozenChannel &channel = frozen->channels[channel_index++];
+    channel.image = nullptr;
+    if (channel_src.image == nullptr) {
+      continue;
+    }
+    Image *image = paint_layer_image_duplicate(*bmain, *channel_src.image);
+    if (image != nullptr) {
+      id_us_min(&image->id);
+      image_copies.add_overwrite(channel_src.image, image);
+    }
+    else {
+      incomplete = true;
+    }
+    channel.image = image;
+  }
+
+  if (frozen_src->tree != nullptr) {
+    bNodeTree *tree = id_cast<bNodeTree *>(BKE_id_copy(bmain, &frozen_src->tree->id));
+    if (tree != nullptr) {
+      id_us_min(&tree->id);
+      /* #BKE_id_copy copied the tree's Image Texture nodes with their pointers to the source
+       * material's channel images. Point them at this copy's images instead, moving one user from
+       * the source image to the duplicate for each remap. A node whose source image has no
+       * duplicate stays on the source image: there is nothing to point it at. */
+      for (bNode &node : tree->nodes) {
+        if (node.type_legacy != SH_NODE_TEX_IMAGE || node.id == nullptr) {
+          continue;
+        }
+        if (GS(node.id->name) != ID_IM) {
+          continue;
+        }
+        Image *source_image = id_cast<Image *>(node.id);
+        Image *copied_image = image_copies.lookup_default(source_image, nullptr);
+        if (copied_image == nullptr || node.id == &copied_image->id) {
+          continue;
+        }
+        id_us_min(node.id);
+        node.id = &copied_image->id;
+        id_us_plus(node.id);
+      }
+    }
+    else {
+      incomplete = true;
+    }
+    frozen->tree = tree;
+  }
+  else {
+    frozen->tree = nullptr;
+  }
+
+  dst.paint_layers_frozen = frozen;
+  if (incomplete || frozen->tree == nullptr) {
+    /* The copy is not a valid frozen material: one of its images or its tree could not be
+     * duplicated. Leave it live rather than carrying a Frozen flag that samples incomplete maps.
+     * Everything this duplicate owns is a fresh copy, so the normal clear path is correct here.
+     * As in the per-object branch, the folded response values become deltas before the snapshot
+     * goes, with the flag cleared first so the response sync is allowed to write the nodes. */
+    dst.paint_layers_flag &= ~(MA_PAINT_LAYERS_FROZEN | MA_PAINT_LAYERS_FREEZING);
+    BKE_paint_layers_frozen_response_restore(dst);
+    BKE_paint_layers_frozen_clear(*bmain, dst);
+    return;
+  }
+  /* #BKE_paint_layers_generate_copy_data left the copied instance on the copied live tree. A
+   * shared snapshot is what this copy renders from, so point the instance at it and move the
+   * instance's ID user across. */
+  BKE_paint_layers_frozen_instance_bind(dst, *frozen->tree);
+}
 
 static void material_copy_data(Main *bmain,
                                std::optional<Library *> owner_library,
@@ -606,6 +777,13 @@ static void material_copy_data(Main *bmain,
   /* The generator owns the uid and the generated tree of a copy: a real copy gets its own, an
    * evaluated one shares the pointer under COW. */
   BKE_paint_layers_generate_copy_data(bmain, *material_dst, *material_src, flag);
+  /* A freeze job's runtime lock must not follow a copy: only the material whose worker owns the
+   * snapshot may carry #MA_PAINT_LAYERS_FREEZING. Clear it before the snapshot copy decides whether
+   * the copy is frozen. */
+  material_dst->paint_layers_flag &= ~MA_PAINT_LAYERS_FREEZING;
+  /* The frozen snapshot follows the same rule: a real copy owns its images and tree, an evaluated
+   * one shares them under COW. */
+  material_paint_layers_frozen_copy(bmain, flag, *material_dst, *material_src);
 
   /* The composite's stand-in image is a lookup key, not content: a real copy must not keep the
    * source's key, or the same image would resolve to whichever material the Image Editor happens
@@ -693,6 +871,13 @@ static void material_free_data(ID *id)
   /* The whole DNA description is owned sub-data; the IDs it references are owned elsewhere and
    * must not be freed here. */
   material_paint_layers_free(*material);
+  /* The snapshot's tree and channel images are ID references. The generic free pass above has
+   * already released their users and nulled them for a normal free; a free that skips that pass
+   * (evaluated copies, `BKE_main_clear`) must not free them here: they live in Main and are
+   * released with it, and a per-copy struct shares them with the original. Only the struct and its
+   * object records are the material's to free at this point. #BKE_paint_layers_frozen_free_data
+   * nulls the reference pointers before releasing the struct, so nothing can free them twice. */
+  BKE_paint_layers_frozen_free_data(*material);
 
   BKE_previewimg_id_free(&material->id);
 
@@ -727,6 +912,20 @@ static void material_foreach_id(ID *id, LibraryForeachIDData *data)
    * purge and append/link with the material that owns them. */
   for (Image *&image : material->paint_layers_source_images) {
     BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, image, IDWALK_CB_USER);
+  }
+
+  /* The frozen snapshot's tree, channel images and per-object records are ID references the
+   * material owns: walking them keeps them alive across purge, remaps them on file read and
+   * relinks the object records after a load. */
+  if (material->paint_layers_frozen != nullptr) {
+    MaterialPaintLayerFrozen &frozen = *material->paint_layers_frozen;
+    BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, frozen.tree, IDWALK_CB_USER);
+    for (MaterialPaintLayerFrozenChannel &channel : frozen.channels) {
+      BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, channel.image, IDWALK_CB_USER);
+    }
+    for (MaterialPaintLayerFrozenObject &record : frozen.objects) {
+      BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, record.object, IDWALK_CB_USER);
+    }
   }
 
   for (MaterialPaintLayer &layer : material->paint_layers) {
@@ -815,6 +1014,11 @@ static void material_blend_read_data(BlendDataReader *reader, ID *id)
  * The alpha checker's Value node lives in the material's tree, which is only linked by the time
  * this runs. A material whose live mode state was dropped above keeps the saved node value, so
  * close the gate here: the chain stays, the display does not.
+ *
+ * Validate the frozen snapshot once every ID pointer of the material has been remapped. A valid
+ * snapshot stays frozen; a damaged one is dropped and the live stack is scheduled for a rebuild, so
+ * a file can never open with Frozen pointing at images that did not load. The loading pass also
+ * prunes per-object records whose object is gone or no longer uses the material.
  */
 static void material_blend_read_after_liblink(BlendLibReader * /*reader*/, ID *id)
 {
@@ -825,6 +1029,7 @@ static void material_blend_read_after_liblink(BlendLibReader * /*reader*/, ID *i
   if (ID_IS_EDITABLE(&ma->id) && !BKE_paint_layers_alpha_checker_get(*ma)) {
     BKE_paint_layers_alpha_checker_disarm(*ma);
   }
+  BKE_paint_layers_frozen_after_load(*ma);
 }
 
 /**

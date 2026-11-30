@@ -317,6 +317,13 @@ struct ShapeStyle {
   /** Fill profile over the inward distance t (0 = fill edge, 1 = #fill_profile_width inwards). */
   std::array<float, PROFILE_TABLE_SIZE> fill_profile_table{};
   float fill_profile_width = 8.0f;
+  /**
+   * Extra reach of the exact fill distance (\a FillD): a consumer that reads the inward distance
+   * up to a band wider than the coverage feather asks for it here. Beyond this margin the
+   * rasterizer reports the margin instead of the exact distance, which is enough for a saturating
+   * relief but would flatten a band that extends farther.
+   */
+  float fill_distance_margin = 0.0f;
 
   /** Color ramp along the stroke profile (Canvas mode), sampled at #PROFILE_TABLE_SIZE steps. */
   std::array<float4, PROFILE_TABLE_SIZE> stroke_ramp_table{};

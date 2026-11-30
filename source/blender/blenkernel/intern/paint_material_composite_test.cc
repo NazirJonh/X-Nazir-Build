@@ -2728,6 +2728,148 @@ TEST_F(PaintLayersCompositeTest, composite_image_writes_a_float_channel)
   BKE_image_release_ibuf(dst, ibuf, lock);
 }
 
+TEST_F(PaintLayersCompositeTest, composite_dimensions_come_from_the_stack_not_the_eval_grid)
+{
+  /* A map-backed stack describes its own dimensions; the caller's eval grid is only a fallback for
+   * a stack that has none. The destination here is the stack's 4x4, and the 2x2 grid must not
+   * shrink the expected size into a refusal. */
+  add_paint_layer("L", add_solid_image("Map", 4, 0, 0, 0, 255, true));
+
+  const float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *dst = BKE_image_add_generated(
+      bmain, 4, 4, "Dst", 32, true, IMA_GENTYPE_BLANK, color, false, true, false);
+  ASSERT_NE(dst, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_composite_image(*ma,
+                                               PAINT_MATERIAL_CHANNEL_BASE_COLOR,
+                                               *dst,
+                                               nullptr,
+                                               nullptr,
+                                               PAINT_TILE_NUMBER_BASE,
+                                               nullptr,
+                                               -1,
+                                               2,
+                                               2));
+
+  ImBuf *ibuf = IMB_allocImBuf(4, 4, ImBufFlags::ByteData);
+  ASSERT_NE(ibuf, nullptr);
+  ibuf->channels = 4;
+  EXPECT_TRUE(BKE_paint_layers_composite_channel(*ma,
+                                                 PAINT_MATERIAL_CHANNEL_BASE_COLOR,
+                                                 *ibuf,
+                                                 nullptr,
+                                                 PAINT_TILE_NUMBER_BASE,
+                                                 PaintLayerSurfaceRef{},
+                                                 2,
+                                                 2));
+  IMB_freeImBuf(ibuf);
+}
+
+TEST_F(PaintLayersCompositeTest, composite_image_reads_a_surface_for_an_object_gradient)
+{
+  /* The freeze's CPU fallback passes the object's surface here; without it an Object-space
+   * Gradient reads the texel's UV, so the two answers below must disagree. */
+  ma->paint_layers_image_size = 4;
+  MaterialPaintLayer *gradient = BKE_paint_layers_gradient_add(
+      *ma, "Gradient", nullptr, PaintLayerPlace::Above);
+  ASSERT_NE(gradient, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_gradient_set_space(
+      *ma, *gradient, MA_PAINT_LAYER_GRADIENT_SPACE_OBJECT));
+  const float start[3] = {0.0f, 0.0f, 0.0f};
+  const float end[3] = {1.0f, 0.0f, 0.0f};
+  ASSERT_TRUE(BKE_paint_layers_gradient_set_line(*ma, *gradient, start, end));
+
+  /* Every texel reports object-space X = 0.25, so the exact answer is a flat 0.25 wherever the
+   * texel sits; the UV approximation would rise from 0.125 to 0.875 across the row. */
+  auto surface = std::make_shared<PaintMaterialCompositeSurface>();
+  surface->width = 4;
+  surface->height = 4;
+  surface->key = 0x9abc;
+  surface->positions.resize(16, float3(0.25f, 0.0f, 0.0f));
+  surface->valid.resize(16, uint8_t(1));
+  surface->generated_bbox_valid = true;
+  surface->generated_bbox_min = float3(0.0f);
+  surface->generated_bbox_max = float3(1.0f);
+
+  const float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *dst = BKE_image_add_generated(
+      bmain, 4, 4, "Dst", 32, true, IMA_GENTYPE_BLANK, color, false, true, false);
+  ASSERT_NE(dst, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_composite_image(*ma,
+                                               PAINT_MATERIAL_CHANNEL_BASE_COLOR,
+                                               *dst,
+                                               nullptr,
+                                               nullptr,
+                                               PAINT_TILE_NUMBER_BASE,
+                                               nullptr,
+                                               -1,
+                                               0,
+                                               0,
+                                               surface));
+
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(dst, nullptr, &lock);
+  ASSERT_NE(ibuf, nullptr);
+  const float *pixels = ibuf->float_data();
+  ASSERT_NE(pixels, nullptr);
+  EXPECT_NEAR(pixels[0], 0.25f, 1e-3f) << "the surface's object-space X, not the texel's UV";
+  EXPECT_NEAR(pixels[(int64_t(3) * 4 + 3) * 4], 0.25f, 1e-3f);
+  BKE_image_release_ibuf(dst, ibuf, lock);
+}
+
+TEST_F(PaintLayersCompositeTest, composite_image_reads_a_surface_for_a_byte_destination)
+{
+  /* The byte destination delegates to #BKE_paint_layers_composite_channel, which rebuilds the
+   * layer stack: it must carry the surface over too, or the exact coordinates are dropped only for
+   * byte channels -- which is the storage a frozen Base Color map uses. */
+  ma->paint_layers_image_size = 4;
+  MaterialPaintLayer *gradient = BKE_paint_layers_gradient_add(
+      *ma, "Gradient", nullptr, PaintLayerPlace::Above);
+  ASSERT_NE(gradient, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_gradient_set_space(
+      *ma, *gradient, MA_PAINT_LAYER_GRADIENT_SPACE_OBJECT));
+  const float start[3] = {0.0f, 0.0f, 0.0f};
+  const float end[3] = {1.0f, 0.0f, 0.0f};
+  ASSERT_TRUE(BKE_paint_layers_gradient_set_line(*ma, *gradient, start, end));
+
+  auto surface = std::make_shared<PaintMaterialCompositeSurface>();
+  surface->width = 4;
+  surface->height = 4;
+  surface->key = 0x9abd;
+  surface->positions.resize(16, float3(0.25f, 0.0f, 0.0f));
+  surface->valid.resize(16, uint8_t(1));
+  surface->generated_bbox_valid = true;
+  surface->generated_bbox_min = float3(0.0f);
+  surface->generated_bbox_max = float3(1.0f);
+
+  const float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *dst = BKE_image_add_generated(
+      bmain, 4, 4, "DstByte", 32, false, IMA_GENTYPE_BLANK, color, false, false, false);
+  ASSERT_NE(dst, nullptr);
+  ASSERT_TRUE(BKE_paint_layers_composite_image(*ma,
+                                               PAINT_MATERIAL_CHANNEL_BASE_COLOR,
+                                               *dst,
+                                               nullptr,
+                                               nullptr,
+                                               PAINT_TILE_NUMBER_BASE,
+                                               nullptr,
+                                               -1,
+                                               0,
+                                               0,
+                                               surface));
+
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(dst, nullptr, &lock);
+  ASSERT_NE(ibuf, nullptr);
+  const uchar *pixels = ibuf->byte_data();
+  ASSERT_NE(pixels, nullptr);
+  /* The exact answer is flat across the row; the UV approximation would rise from tile to tile. */
+  const int first = int(pixels[0]);
+  const int last = int(pixels[(int64_t(3) * 4 + 3) * 4]);
+  EXPECT_NEAR(first, last, 2) << "the surface's object-space X, not the texel's UV";
+  EXPECT_GT(first, 0) << "the gradient's 0.25 is written into the byte map";
+  BKE_image_release_ibuf(dst, ibuf, lock);
+}
+
 TEST_F(PaintLayersCompositeTest, composite_image_marks_the_destination_dirty)
 {
   add_paint_layer("L", add_solid_image("Map", 4, 0, 0, 0, 255, true));

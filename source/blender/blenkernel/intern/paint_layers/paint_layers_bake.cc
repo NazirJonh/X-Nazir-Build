@@ -29,6 +29,8 @@
  */
 
 #include "BKE_paint_layers.hh"
+/* The Frozen edit guard every stack-writing entry point consults. */
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generator.hh"
 #include "BKE_paint_layers_target.hh"
 
@@ -266,11 +268,17 @@ static uint64_t bake_hash_mix64(uint64_t x)
   return x;
 }
 
+/** The fixed prefix of the object property the shader reads as its bake tile index. */
+constexpr char BAKE_TILE_PROPERTY_PREFIX[] = "paint_layer_bake_tile_";
+
 /**
- * The object property the generated shader reads as its tile index. Keyed on the material's stable
- * owner UUID, so two materials sharing an object do not overwrite each other's index.
+ * The 16-hex-digit key a material's per-object tile properties are named with. It is keyed on the
+ * material's stable owner UUID, so two materials sharing an object do not overwrite each other's
+ * index. Shared by the row bake's property (#BAKE_TILE_PROPERTY_PREFIX) and Frozen's own prefix:
+ * the two schemes differ in their prefix alone, so neither can ever collide with the other while
+ * both stay stable across a load.
  */
-std::string paint_layers_bake_tile_attribute_path(const Material &ma)
+std::string paint_layers_material_property_key(const Material &ma)
 {
   uint64_t hash = 0x9e3779b97f4a7c15ull;
   if (!BLI_uuid_is_nil(ma.paint_layers_owner_uid)) {
@@ -292,7 +300,16 @@ std::string paint_layers_bake_tile_attribute_path(const Material &ma)
     key[i] = digits[(hash >> (60 - 4 * i)) & 0xF];
   }
   key[16] = '\0';
-  return std::string("paint_layer_bake_tile_") + key.data();
+  return std::string(key.data());
+}
+
+/**
+ * The object property the generated shader reads as its tile index. Keyed on the material's stable
+ * owner UUID, so two materials sharing an object do not overwrite each other's index.
+ */
+std::string paint_layers_bake_tile_attribute_path(const Material &ma)
+{
+  return std::string(BAKE_TILE_PROPERTY_PREFIX) + paint_layers_material_property_key(ma);
 }
 
 /**
@@ -378,9 +395,6 @@ static void bake_tile_object_index_remove(const Object &object,
     DEG_id_tag_update(&object_mut->id, ID_RECALC_SHADING);
   }
 }
-
-/** The fixed prefix of the object property the shader reads as its bake tile index. */
-constexpr char BAKE_TILE_PROPERTY_PREFIX[] = "paint_layer_bake_tile_";
 
 /**
  * Parse a tile-index property name into the 64-bit key \a paint_layers_bake_tile_attribute_path()
@@ -554,6 +568,9 @@ bool bake_row_owned(Material &ma, const MaterialPaintLayer &layer)
 
 bool BKE_paint_layers_bake_mode_set(Material &ma, MaterialPaintLayer &layer, const int mode)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (mode < MA_PAINT_LAYER_BAKE_AUTO || mode > MA_PAINT_LAYER_BAKE_NEVER ||
       !bake_row_owned(ma, layer))
   {
@@ -575,6 +592,9 @@ int BKE_paint_layers_bake_size_get(const MaterialPaintLayer &layer)
 
 bool BKE_paint_layers_bake_size_set(Material &ma, MaterialPaintLayer &layer, const int size)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (size <= 0 || !bake_row_owned(ma, layer)) {
     return false;
   }
@@ -663,6 +683,9 @@ static void bake_release_users(MaterialPaintLayerBake &bake)
 
 bool BKE_paint_layers_bake_clear(Material &ma, MaterialPaintLayer &layer)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* A row that goes away cannot owe a full bake later. */
   bake_drag_reduced_forget(ma, layer);
   if (!bake_row_owned(ma, layer)) {
@@ -683,6 +706,9 @@ bool BKE_paint_layers_bake_set_map(Material &ma,
                                    const int channel,
                                    Image *image)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (channel < -1 || channel >= PAINT_MATERIAL_CHANNEL_NUM || !bake_row_owned(ma, layer)) {
     return false;
   }
@@ -1976,35 +2002,19 @@ static bool bake_any_row_folds_projection(const Material &ma)
 }
 
 /**
- * Place the objects of \a r_view in the UDIM maps their bakes share.
+ * Lay \a targets into the shared UDIM map: each object's block is the bounding box of the UDIM
+ * tiles its UVs have geometry in, and blocks are shelf-packed left to right in rows of
+ * #BAKE_TILE_BLOCK_COLUMNS tiles, capped at #BAKE_TILE_BLOCK_TILES_MAX tiles in all. On success
+ * every target carries the block it was given; on failure -- a UV outside the grid, a block wider
+ * than the columns, more than the tile cap, more rows than the grid -- no target is changed and
+ * false is returned, which the callers report as #PAINT_LAYERS_BAKE_OBJECTS_TILES.
  *
- * Every object first gets the single-tile scheme: tile `1001 + index`, which is all a bake had
- * before blocks and stays what a one-tile object gets below, so the maps and records of a saved
- * bake read the same. A material holding a row that folds a projection then gives each object a
- * block instead: the bounding box of the UDIM tiles its UVs have geometry in, blocks laid left to
- * right in rows of ten tiles. The shift into a block is one constant per object (the shader adds it
- * to the UV), so a block is a rigid copy of that box, tiles without geometry included.
- *
- * The scheme is the material's, not a row's: the shift lives on the object and every row of the
- * material reads it. A bake that cannot be placed (a box wider than the ten columns, more than 100
- * tiles in all, a UV outside the UDIM grid) sets #PaintLayersBakeView::tiles_limited; the rows that
- * fold a projection then stay live and the others keep the single-tile scheme.
+ * The row bake uses this for a material that folds a projection; Frozen uses it for every
+ * per-object snapshot. One placement rule, so a frozen block and a bake block cannot disagree.
  */
-static void bake_view_tile_blocks_assign(const Material &ma, PaintLayersBakeView &r_view)
+bool paint_layers_bake_targets_blocks_assign(MutableSpan<PaintLayersBakeTarget> targets,
+                                             const int start_column)
 {
-  r_view.tiles_limited = false;
-  for (const int index : r_view.objects.index_range()) {
-    PaintLayersBakeTarget &target = r_view.objects[index];
-    target.uv_tiles.clear();
-    target.uv_tile_min[0] = target.uv_tile_min[1] = 0;
-    target.block_size[0] = target.block_size[1] = 1;
-    target.block_origin[0] = index % BAKE_TILE_BLOCK_COLUMNS;
-    target.block_origin[1] = index / BAKE_TILE_BLOCK_COLUMNS;
-  }
-  if (r_view.objects.is_empty() || !bake_any_row_folds_projection(ma)) {
-    return;
-  }
-
   struct Block {
     Vector<int> uv_tiles;
     int uv_min[2];
@@ -2012,14 +2022,13 @@ static void bake_view_tile_blocks_assign(const Material &ma, PaintLayersBakeView
     int origin[2];
   };
   Vector<Block> blocks;
-  for (const PaintLayersBakeTarget &target : r_view.objects) {
+  for (const PaintLayersBakeTarget &target : targets) {
     bool outside_udim = false;
     Block block;
     block.uv_tiles = BKE_paint_layers_gradient_surface_uv_tiles(
         *target.mesh, target.uv_map_name, outside_udim);
     if (outside_udim) {
-      r_view.tiles_limited = true;
-      return;
+      return false;
     }
     int uv_max[2] = {0, 0};
     block.uv_min[0] = block.uv_min[1] = BAKE_TILE_BLOCK_COLUMNS;
@@ -2038,13 +2047,15 @@ static void bake_view_tile_blocks_assign(const Material &ma, PaintLayersBakeView
 
   /* Shelf packing: a block that does not fit the rest of the row starts the next one. One-tile
    * blocks in a row come out as `(index % 10, index / 10)`, the single-tile scheme. */
-  int column = 0;
+  int column = start_column;
   int row = 0;
   int row_height = 0;
   int tiles_total = 0;
   for (Block &block : blocks) {
     if (column + block.size[0] > BAKE_TILE_BLOCK_COLUMNS) {
-      row += row_height;
+      /* A block that cannot start at the requested column begins on the next row, not back on
+       * column zero of the reserved first row. */
+      row += (row_height > 0) ? row_height : 1;
       column = 0;
       row_height = 0;
     }
@@ -2056,12 +2067,11 @@ static void bake_view_tile_blocks_assign(const Material &ma, PaintLayersBakeView
     if (block.size[0] > BAKE_TILE_BLOCK_COLUMNS || tiles_total > BAKE_TILE_BLOCK_TILES_MAX ||
         row + block.size[1] > BAKE_TILE_BLOCK_COLUMNS)
     {
-      r_view.tiles_limited = true;
-      return;
+      return false;
     }
   }
-  for (const int index : r_view.objects.index_range()) {
-    PaintLayersBakeTarget &target = r_view.objects[index];
+  for (const int index : targets.index_range()) {
+    PaintLayersBakeTarget &target = targets[index];
     Block &block = blocks[index];
     target.uv_tiles = std::move(block.uv_tiles);
     for (const int axis : IndexRange(2)) {
@@ -2069,6 +2079,40 @@ static void bake_view_tile_blocks_assign(const Material &ma, PaintLayersBakeView
       target.block_size[axis] = block.size[axis];
       target.block_origin[axis] = block.origin[axis];
     }
+  }
+  return true;
+}
+
+/**
+ * Place the objects of \a r_view in the UDIM maps their bakes share.
+ *
+ * Every object first gets the single-tile scheme: tile `1001 + index`, which is all a bake had
+ * before blocks and stays what a one-tile object gets below, so the maps and records of a saved
+ * bake read the same. A material holding a row that folds a projection then gives each object a
+ * block instead (see #paint_layers_bake_targets_blocks_assign). The shift into a block is one
+ * constant per object (the shader adds it to the UV), so a block is a rigid copy of that box, tiles
+ * without geometry included.
+ *
+ * The scheme is the material's, not a row's: the shift lives on the object and every row of the
+ * material reads it. A bake that cannot be placed sets #PaintLayersBakeView::tiles_limited; the
+ * rows that fold a projection then stay live and the others keep the single-tile scheme.
+ */
+static void bake_view_tile_blocks_assign(const Material &ma, PaintLayersBakeView &r_view)
+{
+  r_view.tiles_limited = false;
+  for (const int index : r_view.objects.index_range()) {
+    PaintLayersBakeTarget &target = r_view.objects[index];
+    target.uv_tiles.clear();
+    target.uv_tile_min[0] = target.uv_tile_min[1] = 0;
+    target.block_size[0] = target.block_size[1] = 1;
+    target.block_origin[0] = index % BAKE_TILE_BLOCK_COLUMNS;
+    target.block_origin[1] = index / BAKE_TILE_BLOCK_COLUMNS;
+  }
+  if (r_view.objects.is_empty() || !bake_any_row_folds_projection(ma)) {
+    return;
+  }
+  if (!paint_layers_bake_targets_blocks_assign(r_view.objects)) {
+    r_view.tiles_limited = true;
   }
 }
 
@@ -2257,8 +2301,12 @@ void paint_layers_bake_targets_resolve(const Material &ma,
   }
   /* A background job holds the surface of every render until the worker has used it, which the
    * cache budget does not count. A bake of one tile per object is the case that always had this
-   * cost and is left alone; only the extra renders of tile blocks are held to the limit. */
-  const int64_t surface_bytes = pairs_num * int64_t(size) * size * 13;
+   * cost and is left alone; only the extra renders of tile blocks are held to the limit.
+   * A texel holds the position, the world normal, the world tangent frame and the valid mask
+   * (41 bytes), plus the orco grid (12 more) when a Generated generator reads it. */
+  const int64_t surface_texel_bytes =
+      BKE_paint_layers_generator_subtree_holds_generated(layer) ? 53 : 41;
+  const int64_t surface_bytes = pairs_num * int64_t(size) * size * surface_texel_bytes;
   if (bake_object_budget_bytes(ma, layer, size, tiles_num) > PAINT_LAYERS_BAKE_OBJECTS_BUDGET ||
       (folds_projection && !paint_layer_mask_item_bakes_effect(layer) &&
        pairs_num > int64_t(view.objects.size()) && surface_bytes > PAINT_LAYERS_BAKE_OBJECTS_BUDGET))
@@ -3989,6 +4037,9 @@ bool BKE_paint_layers_bake_plan_run(Main &bmain,
                                     const ViewLayer *view_layer,
                                     const bool notice_surface_edits)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   bool changed = false;
   PaintLayersBakeView view;
   if (BKE_paint_layers_is_layered(ma)) {

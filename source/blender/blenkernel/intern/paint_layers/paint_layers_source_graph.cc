@@ -32,6 +32,7 @@
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_edit.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_generate.hh"
 #include "BKE_paint_layers_source_graph.hh"
 #include "BKE_paint_material_resolve.hh"
@@ -298,6 +299,9 @@ bool BKE_paint_layers_convert_from_graph(Main &bmain,
   PaintLayersConvertReport local_report;
   PaintLayersConvertReport &report = (r_report != nullptr) ? *r_report : local_report;
 
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (ma.nodetree == nullptr || channel_mask == 0) {
     return false;
   }
@@ -372,6 +376,13 @@ bool BKE_paint_layers_convert_from_bake(Main &bmain,
   PaintLayersConvertBakeReport local_report;
   PaintLayersConvertBakeReport &report = (r_report != nullptr) ? *r_report : local_report;
 
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    report.failure = PaintLayersConvertBakeReport::Failure::NotEditable;
+    for (Image *image : baked_images) {
+      BKE_id_delete(&bmain, image);
+    }
+    return false;
+  }
   if (ma.nodetree == nullptr || baked_channels.is_empty() ||
       baked_channels.size() != baked_images.size())
   {
@@ -495,6 +506,9 @@ bool BKE_paint_layers_revert_to_plain(Main &bmain,
   PaintLayersRevertReport local_report;
   PaintLayersRevertReport &report = (r_report != nullptr) ? *r_report : local_report;
 
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!BKE_paint_layers_is_layered(ma) || ma.nodetree == nullptr) {
     return false;
   }

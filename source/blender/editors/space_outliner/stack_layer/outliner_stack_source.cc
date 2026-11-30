@@ -19,7 +19,10 @@
 #include "BLI_vector.hh"
 
 #include "BKE_idprop.hh"
+#include "BKE_lib_id.hh"
+#include "BKE_paint_layers_frozen.hh"
 
+#include "DNA_material_types.h"
 #include "DNA_space_types.h"
 
 #include "ED_outliner_stack.hh"
@@ -30,6 +33,23 @@
 #include "outliner_stack_source_python.hh"
 
 namespace blender::ed::outliner {
+
+bool StackSource::can_edit(const ID &owner) const
+{
+  if (this->editor() == nullptr) {
+    return false;
+  }
+  /* Frozen is a material-level edit lock, and a freeze job in flight owns the stack just as firmly:
+   * refuse every stack-row mutation at the one gate the Outliner operators share. View-only state
+   * (activation, selection, expansion) does not ask here, and the Frozen toggle is not a Stack
+   * Layers operator. */
+  if (GS(owner.name) == ID_MA &&
+      !BKE_paint_layers_edit_allowed(*id_cast<const Material *>(&owner)))
+  {
+    return false;
+  }
+  return this->is_editable(owner);
+}
 
 namespace {
 

@@ -934,6 +934,11 @@ static bool bake_render_test_break_cb(void *handle_v)
  *
  * \param worker_status: when given, the render reports into its progress and stops early on its
  * stop flag; a render stopped that way is reported as failed.
+ *
+ * \param domain_mesh: the geometry the material is rendered on, owned by \a bmain. Null builds the
+ * unit quad spanning \a tile's UV square; a per-object bake passes its proxy
+ * (#bake_surface_proxy_mesh), whose screen positions already cover the same [-1, 1] square and
+ * whose UVs carry the surface's tile.
  */
 static bool bake_requests_render(Main &bmain,
                                  Material &bake_material,
@@ -941,7 +946,8 @@ static bool bake_requests_render(Main &bmain,
                                  const Span<BakeSocketRequest> requests,
                                  MutableSpan<ImBuf *> r_images,
                                  wmJobWorkerStatus *worker_status = nullptr,
-                                 const BakeRenderTile tile = {})
+                                 const BakeRenderTile tile = {},
+                                 Mesh *domain_mesh = nullptr)
 {
   BLI_assert(r_images.size() == requests.size());
   /* The engine binds its own GPU context below, which needs a GPU backend to exist: a session
@@ -970,7 +976,7 @@ static bool bake_requests_render(Main &bmain,
    * is what the shader preview render relies on for its own separate Main as well. */
   scene->r.scemode |= R_BUTS_PREVIEW;
 
-  Mesh *mesh = bake_quad_mesh(&bmain, tile.number);
+  Mesh *mesh = domain_mesh != nullptr ? domain_mesh : bake_quad_mesh(&bmain, tile.number);
   Object *object = BKE_object_add_for_data(
       &bmain, scene, view_layer, OB_MESH, "PBR Paint Bake Plane", &mesh->id, true);
   BKE_object_material_slot_add(&bmain, object);
@@ -1595,6 +1601,12 @@ struct MaterialBakeImagesJob {
   Vector<uint32_t> target_session_uids;
   Vector<eMaterialPaintChannel> channels;
   /**
+   * Parallel to #channels: the target carries no #ImageMaterialSource link and belongs to the
+   * caller, so the landing only writes its pixels and never touches the link or the cleanup that
+   * releases a bake's own images.
+   */
+  Vector<bool> detached;
+  /**
    * The UDIM tiles the bake covers, one render each. A row bake takes the owner stack's tile list
    * (#BKE_paint_layers_stack_tiles_collect); every other bake covers the base square alone, which
    * the single base tile number stands for.
@@ -1618,10 +1630,39 @@ struct MaterialBakeImagesJob {
   MaterialBakeRowLink row;
   /** The owner the `wmJob` of this render is keyed on, excluded when its free callback settles. */
   const void *wm_owner = nullptr;
+  /** The `wmJob` type this render runs as; the free callback settles against the same type. */
+  int wm_job_type = 0;
   /** Print the Height map beside the channels (#bake_channel_requests_build's include_height). */
   bool include_height = false;
   /** Disconnect the owned Bump's Height input in the copy, so Normal bakes without the relief. */
   bool normal_excludes_height = false;
+  /** A freeze bake; #material_bake_job_is_freeze answers it to a kill predicate. */
+  bool freeze_targets = false;
+  /**
+   * The `wmJob` this render runs in, so its end callback can read the user's stop flag. Null for a
+   * blocking bake, which has no job and reports a stop through its own worker status.
+   */
+  wmJob *wm_job = nullptr;
+  /**
+   * The user stopped this bake (a progress-bar stop, or #G.is_break) rather than it failing. Told
+   * to the caller so a freeze can abort quietly instead of retrying the same work on the CPU.
+   */
+  bool cancelled = false;
+  /** Told to the caller once, on the main thread, how the render ended. */
+  MaterialBakeToImagesDoneFn on_finished = nullptr;
+  void *on_finished_user_data = nullptr;
+  /** The verdict of #material_bake_images_land, kept so a free before the end job can report it. */
+  bool landed = false;
+  /** Guards #on_finished against a second report, from the end job or the free callback. */
+  bool done_notified = false;
+  /**
+   * The surface a per-object bake renders through, copied on the main thread so the worker never
+   * reads a snapshot the caller may drop. Empty when #has_surface is false.
+   */
+  PaintMaterialCompositeSurface surface;
+  bool has_surface = false;
+  /** The tile the surface's proxy UVs span; #job.tiles holds the image tile the pixels land in. */
+  int uv_tile = PAINT_TILE_NUMBER_BASE;
 };
 
 /**
@@ -1679,7 +1720,8 @@ static bool bake_channel_is_color(const eMaterialPaintChannel channel)
  * Bring a reused map to the colorspace its channel needs: scene linear for color, data for the
  * rest. Maps baked before the scene-linear fix carry sRGB in their float buffer, so their pixels
  * are converted to scene linear before the tag changes; otherwise only the tag is corrected.
- * Main thread only.
+ * A byte map is left alone: it stores its pixels in its own display colorspace, not in the
+ * scene-linear space float maps use. Main thread only.
  */
 void bake_target_image_normalize_colorspace(Image &image, const eMaterialPaintChannel channel)
 {
@@ -1690,6 +1732,12 @@ void bake_target_image_normalize_colorspace(Image &image, const eMaterialPaintCh
   }
   void *lock = nullptr;
   ImBuf *ibuf = BKE_image_acquire_ibuf(&image, nullptr, &lock);
+  if (ibuf != nullptr && ibuf->float_data() == nullptr) {
+    /* A byte map stores its pixels in its own display colorspace (the frozen channel maps do),
+     * not in the scene-linear space above: leave both the pixels and the tag as they are. */
+    BKE_image_release_ibuf(&image, ibuf, lock);
+    return;
+  }
   if (ibuf != nullptr && ibuf->float_data() != nullptr) {
     const ColorSpace *from = ibuf->float_buffer.colorspace;
     if (from != nullptr && !IMB_colormanagement_space_is_data(from) &&
@@ -1856,6 +1904,40 @@ static bool bake_target_image_tile_ensure(Image &image,
   return true;
 }
 
+/** Whether \a colorspace stores scene-linear pixels encoded: a display space such as sRGB does,
+ * data and the working space do not. A null space leaves the values as they are. */
+static bool bake_target_colorspace_needs_encode(const ColorSpace *colorspace)
+{
+  return colorspace != nullptr && !IMB_colormanagement_space_is_data(colorspace) &&
+         !IMB_colormanagement_space_is_scene_linear(colorspace);
+}
+
+/**
+ * Quantize a scene-linear float buffer into \a dst's bytes, encoding into \a colorspace first when
+ * that space stores encoded values (sRGB for a color target; data for a scalar one).
+ *
+ * Converted a chunk at a time rather than through a single copy: an 8K map would otherwise need a
+ * second float buffer of a gigabyte on top of the render's own.
+ */
+static void bake_target_byte_from_scene_linear(uchar *dst,
+                                               const float *src,
+                                               const int64_t texel_num,
+                                               const ColorSpace *colorspace)
+{
+  static constexpr int64_t chunk_texels = 2048;
+  const bool encode = bake_target_colorspace_needs_encode(colorspace);
+  float chunk[chunk_texels * 4];
+  for (int64_t start = 0; start < texel_num; start += chunk_texels) {
+    const int64_t count = std::min(chunk_texels, texel_num - start);
+    memcpy(chunk, src + start * 4, size_t(count) * 4 * sizeof(float));
+    if (encode) {
+      IMB_colormanagement_scene_linear_to_colorspace(chunk, int(count), 1, 4, colorspace);
+    }
+    /* The destination is straight, so the source alpha is not treated as premultiplied. */
+    IMB_buffer_byte_from_float(dst + start * 4, chunk, 4, 0.0f, false, int(count), 1, int(count));
+  }
+}
+
 /** Fill \a image with a single color. Main thread only. A tiled target gets one tile per entry of
  * \a tiles, each generated at \a size: the constant is what the channel shows everywhere, so a
  * tile the bake never renders still reads the value rather than nothing. */
@@ -1867,6 +1949,22 @@ static void bake_target_image_fill_constant(Image &image,
   /* A placeholder's 1x1 base is regenerated at \a size by the tile ensure below; a real target
    * keeps its tiles as they are. */
   const bool placeholder_base = bake_target_image_is_placeholder(image);
+  const ColorSpace *colorspace = (image.colorspace_settings.name[0] != '\0') ?
+                                     IMB_colormanagement_space_get_named(
+                                         image.colorspace_settings.name) :
+                                     nullptr;
+  /* The constant is scene linear; a byte target stores it in the image's own colorspace. Encoded
+   * once, since every texel gets the same value. */
+  float encoded[4];
+  copy_v4_v4(encoded, value);
+  if (bake_target_colorspace_needs_encode(colorspace)) {
+    IMB_colormanagement_scene_linear_to_colorspace(encoded, 1, 1, 4, colorspace);
+  }
+  const uchar byte_value[4] = {
+      uchar(std::clamp(encoded[0], 0.0f, 1.0f) * 255.0f + 0.5f),
+      uchar(std::clamp(encoded[1], 0.0f, 1.0f) * 255.0f + 0.5f),
+      uchar(std::clamp(encoded[2], 0.0f, 1.0f) * 255.0f + 0.5f),
+      uchar(std::clamp(encoded[3], 0.0f, 1.0f) * 255.0f + 0.5f)};
   for (const int tile_number : tiles) {
     const bool tiled = image.source == IMA_SRC_TILED;
     if (tiled && !bake_target_image_tile_ensure(image, tile_number, size, size, placeholder_base))
@@ -1892,6 +1990,20 @@ static void bake_target_image_fill_constant(Image &image,
       }
       /* The target is scene linear (color) or data, and the constant is already in that space, so
        * there is nothing to convert. */
+      buffer->userflags |= IB_DISPLAY_BUFFER_INVALID;
+      BKE_image_mark_dirty(&image, buffer.get());
+    }
+    else if (buffer != nullptr && buffer->byte_data() != nullptr) {
+      /* A byte target holds the constant in its own colorspace, as #paint_layers_image_fill does
+       * for the maps the stack creates. */
+      uchar *dst = buffer->byte_data_for_write();
+      const int64_t texel_num = int64_t(buffer->x) * buffer->y;
+      for (const int64_t texel : IndexRange(texel_num)) {
+        dst[texel * 4 + 0] = byte_value[0];
+        dst[texel * 4 + 1] = byte_value[1];
+        dst[texel * 4 + 2] = byte_value[2];
+        dst[texel * 4 + 3] = byte_value[3];
+      }
       buffer->userflags |= IB_DISPLAY_BUFFER_INVALID;
       BKE_image_mark_dirty(&image, buffer.get());
     }
@@ -1948,6 +2060,30 @@ void bake_target_image_write_back(Image &image, const ImBuf &rendered, const int
       IMB_freeImBuf(scaled);
     }
   }
+  else if (buffer != nullptr && buffer->byte_data() != nullptr) {
+    /* A byte target holds its pixels in the image's own colorspace, while the render delivers
+     * scene linear: the write quantizes through that space instead of copying floats. */
+    const ImBuf *source = &rendered;
+    ImBuf *scaled = nullptr;
+    if (rendered.x != buffer->x || rendered.y != buffer->y) {
+      scaled = IMB_scale_into_new(&rendered, buffer->x, buffer->y, IMBScaleFilter::Box, false);
+      source = scaled;
+    }
+    if (source != nullptr && source->float_data() != nullptr) {
+      const ColorSpace *colorspace = (image.colorspace_settings.name[0] != '\0') ?
+                                         IMB_colormanagement_space_get_named(
+                                             image.colorspace_settings.name) :
+                                         nullptr;
+      const int64_t texel_num = int64_t(buffer->x) * buffer->y;
+      bake_target_byte_from_scene_linear(
+          buffer->byte_data_for_write(), source->float_data(), texel_num, colorspace);
+      buffer->userflags |= IB_DISPLAY_BUFFER_INVALID;
+      BKE_image_mark_dirty(&image, buffer.get());
+    }
+    if (scaled != nullptr) {
+      IMB_freeImBuf(scaled);
+    }
+  }
   BKE_image_partial_update_mark_full_update(&image);
   BKE_image_free_gputextures(&image);
   WM_main_add_notifier(NC_IMAGE | NA_EDITED, &image);
@@ -1976,6 +2112,18 @@ static bool bake_target_image_adopt(Image &image,
       (image_w != rendered->x || image_h != rendered->y))
   {
     return false;
+  }
+  /* A byte target stores its pixels in its own display colorspace, which the render's scene-linear
+   * float buffer is not: such a target takes #bake_target_image_write_back's conversion instead of
+   * the buffer itself. */
+  {
+    void *lock = nullptr;
+    ImBuf *target_buffer = BKE_image_acquire_ibuf(&image, nullptr, &lock);
+    const bool byte_target = target_buffer != nullptr && target_buffer->float_data() == nullptr;
+    BKE_image_release_ibuf(&image, target_buffer, lock);
+    if (byte_target) {
+      return false;
+    }
   }
   const char *wanted = IMB_colormanagement_role_colorspace_name_get(
       bake_channel_is_color(channel) ? COLOR_ROLE_SCENE_LINEAR : COLOR_ROLE_DATA);
@@ -2010,6 +2158,11 @@ static void material_bake_images_startjob(void *customdata, wmJobWorkerStatus *w
   if (job.material_copy == nullptr) {
     return;
   }
+  if ((worker_status != nullptr && worker_status->stop) || G.is_break) {
+    /* Stopped before the render started: report it as the user's cancel, not a failed bake. */
+    job.cancelled = true;
+    return;
+  }
 
   Main *bake_main = BKE_main_new();
   BKE_libblock_management_main_add(bake_main, job.material_copy);
@@ -2021,6 +2174,28 @@ static void material_bake_images_startjob(void *customdata, wmJobWorkerStatus *w
     return;
   }
   BKE_ntree_update_after_single_tree_change(*bake_main, *bake_material.nodetree);
+
+  /* A per-object bake renders through a proxy of the surface: the material copy's coordinate
+   * sources are retargeted to the proxy's attributes, then the proxy mesh is built in this job's
+   * own Main. The surface itself was copied on the main thread, so nothing here reads a snapshot
+   * its owner may have dropped. */
+  Mesh *domain_mesh = nullptr;
+  if (job.has_surface) {
+    /* The proxy's UV square is built from the surface's tile; #uv_tile only splits progress. */
+    BLI_assert(job.uv_tile == job.surface.tile_number);
+    if (!bake_surface_coordinates_retarget(*bake_main, bake_material)) {
+      /* A coordinate the proxy cannot carry (Camera, Reflection, Window): the bake cannot be
+       * faithful, so it lands nothing and the caller stays on the CPU path. */
+      BKE_main_free(bake_main);
+      return;
+    }
+    domain_mesh = bake_surface_proxy_mesh(*bake_main, job.surface);
+    if (domain_mesh == nullptr) {
+      /* An empty surface, or one above #BAKE_SURFACE_PROXY_MAX_SIDE. */
+      BKE_main_free(bake_main);
+      return;
+    }
+  }
 
   Vector<BakeSocketRequest> requests;
   Vector<int> request_channels;
@@ -2058,6 +2233,7 @@ static void material_bake_images_startjob(void *customdata, wmJobWorkerStatus *w
     baked = false;
   }
   if (baked && worker_status != nullptr && worker_status->stop) {
+    job.cancelled = true;
     BKE_main_free(bake_main);
     return;
   }
@@ -2091,13 +2267,17 @@ static void material_bake_images_startjob(void *customdata, wmJobWorkerStatus *w
         break;
       }
       request_images_per_tile[tile_index].resize(requests.size(), nullptr);
+      /* A surface bake has one render, whose UV square is the surface's own tile; every other
+       * bake takes the tile of its list. */
+      const int render_tile = job.has_surface ? job.uv_tile : job.tiles[tile_index];
       baked = bake_requests_render(*bake_main,
                                    bake_material,
                                    job.size,
                                    requests,
                                    request_images_per_tile[tile_index],
                                    worker_status,
-                                   BakeRenderTile{job.tiles[tile_index], tile_index, tiles_num});
+                                   BakeRenderTile{render_tile, tile_index, tiles_num},
+                                   domain_mesh);
       if (!baked) {
         break;
       }
@@ -2131,6 +2311,12 @@ static void material_bake_images_startjob(void *customdata, wmJobWorkerStatus *w
     }
   }
 
+  if ((worker_status != nullptr && worker_status->stop) || G.is_break) {
+    /* The render loop broke on a user stop (or a break arrived just after it): remember it so the
+     * end callback does not read the missing pixels as a failed stack. */
+    job.cancelled = true;
+  }
+
   BKE_main_free(bake_main);
 }
 
@@ -2142,14 +2328,16 @@ static void material_bake_images_startjob(void *customdata, wmJobWorkerStatus *w
  * arrived; the bake's failure memory keeps the auto path from retrying the same graph. An edit
  * since the start shows up as a mismatch in the re-validation either way. Runs on the main thread,
  * once the worker is done.
+ *
+ * \return whether every channel the bake was asked for landed.
  */
-static void material_source_cache_land(MaterialBakeImagesJob &job, Main &bmain)
+static bool material_source_cache_land(MaterialBakeImagesJob &job, Main &bmain)
 {
   Material *ma = material_by_session_uid(bmain, job.material_session_uid);
   if (ma == nullptr) {
     /* The material went away; the created targets are orphans with no user and no fake user, and
      * the next purge takes them. */
-    return;
+    return false;
   }
   Vector<PaintLayersSourceCacheLandedChannel> landed;
   for (const int i : job.channels.index_range()) {
@@ -2201,6 +2389,7 @@ static void material_source_cache_land(MaterialBakeImagesJob &job, Main &bmain)
   /* An edit that landed while the bake was in flight (or a channel that failed to) leaves the
    * mark on with nothing scheduled to serve it; the next bake is armed here. */
   paint_layers_source_cache_landing_rearm(*ma);
+  return landed.size() == job.channels.size();
 }
 
 /**
@@ -2233,12 +2422,18 @@ static void bake_target_land_tile(Image &target,
   bake_target_image_write_back(target, *rendered, tile_number);
 }
 
-static void material_bake_images_endjob(void *customdata)
+/**
+ * Publish the rendered buffers into their targets. Runs on the main thread once the worker is done,
+ * which is what makes it safe to touch real #Image data-blocks at all.
+ *
+ * \return whether every requested channel got its pixels in every tile; a refusal of the whole
+ *         landing (material gone, state moved on, no target) answers false.
+ */
+static bool material_bake_images_land(MaterialBakeImagesJob &job)
 {
-  MaterialBakeImagesJob &job = *static_cast<MaterialBakeImagesJob *>(customdata);
   Main *bmain = G_MAIN;
   if (bmain == nullptr) {
-    return;
+    return false;
   }
   Material *source_material = material_by_session_uid(*bmain, job.material_session_uid);
   /* The render is of the material as it was copied. An edit since then has already started the
@@ -2250,15 +2445,15 @@ static void material_bake_images_endjob(void *customdata)
    * the bake began from and re-derives the stale mark) is exactly the exception the rows take. */
   if (job.source_graph) {
     if (source_material != nullptr) {
-      material_source_cache_land(job, *bmain);
+      return material_source_cache_land(job, *bmain);
     }
-    return;
+    return false;
   }
   if (!job.row.active &&
       (source_material == nullptr ||
        material_bake_source_node_tree_hash(*source_material) != job.baked_hash))
   {
-    return;
+    return false;
   }
   bool all_landed = true;
   /* The base square, whatever the tile list says: a single-tile bake keeps the adopt path, which
@@ -2268,13 +2463,26 @@ static void material_bake_images_endjob(void *customdata)
   const bool single_tile = !BKE_paint_layers_stack_is_tiled(job.tiles);
   for (const int i : job.channels.index_range()) {
     const uint32_t session_uid = job.target_session_uids[i];
+    const bool detached = job.detached[i];
     Image *target = image_by_session_uid(*bmain, session_uid);
     ImageMaterialSource source;
-    const bool target_valid = target != nullptr &&
-                              BKE_image_material_source_get(*target, source) &&
-                              source.channel == int(job.channels[i]) &&
-                              source.material != nullptr &&
-                              source.material->id.session_uid == job.material_session_uid;
+    bool target_valid;
+    if (detached) {
+      /* A detached target carries no link by design, so only its presence and its size are the
+       * landing's business; its pixels belong to the caller. */
+      int target_w = 0;
+      int target_h = 0;
+      target_valid = target != nullptr;
+      if (target_valid) {
+        BKE_image_get_size(target, nullptr, &target_w, &target_h);
+        target_valid = target_w == job.size && target_h == job.size;
+      }
+    }
+    else {
+      target_valid = target != nullptr && BKE_image_material_source_get(*target, source) &&
+                     source.channel == int(job.channels[i]) && source.material != nullptr &&
+                     source.material->id.session_uid == job.material_session_uid;
+    }
     if (!target_valid) {
       /* A target that went away keeps its channel's pixels in the job: they are freed with it, and
        * the channel's old pixels and old hash stay what the composite serves. */
@@ -2284,9 +2492,10 @@ static void material_bake_images_endjob(void *customdata)
     /* All of the channel's tiles are checked before the first one lands: a bake that rendered
      * three of its four tiles must not leave the target half-new -- its old hash would then claim
      * the mixed state is current -- so a channel with a missing tile lands nothing at all. */
-    bool channel_landed = true;
+    /* A job stopped before its worker ran has no rendered slots at all: nothing landed. */
+    bool channel_landed = job.rendered_tiles.size() == job.tiles.size();
     for (const int tile_index : job.tiles.index_range()) {
-      if (job.rendered_tiles[tile_index][i] == nullptr) {
+      if (!channel_landed || job.rendered_tiles[tile_index][i] == nullptr) {
         channel_landed = false;
         break;
       }
@@ -2307,16 +2516,18 @@ static void material_bake_images_endjob(void *customdata)
                             single_tile,
                             replace_size);
     }
-    /* #bake_target_image_write_back only notifies NC_IMAGE, which the Image Editor listens for --
-     * the 3D viewport's shading redraw does not, so a material that reads the map keeps showing
-     * the placeholder until something unrelated sends NC_MATERIAL. */
-    WM_main_add_notifier(NC_MATERIAL | ND_SHADING, &source.material->id);
+    if (!detached) {
+      /* #bake_target_image_write_back only notifies NC_IMAGE, which the Image Editor listens for --
+       * the 3D viewport's shading redraw does not, so a material that reads the map keeps showing
+       * the placeholder until something unrelated sends NC_MATERIAL. */
+      WM_main_add_notifier(NC_MATERIAL | ND_SHADING, &source.material->id);
 
-    ImageMaterialSource link = source;
-    link.node_tree_hash = job.baked_hash;
-    link.bake_size = job.size;
-    BKE_image_material_source_set(*target, link);
-    material_bake_images_stale_remove(session_uid);
+      ImageMaterialSource link = source;
+      link.node_tree_hash = job.baked_hash;
+      link.bake_size = job.size;
+      BKE_image_material_source_set(*target, link);
+      material_bake_images_stale_remove(session_uid);
+    }
     /* The pending claim is released by #material_bake_images_free, which always follows. */
   }
   if (job.row.active) {
@@ -2332,11 +2543,50 @@ static void material_bake_images_endjob(void *customdata)
       WM_main_add_notifier(NC_MATERIAL | ND_SHADING, &owner->id);
     }
   }
+  return all_landed;
+}
+
+/** Tell the caller the bake ended, once per job: an end job and a later free report once. */
+static void material_bake_images_done_notify(MaterialBakeImagesJob &job, const bool landed)
+{
+  if (job.done_notified) {
+    return;
+  }
+  job.done_notified = true;
+  if (job.on_finished != nullptr) {
+    job.on_finished(job.on_finished_user_data, landed, job.cancelled);
+  }
+}
+
+static void material_bake_images_endjob(void *customdata)
+{
+  MaterialBakeImagesJob &job = *static_cast<MaterialBakeImagesJob *>(customdata);
+  /* The worker records its stop from inside the thread; the job's own stop flag and a break that
+   * arrived after it last looked cover the rest. Read before notifying, which is what the caller
+   * uses to tell a cancel from a failure. */
+  job.cancelled |= (job.wm_job != nullptr && WM_jobs_stop_flag(job.wm_job) != nullptr &&
+                    *WM_jobs_stop_flag(job.wm_job)) ||
+                   G.is_break;
+  /* Always answers, refused landings and a cancelled render included: the caller asked for one
+   * word when the bake it accepted ends, not only when it succeeded. Keeping the verdict lets a
+   * free that never sees an end job (a job disposed while suspended) report it too. */
+  job.landed = material_bake_images_land(job);
+  material_bake_images_done_notify(job, job.landed);
 }
 
 static void material_bake_images_free(void *customdata)
 {
   MaterialBakeImagesJob *job = static_cast<MaterialBakeImagesJob *>(customdata);
+  /* A job can be disposed without ever running: a `WM_JOB_EXCL_RENDER` bake stays suspended while
+   * another exclusive job runs, and a kill or a same-owner re-bake frees its pending customdata
+   * instead of ending it. The accepted bake still gets its one word, as not landed; after a normal
+   * end job the guard makes this a no-op. A disposal that replaced or stopped the job has its stop
+   * flag set by then, so a bake the user cancelled is not reported as a failure either. */
+  if (job->wm_job != nullptr) {
+    const bool *stop = WM_jobs_stop_flag(job->wm_job);
+    job->cancelled |= stop != nullptr && *stop;
+  }
+  material_bake_images_done_notify(*job, job->landed);
   if (job->material_copy != nullptr) {
     /* The job never ran, so the copy never reached a Main of its own. */
     BKE_id_free(nullptr, &job->material_copy->id);
@@ -2348,6 +2598,10 @@ static void material_bake_images_free(void *customdata)
     if (Main *bmain = G_MAIN) {
       Material *ma = material_by_session_uid(*bmain, job->material_session_uid);
       for (const int i : job->channels.index_range()) {
+        if (job->detached[i]) {
+          /* The caller owns this image: the bake neither wired it nor may release it. */
+          continue;
+        }
         Image *image = image_by_session_uid(*bmain, job->target_session_uids[i]);
         if (image == nullptr ||
             (ma != nullptr && ma->paint_layers_source_images[int(job->channels[i])] == image))
@@ -2377,15 +2631,49 @@ static void material_bake_images_free(void *customdata)
   }
   const bool settle_owner = job->row.active;
   const void *wm_owner = job->wm_owner;
+  const int wm_job_type = job->wm_job_type;
   MEM_delete(job);
   /* Always runs, success or cancel alike: the layered material this render was started for is only
    * stale as long as the render is, and its `wmJob` still counts as running from in here, so it is
    * excluded. #G_MAIN rather than a parameter, since a free callback takes only its customdata. */
   if (settle_owner && wm_owner != nullptr && G_MAIN != nullptr) {
     if (wmWindowManager *wm = static_cast<wmWindowManager *>(G_MAIN->wm.first)) {
-      paint_layers_bake_scheduled_settle(*G_MAIN, *wm, wm_owner, WM_JOB_TYPE_MATERIAL_IMAGES_BAKE);
+      paint_layers_bake_scheduled_settle(*G_MAIN, *wm, wm_owner, wm_job_type);
     }
   }
+}
+
+/** The job-less ending: the same one word the job path gives, for a bake that never made a job.
+ * Such a bake runs to completion inline, so it cannot have been cancelled by the user. */
+static void material_bake_done_notify(const MaterialBakeToImagesParams &params, const bool landed)
+{
+  if (params.on_finished != nullptr) {
+    params.on_finished(params.on_finished_user_data, landed, /*cancelled=*/false);
+  }
+}
+
+/**
+ * The tiles a bake of \a params covers. An explicit list (\a params.tiles) wins outright; otherwise
+ * a row bake takes its owner stack's tile list and every other bake the base square alone. Kept in
+ * one place so the job's render list, its write path and the constant fill cannot disagree.
+ */
+static Vector<int> material_bake_tiles_resolve(Main &bmain,
+                                               const MaterialBakeToImagesParams &params)
+{
+  Vector<int> tiles;
+  if (!params.tiles.is_empty()) {
+    tiles.extend(params.tiles.data(), params.tiles.size());
+    return tiles;
+  }
+  if (params.row.active) {
+    if (const Material *owner = material_by_session_uid(bmain, params.row.owner_session_uid)) {
+      BKE_paint_layers_stack_tiles_collect(*owner, tiles);
+    }
+  }
+  if (tiles.is_empty()) {
+    tiles.append(PAINT_TILE_NUMBER_BASE);
+  }
+  return tiles;
 }
 
 MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
@@ -2393,6 +2681,11 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
                                                    wmWindow *win,
                                                    const MaterialBakeToImagesParams &params)
 {
+  /* A freeze reads the caller's target set after the call to decide whether every channel was
+   * covered, so its `on_finished` must not be able to run before that check. The job-less inline
+   * path calls it; a `before_render` refusal also calls it and then reports `ok == false`, which a
+   * freeze cannot distinguish from a preflight refusal that never called it. */
+  BLI_assert(!(params.freeze_targets && params.before_render));
   MaterialBakeToImagesResult result;
   if (params.material == nullptr || params.targets.is_empty()) {
     return result;
@@ -2477,23 +2770,38 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
       params.source_graph ? BKE_paint_layers_source_channel_graph_hash_cached(*params.material) :
                             material_bake_source_node_tree_hash(*params.material);
 
-  /* The tiles the bake covers: a row bake takes its owner stack's tile list, so a UDIM canvas gets
-   * one render and one target tile per tile the stack holds, and every other bake covers the base
-   * square alone. Captured here, on the main thread, so the job renders the set it was started for
-   * even if the stack changes while it runs. */
-  Vector<int> bake_tiles;
-  if (params.row.active) {
-    if (const Material *owner = material_by_session_uid(bmain, params.row.owner_session_uid)) {
-      BKE_paint_layers_stack_tiles_collect(*owner, bake_tiles);
+  /* The tiles the bake covers: a caller that names them covers exactly those; a row bake takes its
+   * owner stack's tile list, so a UDIM canvas gets one render and one target tile per tile the
+   * stack holds, and every other bake covers the base square alone. Captured here, on the main
+   * thread, so the job renders the set it was started for even if the stack changes while it
+   * runs. A surface bake is one render into #image_tile, whatever list the row would derive. */
+  Vector<int> bake_tiles = material_bake_tiles_resolve(bmain, params);
+  bool bake_tiled;
+  if (params.surface != nullptr) {
+    /* The forced single tile says where the pixels land, not whether the canvas is UDIM. Derive
+     * the tiling from the owner stack, as the row path does, and treat a tile other than the base
+     * as tiled even when no owner is named. */
+    const Material *owner = params.set_material;
+    if (owner == nullptr && params.row.active) {
+      owner = material_by_session_uid(bmain, params.row.owner_session_uid);
     }
+    Vector<int> owner_tiles;
+    if (owner != nullptr) {
+      BKE_paint_layers_stack_tiles_collect(*owner, owner_tiles);
+    }
+    bake_tiled = BKE_paint_layers_stack_is_tiled(owner_tiles) ||
+                 params.image_tile != PAINT_TILE_NUMBER_BASE;
+    bake_tiles.clear();
+    bake_tiles.append(params.image_tile);
   }
-  const bool bake_tiled = BKE_paint_layers_stack_is_tiled(bake_tiles);
-  if (bake_tiles.is_empty()) {
-    bake_tiles.append(PAINT_TILE_NUMBER_BASE);
+  else {
+    bake_tiled = BKE_paint_layers_stack_is_tiled(bake_tiles);
   }
 
   Vector<eMaterialPaintChannel> render_channels;
   Vector<uint32_t> render_target_uids;
+  /** Parallel to #render_channels and #render_target_uids. */
+  Vector<bool> render_detached;
   /* A target the bake reuses has to match its tiling: a map baked before the stack went UDIM
    * cannot take a per-tile write, so a fresh tiled one is minted instead of it, and the row hands
    * the new map in when the render lands. */
@@ -2505,6 +2813,12 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
     const bool constant = !params.source_graph &&
                           resolve.channels[channel] == ChannelResolution::Constant;
     Image *image = tiled_ok(target->existing) ? target->existing : nullptr;
+    if (target->detached && image == nullptr) {
+      /* A detached target is only ever re-filled: it belongs to the caller, and an image the bake
+       * created itself would be a placeholder the caller never receives. Skip it like an
+       * unavailable channel rather than minting one with no owner. */
+      continue;
+    }
     if (image == nullptr) {
       if (params.reuse_existing) {
         image = bake_target_image_find(bmain, *params.material, channel);
@@ -2528,6 +2842,12 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
       /* Only reachable when re-baking a layer whose target for this channel is gone. */
       continue;
     }
+    if (target->detached) {
+      /* Detached means no bake link at all: clear one the image carried from an earlier bake or
+       * from its caller before the pixels land, so nothing (the carry-over lookup included) can
+       * find it back through a stale link. */
+      BKE_image_material_source_clear(*image);
+    }
     /* A reused map may still carry an older colorspace (a pre-fix sRGB color map); a freshly
      * created one is already right, so this is a no-op for it. */
     bake_target_image_normalize_colorspace(*image, channel);
@@ -2537,27 +2857,31 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
     if (resolve.channels[channel] == ChannelResolution::Constant) {
       /* Nothing to render: the channel is a plain value on the Principled input. */
       bake_target_image_fill_constant(*image, resolve.constants[channel], bake_tiles, size);
-      ImageMaterialSource link;
-      link.material = params.material;
-      link.channel = int(channel);
-      link.node_tree_hash = current_hash;
-      link.bake_size = size;
-      BKE_image_material_source_set(*image, link);
-      material_bake_images_stale_remove(image->id.session_uid);
+      if (!target->detached) {
+        ImageMaterialSource link;
+        link.material = params.material;
+        link.channel = int(channel);
+        link.node_tree_hash = current_hash;
+        link.bake_size = size;
+        BKE_image_material_source_set(*image, link);
+        material_bake_images_stale_remove(image->id.session_uid);
+      }
       continue;
     }
     render_channels.append(channel);
+    render_detached.append(target->detached);
     render_target_uids.append(image->id.session_uid);
   }
 
   result.ok = !result.created.is_empty();
   if (render_channels.is_empty()) {
-    if (result.ok && params.before_render && !params.before_render(result)) {
+    /* Every map is a plain value filled above: no job will end, so this is where the caller and
+     * the row hear that the bake ended. A #before_render refusal ends it as not landed. */
+    const bool accepted = result.ok;
+    if (accepted && params.before_render && !params.before_render(result)) {
       result.ok = false;
     }
     if (result.ok && params.row.active) {
-      /* Every map was filled above (all values): there is no job to end, so this is where the row
-       * hears that they landed. */
       for (Material &owner : bmain.materials) {
         if (owner.id.session_uid == params.row.owner_session_uid) {
           BKE_paint_layers_material_bake_land(
@@ -2565,6 +2889,9 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
           break;
         }
       }
+    }
+    if (accepted) {
+      material_bake_done_notify(params, result.ok);
     }
     return result;
   }
@@ -2598,6 +2925,7 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
       }
       render_channels.append(channel);
       render_target_uids.append(image.id.session_uid);
+      render_detached.append(false);
     }
   }
 
@@ -2610,6 +2938,7 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
                      LIB_ID_CREATE_LOCAL | LIB_ID_COPY_LOCALIZE | LIB_ID_COPY_NO_ANIMDATA));
   job->target_session_uids = std::move(render_target_uids);
   job->channels = std::move(render_channels);
+  job->detached = std::move(render_detached);
   job->tiles = bake_tiles;
   job->size = size;
   job->baked_hash = current_hash;
@@ -2621,6 +2950,16 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
    * disconnect runs in the worker, on the localized copy. */
   job->include_height = job->channels.contains(PAINT_MATERIAL_CHANNEL_HEIGHT);
   job->normal_excludes_height = params.normal_excludes_height;
+  job->freeze_targets = params.freeze_targets;
+  job->on_finished = params.on_finished;
+  job->on_finished_user_data = params.on_finished_user_data;
+  if (params.surface != nullptr) {
+    /* Copied here, on the main thread: the caller owns the snapshot and may free it as soon as
+     * this call returns. */
+    job->surface = *params.surface;
+    job->has_surface = true;
+    job->uv_tile = params.uv_tile > 0 ? params.uv_tile : params.surface->tile_number;
+  }
 
   for (const uint32_t session_uid : job->target_session_uids) {
     material_bake_images_pending_add(session_uid);
@@ -2629,6 +2968,9 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
   /* After the copy, so a hand-over that edits the source material itself cannot leak into the
    * render; before the job, so no worker thread is touching node trees while it runs. */
   if (params.before_render && !params.before_render(result)) {
+    /* The targets exist but the bake is cancelled before it renders: report it as not landed,
+     * since no end job will. */
+    material_bake_images_done_notify(*job, false);
     material_bake_images_free(job);
     result.ok = false;
     return result;
@@ -2648,18 +2990,34 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
    * renders instead. */
   job->wm_owner = params.job_owner != nullptr ? params.job_owner :
                                                 static_cast<const void *>(params.material);
+  const int wm_job_type = params.object_freeze_job ? WM_JOB_TYPE_PAINT_LAYERS_OBJECT_BAKE :
+                                                    WM_JOB_TYPE_MATERIAL_IMAGES_BAKE;
+  job->wm_job_type = wm_job_type;
   wmJob *wm_job = WM_jobs_get(wm,
                               win,
                               job->wm_owner,
-                              "Baking material to images...",
+                              params.job_name != nullptr ? params.job_name :
+                                                           "Baking material to images...",
                               WM_JOB_EXCL_RENDER | WM_JOB_PROGRESS,
-                              WM_JOB_TYPE_MATERIAL_IMAGES_BAKE);
+                              eWM_JobType(wm_job_type));
+  /* Kept so the end and free callbacks can read the user's stop flag; a blocking bake has no job
+   * and reports a stop through its worker status instead. */
+  job->wm_job = wm_job;
   WM_jobs_customdata_set(wm_job, job, material_bake_images_free);
   WM_jobs_timer(wm_job, 0.2, NC_IMAGE, NC_IMAGE);
   WM_jobs_callbacks(
       wm_job, material_bake_images_startjob, nullptr, nullptr, material_bake_images_endjob);
   WM_jobs_start(wm, wm_job);
   return result;
+}
+
+bool material_bake_job_is_freeze(const void *customdata)
+{
+  if (customdata == nullptr) {
+    return false;
+  }
+  const MaterialBakeImagesJob &job = *static_cast<const MaterialBakeImagesJob *>(customdata);
+  return job.freeze_targets;
 }
 
 /** \} */

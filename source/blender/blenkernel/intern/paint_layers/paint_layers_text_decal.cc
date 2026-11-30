@@ -17,6 +17,8 @@
  */
 
 #include "BKE_paint_layers.hh"
+/* The Frozen edit guard every stack-writing entry point consults. */
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_tile.hh"
 #include "BKE_vfont_render.hh"
 
@@ -371,6 +373,9 @@ void BKE_paint_layers_text_decal_bend_space_sync(Material &ma,
                                                  MaterialPaintLayer &text_row,
                                                  const bool canvas)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   if (text_row.text_decal == nullptr) {
     return;
   }
@@ -1093,6 +1098,9 @@ void BKE_paint_layers_text_decal_refresh(Main &bmain,
                                          const Depsgraph *depsgraph,
                                          const Object *painted_object)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   if (!BKE_paint_layers_is_layered(ma) || !ID_IS_EDITABLE(&ma.id) ||
       ID_IS_OVERRIDE_LIBRARY(&ma.id))
   {

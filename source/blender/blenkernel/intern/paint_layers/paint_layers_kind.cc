@@ -31,6 +31,7 @@
 #include "BKE_lib_id.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_composite.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_material_composite.hh"
 
 #include "BLO_read_write.hh"
@@ -2191,6 +2192,9 @@ template<typename Owns> static bool paint_layer_payload_edited_walk(MaterialPain
 
 bool BKE_paint_layers_ramp_edited(Material &ma, const void *data)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (data == nullptr) {
     return false;
   }
@@ -2342,6 +2346,9 @@ void BKE_paint_layers_curves_live_end()
 
 bool BKE_paint_layers_curves_edited(Main &bmain, Material &ma, const void *data)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (data == nullptr) {
     return false;
   }
@@ -2676,6 +2683,9 @@ uint64_t paint_layer_color_balance_hash(const MaterialPaintLayerColorBalance &ba
 
 bool BKE_paint_layers_color_balance_edited(Material &ma, const void *data)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* The balance reaches the generated graph as the values of three group inputs and the composite
    * stack's hash carries the folded numbers, so the registry's value-only tag is the whole story:
    * no group is rebuilt, and the bake flags follow the hash. */
@@ -2744,6 +2754,9 @@ uint64_t paint_layer_channel_mixer_hash(const MaterialPaintLayerChannelMixer &mi
 
 bool BKE_paint_layers_channel_mixer_edited(Material &ma, const void *data)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* The matrix reaches the generated graph as the values of four group inputs and the composite
    * stack's hash carries the folded numbers, so the registry's value-only tag is the whole story:
    * no group is rebuilt, and the bake flags follow the hash. */

@@ -7,6 +7,8 @@
  */
 
 #include "BKE_paint_layers_edit.hh"
+/* The Frozen edit guard every stack-writing entry point consults. */
+#include "BKE_paint_layers_frozen.hh"
 
 #include <algorithm>
 #include <string>
@@ -727,6 +729,9 @@ static MaterialPaintLayer *paint_layer_add_row_anchor(Material &ma, MaterialPain
 MaterialPaintLayer *BKE_paint_layers_add_with_policy(Material &ma,
                                                      const PaintLayerAddParams &params)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   PaintLayerAddParams row_params = params;
   if (params.anchor != nullptr && paint_layer_add_kind_is_row(params.kind)) {
     /* The anchor itself is not in the stack, so passing it on would refuse the Add with nothing to
@@ -770,6 +775,9 @@ bool BKE_paint_layers_edit_move(Material &ma,
                                 MaterialPaintLayer *anchor,
                                 PaintLayerPlace place)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* A mask correction lives in its row's mask: it reorders there and never leaves it, and the base
    * stays the first item. */
   MaterialPaintLayer *from_item_owner = ((from.flag & MA_PAINT_LAYER_MASK_BASE) == 0) ?
@@ -849,6 +857,9 @@ bool BKE_paint_layers_edit_reorder(Material &ma,
                                    MaterialPaintLayer &from,
                                    MaterialPaintLayer &to)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (&from == &to) {
     return false;
   }
@@ -863,6 +874,9 @@ MaterialPaintLayer *BKE_paint_layers_edit_merge_down(Material &ma,
                                                      MaterialPaintLayer &upper,
                                                      MaterialPaintLayer &lower)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   ListBaseT<MaterialPaintLayer> *owner = BKE_paint_layers_owner_list(ma, upper);
   if (owner == nullptr || BKE_paint_layers_owner_list(ma, lower) != owner || &upper == &lower) {
     return nullptr;
@@ -874,11 +888,17 @@ MaterialPaintLayer *BKE_paint_layers_edit_merge_down(Material &ma,
 MaterialPaintLayer *BKE_paint_layers_edit_group_range(Material &ma,
                                                       const Span<MaterialPaintLayer *> rows)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   return BKE_paint_layers_group(ma, rows);
 }
 
 MaterialPaintLayer *BKE_paint_layers_edit_group_add(Material &ma, MaterialPaintLayer *anchor)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   /* Beside the anchor even when it is a folder: this is the "new group" verb, and the redirect an
    * Add applies to a folder anchor would nest the new one inside it instead. */
   const std::string name = BKE_paint_layers_unique_default_name(ma, "Folder");

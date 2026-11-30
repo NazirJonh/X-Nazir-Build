@@ -155,46 +155,6 @@ bool paint_layers_bake_job_test_excluding(const wmWindowManager &wm,
   return WM_jobs_test(&wm, owner, job_type);
 }
 
-/**
- * Whether \a ma has a bake job in flight right now, through any of the `wmJob` types the paint-
- * layer bake uses: its own heavy bake, a "bake to images" job of its own, or the render of one of
- * its Material rows, which is keyed on the row (#material_bake_layered_rows_ensure) and so is
- * never a job whose owner is \a ma itself.
- *
- * \a exclude_owner / \a exclude_job_type name a job to treat as already gone even though
- * `WM_jobs_test` still reports it as running: a settle made from inside that very job's free
- * callback would otherwise always see its own, just-finishing job and never let the material it
- * served settle. Every other caller passes no such job, and nothing is excluded.
- *
- * The one thing #BKE_paint_layers_is_stale cannot answer on its own, since BKE has no visibility
- * into `wmJob` state.
- */
-bool paint_layers_bake_jobs_in_flight(const wmWindowManager &wm,
-                                      const Material &ma,
-                                      const void *exclude_owner = nullptr,
-                                      const int exclude_job_type = WM_JOB_TYPE_ANY)
-{
-  if (paint_layers_bake_job_test_excluding(
-          wm, &ma, WM_JOB_TYPE_PAINT_LAYERS_BAKE, exclude_owner, exclude_job_type) ||
-      paint_layers_bake_job_test_excluding(
-          wm, &ma, WM_JOB_TYPE_MATERIAL_IMAGES_BAKE, exclude_owner, exclude_job_type) ||
-      paint_layers_bake_job_test_excluding(
-          wm, &ma, WM_JOB_TYPE_PAINT_LAYERS_ROW_RESULT, exclude_owner, exclude_job_type))
-  {
-    return true;
-  }
-  if (!BKE_paint_layers_is_layered(ma)) {
-    return false;
-  }
-  bool row_running = false;
-  BKE_paint_layers_foreach_source_row(ma, [&](const MaterialPaintLayer &row) {
-    row_running = paint_layers_bake_job_test_excluding(
-        wm, &row, WM_JOB_TYPE_MATERIAL_IMAGES_BAKE, exclude_owner, exclude_job_type);
-    return !row_running;
-  });
-  return row_running;
-}
-
 void paint_layers_bake_start(void *customdata, wmJobWorkerStatus *worker_status)
 {
   PaintLayersBakeWMJob *job = static_cast<PaintLayersBakeWMJob *>(customdata);
@@ -265,6 +225,11 @@ bool paint_layers_bake_job_start(wmWindowManager &wm,
    * beside each other would race for it. The debounce tick defers a scheduled bake instead of
    * dropping it (#paint_layers_bake_debounce_tick), so this is the backstop for a direct call. */
   if (WM_jobs_test(&wm, &ma, WM_JOB_TYPE_MESH_MAP_BAKE)) {
+    return false;
+  }
+  /* A freeze owns the material's images and snapshot until it ends; a bake writing the same rows
+   * would race it, and its pixels would be thrown away by the commit. */
+  if (paint_layers_freeze_job_in_flight(wm, ma)) {
     return false;
   }
   /* The scene and view layer of the window are the objects an Object or Generated row is baked for:
@@ -850,6 +815,46 @@ double ED_paint_layers_bake_defer_for_mesh_map(const wmWindowManager &wm, const 
 }
 
 /**
+ * Whether \a ma has a bake job in flight right now, through any of the `wmJob` types the paint-
+ * layer bake uses: its own heavy bake, a "bake to images" job of its own, or the render of one of
+ * its Material rows, which is keyed on the row (#material_bake_layered_rows_ensure) and so is
+ * never a job whose owner is \a ma itself.
+ *
+ * \a exclude_owner / \a exclude_job_type name a job to treat as already gone even though
+ * `WM_jobs_test` still reports it as running: a settle made from inside that very job's free
+ * callback would otherwise always see its own, just-finishing job and never let the material it
+ * served settle. Every other caller passes no such job, and nothing is excluded.
+ *
+ * The one thing #BKE_paint_layers_is_stale cannot answer on its own, since BKE has no visibility
+ * into `wmJob` state.
+ */
+bool paint_layers_bake_jobs_in_flight(const wmWindowManager &wm,
+                                      const Material &ma,
+                                      const void *exclude_owner,
+                                      const int exclude_job_type)
+{
+  if (paint_layers_bake_job_test_excluding(
+          wm, &ma, WM_JOB_TYPE_PAINT_LAYERS_BAKE, exclude_owner, exclude_job_type) ||
+      paint_layers_bake_job_test_excluding(
+          wm, &ma, WM_JOB_TYPE_MATERIAL_IMAGES_BAKE, exclude_owner, exclude_job_type) ||
+      paint_layers_bake_job_test_excluding(
+          wm, &ma, WM_JOB_TYPE_PAINT_LAYERS_ROW_RESULT, exclude_owner, exclude_job_type))
+  {
+    return true;
+  }
+  if (!BKE_paint_layers_is_layered(ma)) {
+    return false;
+  }
+  bool row_running = false;
+  BKE_paint_layers_foreach_source_row(ma, [&](const MaterialPaintLayer &row) {
+    row_running = paint_layers_bake_job_test_excluding(
+        wm, &row, WM_JOB_TYPE_MATERIAL_IMAGES_BAKE, exclude_owner, exclude_job_type);
+    return !row_running;
+  });
+  return row_running;
+}
+
+/**
  * Register the GPU owned-effect and mask-effect providers of the Combined preview with BKE, once.
  * Everything that computes an effect on the main thread asks them before the CPU path: the sync
  * bake's writer (#bake_effect_row_write), a mask item's grey (#paint_layer_mask_effect_compute) --
@@ -993,6 +998,9 @@ void paint_layers_bake_undo_callback_init()
    * pixels from the first scene update on, and a hook registered later would answer null until
    * then. */
   ED_paint_layers_shader_bake_backend_register();
+  /* A freeze job holds the material and its snapshot; the pre-callbacks release it before a load or
+   * an undo replaces those IDs. */
+  paint_layers_freeze_callbacks_init();
 }
 
 void paint_layers_blend_callbacks_init()
@@ -1024,6 +1032,11 @@ void paint_layers_bake_jobs_ensure(wmWindowManager &wm, wmWindow *win, Main &bma
     if ((ma.id.tag & no_bake_tags) != 0 || !BKE_paint_layers_is_layered(ma) ||
         !ID_IS_EDITABLE(&ma.id))
     {
+      continue;
+    }
+    /* A freeze job is writing this material's snapshot and images; a bake of the same rows would
+     * race it and be discarded by the commit. */
+    if (paint_layers_freeze_job_in_flight(wm, ma)) {
       continue;
     }
     /* Leaving the row that was edited ends its wait: what a preview was waiting for is now the
@@ -1088,11 +1101,16 @@ void paint_layers_bake_jobs_ensure(wmWindowManager &wm, wmWindow *win, Main &bma
       paint_layers_source_cache_bake_start(wm, win, bmain, ma);
     }
   }
+
+  /* Objects assigned to an already frozen per-object material need their own tile. The scan is
+   * debounced inside; a material with nothing pending costs one flag check. */
+  paint_layers_freeze_jobs_ensure(wm, win, bmain);
 }
 
 bool ED_paint_layers_stale_or_pending(const wmWindowManager &wm, const Material &ma)
 {
-  return BKE_paint_layers_is_stale(ma) || paint_layers_bake_jobs_in_flight(wm, ma);
+  return BKE_paint_layers_is_stale(ma) || paint_layers_bake_jobs_in_flight(wm, ma) ||
+         paint_layers_freeze_job_in_flight(wm, ma);
 }
 
 bool paint_layers_bake_scheduled_settle_clears(const bool jobs_in_flight)

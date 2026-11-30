@@ -13,6 +13,7 @@
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_curve_patch_object.hh"
 #include "BKE_paint_layers_asset.hh"
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_gradient.hh"
 #include "BKE_paint_layers_import.hh"
 
@@ -588,6 +589,9 @@ MaterialPaintLayer *BKE_paint_layers_duplicate(Main &bmain,
                                                Material &ma,
                                                MaterialPaintLayer *layer)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   /* A correction is copied beside itself in its layer's list, with maps of its own. */
   MaterialPaintLayer *effect_owner = (layer != nullptr) ?
                                          BKE_paint_layers_correction_owner(ma, *layer) :
@@ -642,6 +646,9 @@ MaterialPaintLayer *BKE_paint_layers_copy_to_material(Main &bmain,
   if (src.role != MA_PAINT_LAYER_ROLE_LAYER) {
     /* A mask item or a correction is copied beside its own row's list; there is no home for one
      * in another material until the row it belongs to has been copied first. */
+    return nullptr;
+  }
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
     return nullptr;
   }
   /* The same placement rules as #BKE_paint_layers_add: the anchor, when one is named, has to be a
@@ -761,6 +768,9 @@ bool BKE_paint_layers_import_rows(Main &bmain,
                                   const PaintLayerImportParams &params,
                                   PaintLayerImportResult *r_result)
 {
+  if (!BKE_paint_layers_edit_guard(dst, nullptr)) {
+    return false;
+  }
   if (rows.is_empty()) {
     return false;
   }

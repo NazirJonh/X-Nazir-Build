@@ -13,6 +13,8 @@
 #include "BKE_paint_layers.hh"
 /* The definition-member predicate that guards the writes a Smart Filter definition refuses. */
 #include "BKE_paint_layers_asset.hh"
+/* The Frozen predicate and edit guard every description mutation consults. */
+#include "BKE_paint_layers_frozen.hh"
 #include "BKE_paint_layers_composite.hh"
 #include "BKE_paint_layers_curve_patch_object.hh"
 #include "BKE_paint_layers_generate.hh"
@@ -82,6 +84,14 @@ namespace blender {
 
 void BKE_paint_layers_tag_edited(Material &ma)
 {
+  /* Frozen is a snapshot: the live tree is not evaluated, so nothing is stale and tagging would
+   * repoint the instance away from the frozen tree. A freeze job in flight also owns the stack: its
+   * pixels are being read from the current tree, and a tag would rebuild it underneath. Edits are
+   * refused earlier by #BKE_paint_layers_edit_guard; graph heal and file load reach this path
+   * legitimately, so this is a no-op rather than an assert. */
+  if (BKE_paint_layers_is_frozen(ma) || BKE_paint_layers_is_freezing(ma)) {
+    return;
+  }
   /* The narrowed-row content hash memo reads the stack DNA this edit changes, and no signal covers
    * that: dropping it here makes the invalidation the edit's business, not every caller's. Cheap
    * when the memo is empty (#clear_and_shrink on a cleared map). */
@@ -96,6 +106,13 @@ void BKE_paint_layers_tag_edited(Material &ma)
 
 void BKE_paint_layers_tag_value_edited(Material &ma)
 {
+  /* Frozen is a snapshot: values are not re-synced into the live tree, which is not evaluated, and
+   * the snapshot must not be invalidated by a tag. A freeze job in flight reads the current values,
+   * so a tag would race it. Edits are refused earlier by #BKE_paint_layers_edit_guard; this mirrors
+   * #BKE_paint_layers_tag_edited. */
+  if (BKE_paint_layers_is_frozen(ma) || BKE_paint_layers_is_freezing(ma)) {
+    return;
+  }
   /* Values take part in the bake hash the memo folds, so a value edit invalidates it too. */
   BKE_paint_layers_source_row_hash_memo_drop();
   /* A value can be baked into a row's cache (the hash covers opacity and fill), and this path does
@@ -556,6 +573,9 @@ MaterialPaintLayer *BKE_paint_layers_add(Material &ma,
                                          MaterialPaintLayer *anchor,
                                          const PaintLayerPlace place)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   /* The material's channel set is derived while the field is zero; freeze it before the new row
    * is linked, so the per-channel filter reads the stored mask instead of recomputing the union.
    * A no-op once anything has materialized it. */
@@ -582,6 +602,9 @@ MaterialPaintLayer *BKE_paint_layers_anchor_point_add(Material &ma,
                                                       const char *name,
                                                       const bUUID &source)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   if (list != PaintLayerAnchorPointList::Row && !paint_layer_in_stack(ma, owner)) {
     return nullptr;
   }
@@ -641,6 +664,9 @@ MaterialPaintLayer *BKE_paint_layers_normal_to_mask_add(Material &ma,
                                                         MaterialPaintLayer *target_row,
                                                         MaterialPaintLayer *source_row)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   if (target_row == nullptr || source_row == nullptr || !paint_layer_in_stack(ma, target_row) ||
       !paint_layer_in_stack(ma, source_row))
   {
@@ -749,6 +775,9 @@ void BKE_paint_layers_anchor_point_row_mode_set(Material &ma,
                                                 MaterialPaintLayer &reader,
                                                 const bool row_mode)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   if (!BKE_paint_layers_anchor_point_takes_row(reader) ||
       BKE_paint_layers_anchor_point_row_mode_get(reader) == row_mode)
   {
@@ -765,6 +794,9 @@ bool BKE_paint_layers_anchor_point_source_set_row(Material &ma,
                                                   MaterialPaintLayer *reader,
                                                   MaterialPaintLayer *source_row)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (reader == nullptr || source_row == nullptr) {
     return false;
   }
@@ -816,6 +848,9 @@ void BKE_paint_layers_default_channels_apply(Material &ma,
                                              MaterialPaintLayer &layer,
                                              const PaintChannelMask limit_mask)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   /* A MESH_MAP row reads the material's shared atlas; a layer has a single explicit participation
    * in it, so it defaults to Base Color alone. Its records name which channels the row paints, and
    * channels are added and removed like a Paint row's, so the user opts into more. */
@@ -886,6 +921,9 @@ uint32_t BKE_paint_layers_new_material_channel_set()
 
 void BKE_paint_layers_new_material_response_apply(Material &ma)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   /* The fields are deltas from one: Bump Strength five, Distance and Normal Strength one. */
   ma.paint_layers_bump_strength_delta = 4.0f;
   ma.paint_layers_bump_distance_delta = 0.0f;
@@ -918,6 +956,9 @@ uint32_t BKE_paint_layers_channel_set_mask_get(const Material &ma)
 
 void BKE_paint_layers_channels_materialize(Material &ma)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   if (ma.paint_layers_channels != 0) {
     return;
   }
@@ -969,6 +1010,9 @@ bool BKE_paint_layers_channel_set_enable(Material &ma,
                                          const eMaterialPaintChannel channel,
                                          const bool enabled)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (channel < 0 || channel >= PAINT_MATERIAL_CHANNEL_NUM) {
     return false;
   }
@@ -990,6 +1034,9 @@ bool BKE_paint_layers_channel_set_enable(Material &ma,
 
 bool BKE_paint_layers_channel_set_mask_set(Material &ma, uint32_t mask)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* A set cannot be empty: there must be at least one channel. */
   if (mask == 0) {
     return false;
@@ -1010,6 +1057,9 @@ bool BKE_paint_layers_source_graph_get(const Material &ma)
 
 void BKE_paint_layers_source_graph_set(Material &ma, const bool enabled)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return;
+  }
   const bool was = (ma.paint_layers_flag & MA_PAINT_LAYERS_SOURCE_GRAPH) != 0;
   if (was == enabled) {
     return;
@@ -1115,6 +1165,9 @@ MaterialPaintLayer *BKE_paint_layers_correction_add(Material &ma,
                                                     const char *name,
                                                     const eMaterialPaintLayerSource source)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   /* A folder takes one too: it corrects the isolated result of what the folder holds. A correction
    * is never a row of the stack and never carries corrections of its own. */
   if (!paint_layer_in_stack(ma, owner)) {
@@ -1202,6 +1255,9 @@ MaterialPaintLayer *BKE_paint_layers_correction_add(Material &ma,
                                                     MaterialPaintLayer *owner,
                                                     const char *name)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   return BKE_paint_layers_correction_add(ma, owner, name, MA_PAINT_LAYER_SOURCE_IMAGE);
 }
 
@@ -1210,6 +1266,9 @@ MaterialPaintLayer *BKE_paint_layers_correction_add_material(Material &ma,
                                                              const char *name,
                                                              Material *source)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   /* The same pair check a Material row has, so the descriptions stay acyclic. */
   if (!paint_layer_in_stack(ma, owner) || source == nullptr ||
       BKE_paint_layers_material_depends_on(*source, ma))
@@ -1380,6 +1439,9 @@ bool BKE_paint_layers_curve_patch_brush_set(Material &ma,
                                             MaterialPaintLayer &row,
                                             const Brush &source)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (row.curve_patch == nullptr || row.source != MA_PAINT_LAYER_SOURCE_CURVE_PATCH ||
       (BKE_paint_layers_owner_list(ma, row) == nullptr &&
        BKE_paint_layers_correction_owner(ma, row) == nullptr &&
@@ -1591,11 +1653,17 @@ CurvePatchObjectSetResult BKE_paint_layers_curve_patch_item_object_validate(
 CurvePatchObjectSetResult BKE_paint_layers_curve_patch_item_object_set(
     Main &bmain, PaintVector &pv, const int item_index, Object *new_object, const int spline)
 {
+  /* Frozen refuses this edit in Task 10: the function names a #PaintVector, not a #Material, so the
+   * owner material is resolved by the validation below; the guard runs once that owner is known. */
   CurvePatchVectorOwner owner;
   const CurvePatchObjectSetResult result = curve_patch_item_object_validate(
       bmain, pv, item_index, new_object, spline, &owner);
   if (result != CurvePatchObjectSetResult::Ok) {
     return result;
+  }
+  if (owner.material != nullptr && !BKE_paint_layers_edit_guard(*owner.material, nullptr)) {
+    /* A frozen or freezing stack must not move its curve source either. */
+    return CurvePatchObjectSetResult::NotEditable;
   }
 
   PaintVectorItem &item = pv.items[item_index];
@@ -1622,6 +1690,9 @@ MaterialPaintLayer *BKE_paint_layers_curve_patch_effect_add(Material &ma,
                                                             const char *name,
                                                             Main &bmain)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   /* A folder takes one too: like any correction, it corrects the isolated result of what the
    * folder holds. The payload needs a database for its container; without one the Add is refused
    * before anything is linked, so a refusal leaves nothing behind. */
@@ -1655,6 +1726,9 @@ MaterialPaintLayer *BKE_paint_layers_curve_patch_mask_add(Material &ma,
                                                           const char *name,
                                                           Main &bmain)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   if (!paint_layer_in_stack(ma, &layer) || BKE_paint_layers_mask_base(layer) == nullptr ||
       BKE_paint_layers_asset_row_is_definition_member(layer))
   {
@@ -1755,6 +1829,9 @@ MaterialPaintLayer *BKE_paint_layers_text_decal_effect_add(Material &ma,
                                                            Object &text_object,
                                                            const int text_decal_size)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   if (text_object.type != OB_FONT) {
     return nullptr;
   }
@@ -1788,6 +1865,9 @@ MaterialPaintLayer *BKE_paint_layers_text_decal_mask_add(Material &ma,
                                                          Object &text_object,
                                                          const int text_decal_size)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   /* Lays over the base mask like any mask correction, so there has to be one; making it is the
    * caller's call (the Add policy does, white). */
   if (text_object.type != OB_FONT || !paint_layer_in_stack(ma, layer) ||
@@ -1823,6 +1903,9 @@ bool BKE_paint_layers_text_decal_object_set(Material &ma,
                                             MaterialPaintLayer &row,
                                             Object *new_object)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (row.text_decal == nullptr || row.source != MA_PAINT_LAYER_SOURCE_TEXT) {
     return false;
   }
@@ -1924,6 +2007,9 @@ bool BKE_paint_layers_text_decal_bend_row_set(Material &ma,
                                               MaterialPaintLayer &text_row,
                                               const bUUID &new_row)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   MaterialPaintLayer *owner = text_decal_owner_row(ma, text_row);
   if (text_row.text_decal == nullptr || text_row.source != MA_PAINT_LAYER_SOURCE_TEXT ||
       owner == nullptr)
@@ -1975,6 +2061,9 @@ bool BKE_paint_layers_text_decal_bend_painted_object_set(Material &ma,
                                                          MaterialPaintLayer &text_row,
                                                          Object *object)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (text_row.text_decal == nullptr || text_row.source != MA_PAINT_LAYER_SOURCE_TEXT ||
       text_decal_owner_row(ma, text_row) == nullptr)
   {
@@ -2004,6 +2093,9 @@ bool BKE_paint_layers_text_decal_bend_enabled_set(Material &ma,
                                                   MaterialPaintLayer &text_row,
                                                   const bool enabled)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (text_row.text_decal == nullptr || text_row.source != MA_PAINT_LAYER_SOURCE_TEXT ||
       text_decal_owner_row(ma, text_row) == nullptr)
   {
@@ -2124,6 +2216,9 @@ MaterialPaintLayer *BKE_paint_layers_filter_add(Material &ma,
                                                 const eMaterialPaintLayerFilter filter,
                                                 const char *name)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   const PaintLayerKindInfo *kind = paint_layer_kind_find(MA_PAINT_LAYER_SOURCE_FILTER, filter);
   /* A map-coverage kind is only allowed as a mask item, so it can never be added as a content
    * correction; the role table is the one place the rule lives. */
@@ -2231,6 +2326,9 @@ void paint_layer_anchor_point_release_broken_bakes(Material &ma)
 
 bool BKE_paint_layers_correction_remove(Material &ma, MaterialPaintLayer *effect)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (effect == nullptr) {
     return false;
   }
@@ -2254,6 +2352,9 @@ bool BKE_paint_layers_correction_remove(Material &ma, MaterialPaintLayer *effect
 
 bool BKE_paint_layers_remove(Material &ma, MaterialPaintLayer *layer)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_in_stack(ma, layer)) {
     return false;
   }
@@ -2318,6 +2419,9 @@ MaterialPaintLayer *BKE_paint_layers_mask_add(Material &ma,
                                               MaterialPaintLayer *layer,
                                               const float value)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   if (!paint_layer_in_stack(ma, layer) || BKE_paint_layers_mask_base(*layer) != nullptr) {
     return nullptr;
   }
@@ -2356,6 +2460,9 @@ MaterialPaintLayer *BKE_paint_layers_mask_add_image(Material &ma,
                                                    MaterialPaintLayer &layer,
                                                    Image &image)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   if (!paint_layer_in_stack(ma, &layer) || BKE_paint_layers_mask_base(layer) != nullptr) {
     return nullptr;
   }
@@ -2410,6 +2517,9 @@ MaterialPaintLayer *BKE_paint_layers_mask_item_add(Material &ma,
                                                    const char *name,
                                                    const float value)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   /* A correction lays over the base mask, so there has to be one; making it is the caller's call
    * (the Add policy does, white). */
   if (!paint_layer_in_stack(ma, layer) || BKE_paint_layers_mask_base(*layer) == nullptr) {
@@ -2478,6 +2588,9 @@ MaterialPaintLayer *BKE_paint_layers_mask_filter_add(Material &ma,
                                                      const eMaterialPaintLayerFilter filter,
                                                      const char *name)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   const PaintLayerKindInfo *kind = paint_layer_kind_find(MA_PAINT_LAYER_SOURCE_FILTER, filter);
   if (kind == nullptr || !paint_layer_in_stack(ma, layer) ||
       BKE_paint_layers_mask_base(*layer) == nullptr ||
@@ -2527,6 +2640,9 @@ MaterialPaintLayer *BKE_paint_layers_mask_material_add(Material &ma,
                                                        const char *name,
                                                        Material *source)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   /* The same pair check a Material row has, so the descriptions stay acyclic. */
   if (!paint_layer_in_stack(ma, layer) || BKE_paint_layers_mask_base(*layer) == nullptr ||
       source == nullptr || BKE_paint_layers_material_depends_on(*source, ma))
@@ -2553,6 +2669,9 @@ MaterialPaintLayer *BKE_paint_layers_mask_material_add(Material &ma,
 
 bool BKE_paint_layers_mask_item_remove(Material &ma, MaterialPaintLayer *item)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (item == nullptr || (item->flag & MA_PAINT_LAYER_MASK_BASE) != 0) {
     return false;
   }
@@ -2586,6 +2705,9 @@ MaterialPaintLayerIdColor *BKE_paint_layers_id_color_add(Material &ma,
                                                          MaterialPaintLayer *item,
                                                          const float color[3])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   if (!paint_layer_map_coverage_item_owned(ma, item)) {
     return nullptr;
   }
@@ -2602,6 +2724,9 @@ bool BKE_paint_layers_id_color_remove(Material &ma,
                                       MaterialPaintLayer *item,
                                       MaterialPaintLayerIdColor *color)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_map_coverage_item_owned(ma, item) || color == nullptr ||
       BLI_findindex(&item->id_colors, color) == -1)
   {
@@ -2618,6 +2743,9 @@ bool BKE_paint_layers_id_color_set_enabled(Material &ma,
                                            MaterialPaintLayerIdColor *color,
                                            const bool enabled)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_map_coverage_item_owned(ma, item) || color == nullptr ||
       BLI_findindex(&item->id_colors, color) == -1)
   {
@@ -2634,6 +2762,9 @@ bool BKE_paint_layers_id_color_set_color(Material &ma,
                                          MaterialPaintLayerIdColor *color,
                                          const float value[3])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_map_coverage_item_owned(ma, item) || color == nullptr ||
       BLI_findindex(&item->id_colors, color) == -1)
   {
@@ -2649,6 +2780,9 @@ bool BKE_paint_layers_id_color_set_tolerance(Material &ma,
                                              MaterialPaintLayerIdColor *color,
                                              const float tolerance)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_map_coverage_item_owned(ma, item) || color == nullptr ||
       BLI_findindex(&item->id_colors, color) == -1)
   {
@@ -2729,6 +2863,9 @@ bool BKE_paint_layers_mask_item_set_gradient(Material &ma,
                                              MaterialPaintLayer *item,
                                              const bool gradient)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_map_coverage_item_owned(ma, item)) {
     return false;
   }
@@ -2747,6 +2884,9 @@ bool BKE_paint_layers_mask_item_set_color_id_advanced(Material &ma,
                                                       MaterialPaintLayer *item,
                                                       const bool advanced)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_map_coverage_item_owned(ma, item) ||
       item->kind_subtype != MA_PAINT_LAYER_FILTER_COLOR_ID)
   {
@@ -2770,6 +2910,9 @@ bool BKE_paint_layers_mask_item_set_alpha_background(Material &ma,
                                                      MaterialPaintLayer *item,
                                                      const bool alpha_background)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_map_coverage_item_owned(ma, item)) {
     return false;
   }
@@ -2798,6 +2941,9 @@ float BKE_paint_layers_mask_contrast_get(const MaterialPaintLayer &item)
 
 bool BKE_paint_layers_mask_contrast_set(Material &ma, MaterialPaintLayer *item, const float contrast)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, item) || item->role != MA_PAINT_LAYER_ROLE_MASK_ITEM) {
     return false;
   }
@@ -2855,6 +3001,9 @@ bool BKE_paint_layers_kind_param_set(Material &ma,
                                      const char *name,
                                      const float value)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   const int index = paint_layer_kind_param_index(item, name);
   if (index < 0 || !paint_layer_kind_param_set(item, index, value)) {
     return false;
@@ -2925,6 +3074,9 @@ MaterialPaintLayer *BKE_paint_layers_id_color_owner(Material &ma,
 
 bool BKE_paint_layers_mask_remove(Material &ma, MaterialPaintLayer *layer)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_in_stack(ma, layer) || layer->mask_stack.first == nullptr) {
     return false;
   }
@@ -2953,6 +3105,9 @@ bool BKE_paint_layers_mask_copy(Main &bmain,
                                 const MaterialPaintLayer &source,
                                 MaterialPaintLayer &target)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (&source == &target || source.mask_stack.first == nullptr ||
       !paint_layer_in_stack(ma, &target))
   {
@@ -2997,6 +3152,9 @@ MaterialPaintLayer *BKE_paint_layers_correction_paste(Main &bmain,
                                                       const MaterialPaintLayer &source,
                                                       MaterialPaintLayer *target)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   if (!paint_layer_in_stack(ma, target) || !BKE_paint_layers_correction_can_paste(source, *target)) {
     return nullptr;
   }
@@ -3122,6 +3280,8 @@ const MaterialPaintLayer *BKE_paint_layers_source_row_find(const Material &sourc
 
 void BKE_paint_layers_active_set(Material &ma, const bUUID &marker)
 {
+  /* Not guarded: the active marker is view-only state, and Frozen allows selection and the active
+   * row to move (design section 7). */
   const bUUID old_marker = ma.active_layer_marker;
   const bool active_changed = !BLI_uuid_equal(old_marker, marker);
   ma.active_layer_marker = marker;
@@ -3200,6 +3360,9 @@ bool BKE_paint_layers_move(Material &ma,
                            MaterialPaintLayer *anchor,
                            const PaintLayerPlace place)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_in_stack(ma, layer) || anchor == layer) {
     return false;
   }
@@ -3234,6 +3397,9 @@ bool BKE_paint_layers_move(Material &ma,
 
 bool BKE_paint_layers_reorder(Material &ma, MaterialPaintLayer *layer, int index)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_in_stack(ma, layer)) {
     return false;
   }
@@ -3265,6 +3431,9 @@ bool BKE_paint_layers_reorder(Material &ma, MaterialPaintLayer *layer, int index
 
 MaterialPaintLayer *BKE_paint_layers_group(Material &ma, const Span<MaterialPaintLayer *> layers)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   if (layers.is_empty()) {
     return nullptr;
   }
@@ -3320,6 +3489,9 @@ MaterialPaintLayer *BKE_paint_layers_group(Material &ma, const Span<MaterialPain
 
 bool BKE_paint_layers_ungroup(Material &ma, MaterialPaintLayer *folder)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (folder == nullptr) {
     return false;
   }
@@ -3372,6 +3544,9 @@ bool BKE_paint_layers_channel_set_value(Material &ma,
                                         const eMaterialPaintChannel channel,
                                         const float value[4])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   MaterialPaintLayerChannel *record = paint_layer_channel_in_stack(ma, layer, channel);
   if (record == nullptr) {
     return false;
@@ -3418,6 +3593,9 @@ bool BKE_paint_layers_channel_set_image(Material &ma,
                                         const eMaterialPaintChannel channel,
                                         Image *image)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   MaterialPaintLayerChannel *record = paint_layer_channel_in_stack(ma, layer, channel);
   if (record == nullptr) {
     return false;
@@ -3452,6 +3630,9 @@ bool BKE_paint_layers_effect_image_set(Material &ma,
                                        MaterialPaintLayer *layer,
                                        Image *image)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* The same ownership check a channel record's assignment starts with: a foreign row and a row
    * outside the stack are refused alike, so a stale RNA pointer cannot write past the material. */
   if (!paint_layer_owned(ma, layer)) {
@@ -3512,6 +3693,9 @@ bool BKE_paint_layers_kind_tree_set(Material &ma,
                                     MaterialPaintLayer *layer,
                                     bNodeTree *tree)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -3560,6 +3744,9 @@ MaterialPaintLayerChannel *BKE_paint_layers_channel_add(Material &ma,
                                                         MaterialPaintLayer *layer,
                                                         const eMaterialPaintChannel channel)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return nullptr;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return nullptr;
   }
@@ -3652,6 +3839,9 @@ bool BKE_paint_layers_channel_remove(Material &ma,
                                      MaterialPaintLayer *layer,
                                      const eMaterialPaintChannel channel)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   MaterialPaintLayerChannel *record = paint_layer_channel_in_stack(ma, layer, channel);
   if (record == nullptr) {
     return false;
@@ -3682,6 +3872,9 @@ bool BKE_paint_layers_channel_set_enabled(Material &ma,
                                           const eMaterialPaintChannel channel,
                                           const bool enabled)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   MaterialPaintLayerChannel *record = paint_layer_channel_in_stack(ma, layer, channel);
   if (record == nullptr) {
     return false;
@@ -3697,6 +3890,9 @@ bool BKE_paint_layers_channel_set_invert(Material &ma,
                                          const eMaterialPaintChannel channel,
                                          const bool invert)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   MaterialPaintLayerChannel *record = paint_layer_channel_in_stack(ma, layer, channel);
   if (record == nullptr) {
     return false;
@@ -3720,6 +3916,9 @@ bool BKE_paint_layers_channel_set_invert(Material &ma,
 
 bool BKE_paint_layers_normal_set_directx(Material &ma, MaterialPaintLayer *layer, const bool directx)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   MaterialPaintLayerChannel *record = paint_layer_channel_in_stack(
       ma, layer, PAINT_MATERIAL_CHANNEL_NORMAL);
   if (record == nullptr) {
@@ -3775,6 +3974,9 @@ bool BKE_paint_layers_channel_set_map_encoding(Material &ma,
                                                const eMaterialPaintChannel channel,
                                                const eMaterialPaintLayerMapEncoding encoding)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   MaterialPaintLayerChannel *record = paint_layer_channel_in_stack(ma, layer, channel);
   if (record == nullptr) {
     return false;
@@ -3824,6 +4026,9 @@ bool BKE_paint_layers_channel_opacity_set(Material &ma,
                                           const int channel,
                                           const float opacity)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (channel < 0 || channel >= PAINT_MATERIAL_CHANNEL_NUM || !paint_layer_owned(ma, &layer)) {
     return false;
   }
@@ -3850,6 +4055,9 @@ bool BKE_paint_layers_channel_blend_set(Material &ma,
                                         const int channel,
                                         const int blend)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (channel < 0 || channel >= PAINT_MATERIAL_CHANNEL_NUM || !paint_layer_owned(ma, &layer)) {
     return false;
   }
@@ -3931,6 +4139,9 @@ bool BKE_paint_layers_channel_height_scale_set(Material &ma,
                                                const int channel,
                                                const float scale)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* The scale is the Height channel's own: everywhere else the request names a channel the field
    * was never meant for. */
   if (channel != PAINT_MATERIAL_CHANNEL_HEIGHT || !paint_layer_owned(ma, &layer)) {
@@ -3984,6 +4195,9 @@ bool BKE_paint_layers_channel_height_blend_set(Material &ma,
                                                const int channel,
                                                const int height_blend)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (channel != PAINT_MATERIAL_CHANNEL_HEIGHT || !paint_layer_owned(ma, &layer)) {
     return false;
   }
@@ -4012,6 +4226,9 @@ bool BKE_paint_layers_channel_height_write_set(Material &ma,
                                                MaterialPaintLayer &layer,
                                                const bool write)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, &layer)) {
     return false;
   }
@@ -4030,6 +4247,9 @@ bool BKE_paint_layers_channel_height_write_set(Material &ma,
 
 bool BKE_paint_layers_set_opacity(Material &ma, MaterialPaintLayer *layer, const float opacity)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4052,6 +4272,9 @@ bool BKE_paint_layers_set_opacity(Material &ma, MaterialPaintLayer *layer, const
 
 bool BKE_paint_layers_set_enabled(Material &ma, MaterialPaintLayer *layer, const bool enabled)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4071,6 +4294,9 @@ bool BKE_paint_layers_set_enabled(Material &ma, MaterialPaintLayer *layer, const
 
 bool BKE_paint_layers_set_color_tag(Material &ma, MaterialPaintLayer *layer, const int color_tag)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* A display tag, but stored on the row and copied with it: a pointer outside the description is
    * refused like every other setter. */
   if (!paint_layer_owned(ma, layer)) {
@@ -4283,6 +4509,9 @@ bool BKE_paint_layers_mapping_set_enabled(Material &ma,
                                           MaterialPaintLayer *layer,
                                           const bool enabled)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) ||
       (enabled && !BKE_paint_layers_mapping_available(ma, *layer)))
   {
@@ -4301,6 +4530,9 @@ bool BKE_paint_layers_mapping_set_offset(Material &ma,
                                          MaterialPaintLayer *layer,
                                          const float offset[2])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4314,6 +4546,9 @@ bool BKE_paint_layers_mapping_set_scale(Material &ma,
                                         MaterialPaintLayer *layer,
                                         const float scale[2])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4353,6 +4588,9 @@ bool BKE_paint_layers_mapping_set_values(Material &ma,
                                          const float scale[2],
                                          const float rotation)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4387,6 +4625,9 @@ bool BKE_paint_layers_mapping_set_scale_lock(Material &ma,
                                              MaterialPaintLayer *layer,
                                              const bool locked)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4407,6 +4648,9 @@ bool BKE_paint_layers_mapping_set_rotation(Material &ma,
                                            MaterialPaintLayer *layer,
                                            const float rotation)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4418,6 +4662,9 @@ bool BKE_paint_layers_mapping_set_rotation(Material &ma,
 
 bool BKE_paint_layers_mapping_reset_raw_uv(Material &ma, MaterialPaintLayer *layer)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4518,6 +4765,9 @@ bool BKE_paint_layers_mapping_set_scale_holding_tile(Material &ma,
                                                      MaterialPaintLayer *layer,
                                                      const float scale[2])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   return mapping_edit_holding_tile(ma, layer, [&] {
     return BKE_paint_layers_mapping_set_scale(ma, layer, scale);
   });
@@ -4527,6 +4777,9 @@ bool BKE_paint_layers_mapping_set_rotation_holding_tile(Material &ma,
                                                         MaterialPaintLayer *layer,
                                                         const float rotation)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   return mapping_edit_holding_tile(ma, layer, [&] {
     return BKE_paint_layers_mapping_set_rotation(ma, layer, rotation);
   });
@@ -4566,6 +4819,9 @@ bool BKE_paint_layers_set_transform_pivot(Material &ma,
                                           MaterialPaintLayer *layer,
                                           const float pivot[2])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || pivot == nullptr || !isfinite(pivot[0]) ||
       !isfinite(pivot[1]) || !paint_layer_kind_transforms_input(*layer) ||
       layer->kind_subtype != MA_PAINT_LAYER_FILTER_TRANSFORM)
@@ -4589,6 +4845,9 @@ bool BKE_paint_layers_mapping_set_scale_lock_holding_tile(Material &ma,
                                                           MaterialPaintLayer *layer,
                                                           const bool locked)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   return mapping_edit_holding_tile(ma, layer, [&] {
     return BKE_paint_layers_mapping_set_scale_lock(ma, layer, locked);
   });
@@ -4611,6 +4870,9 @@ int16_t BKE_paint_layers_mapping_wrap_get(const MaterialPaintLayer &layer)
 
 bool BKE_paint_layers_mapping_set_wrap(Material &ma, MaterialPaintLayer *layer, const int16_t wrap)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4708,6 +4970,9 @@ bool BKE_paint_layers_mapping_mirror_available(const Material &ma, const Materia
 
 bool BKE_paint_layers_mapping_set_mirror(Material &ma, MaterialPaintLayer *layer, int16_t axes)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4735,6 +5000,9 @@ bool BKE_paint_layers_mapping_set_mirror(Material &ma, MaterialPaintLayer *layer
 
 bool BKE_paint_layers_mapping_set_mirror_axes(Material &ma, MaterialPaintLayer *layer, int16_t axes)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4764,6 +5032,9 @@ bool BKE_paint_layers_mapping_set_mirror_enabled(Material &ma,
                                                  MaterialPaintLayer *layer,
                                                  const bool enabled)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -4792,6 +5063,9 @@ bool BKE_paint_layers_mapping_set_mirror_center(Material &ma,
                                                 MaterialPaintLayer *layer,
                                                 const float center[2])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer) || center == nullptr) {
     return false;
   }
@@ -4820,6 +5094,9 @@ bool BKE_paint_layers_mapping_set_mirror_center(Material &ma,
 
 bool BKE_paint_layers_rename(Material &ma, MaterialPaintLayer *layer, const char *name)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_in_stack_or_effect(ma, layer)) {
     return false;
   }
@@ -4859,6 +5136,9 @@ bool BKE_paint_layers_set_blend(Material &ma,
                                 MaterialPaintLayer *layer,
                                 const eMaterialPaintLayerBlend blend)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_in_stack_or_effect(ma, layer)) {
     return false;
   }
@@ -4941,6 +5221,9 @@ bool BKE_paint_layers_set_source(Material &ma,
                                  MaterialPaintLayer *layer,
                                  const eMaterialPaintLayerSource source)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_in_stack(ma, layer)) {
     return false;
   }
@@ -5026,6 +5309,9 @@ bool BKE_paint_layers_fill_source_set(Material &ma,
                                       MaterialPaintLayer *layer,
                                       const bool use_material)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_in_stack(ma, layer) || BKE_paint_layers_is_folder(*layer)) {
     return false;
   }
@@ -5074,6 +5360,9 @@ bool BKE_paint_layers_source_set(Material &ma,
                                  MaterialPaintLayer *layer,
                                  const eMaterialPaintLayerSource source)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (layer == nullptr) {
     return false;
   }
@@ -5099,6 +5388,9 @@ bool BKE_paint_layers_mesh_map_type_set(Material &ma,
                                         MaterialPaintLayer *layer,
                                         const int8_t type)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (layer == nullptr || !paint_layer_owned(ma, layer) ||
       layer->source != MA_PAINT_LAYER_SOURCE_MESH_MAP || type < 0 || type >= MA_MESH_MAP_TYPE_NUM)
   {
@@ -5211,6 +5503,9 @@ int BKE_paint_layers_mask_source_channel_get(const MaterialPaintLayer &item)
 
 bool BKE_paint_layers_mask_source_channel_set(Material &ma, MaterialPaintLayer *item, const int channel)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (item == nullptr || !paint_layer_owned(ma, item) ||
       item->role != MA_PAINT_LAYER_ROLE_MASK_ITEM ||
       item->source != MA_PAINT_LAYER_SOURCE_MATERIAL ||
@@ -5230,6 +5525,9 @@ bool BKE_paint_layers_mask_source_channel_set(Material &ma, MaterialPaintLayer *
 
 bool BKE_paint_layers_set_material(Material &ma, MaterialPaintLayer *layer, Material *source)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* A row of the stack, a content correction or a mask correction. */
   if (layer == nullptr || !paint_layer_in_stack_or_effect(ma, layer) ||
       layer->source != MA_PAINT_LAYER_SOURCE_MATERIAL)
@@ -5259,6 +5557,9 @@ bool BKE_paint_layers_set_material(Material &ma, MaterialPaintLayer *layer, Mate
 
 bool BKE_paint_layers_material_clear(Material &ma, MaterialPaintLayer *layer)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* A row of the stack, a content correction or a mask correction: the slot the ID browser
    * assigns exists on each of them. */
   if (layer == nullptr || !paint_layer_in_stack_or_effect(ma, layer) ||
@@ -5362,6 +5663,9 @@ bool BKE_paint_layers_base_color_active(const MaterialPaintLayer &layer)
 
 bool BKE_paint_layers_set_fill_color(Material &ma, MaterialPaintLayer *layer, const float color[4])
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   /* A Fill correction hangs on a row rather than being one, and its colour lives in the same
    * record. */
   if (!paint_layer_in_stack_or_effect(ma, layer)) {
@@ -5600,6 +5904,9 @@ bool BKE_paint_layers_is_locked(const MaterialPaintLayer &layer)
 
 bool BKE_paint_layers_set_locked(Material &ma, MaterialPaintLayer *layer, const bool locked)
 {
+  if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
   if (!paint_layer_owned(ma, layer)) {
     return false;
   }
@@ -5882,6 +6189,21 @@ void BKE_paint_layers_internal_images_collect(const Main &bmain, Set<const Image
   for (const Image *image : bake_caches) {
     r_images.add(image);
   }
+  /* A frozen snapshot's channel images are not held in a row slot, so the two walks above cannot
+   * see them. They are the only copy of the frozen output -- unlike a bake cache, nothing rebuilds
+   * them on load -- so the file has to own their pixels. */
+  for (const Material &ma : bmain.materials) {
+    if (!BKE_paint_layers_is_layered(ma)) {
+      continue;
+    }
+    Vector<Image *> frozen_images;
+    BKE_paint_layers_frozen_images_collect(ma, frozen_images);
+    for (const Image *image : frozen_images) {
+      if (ID_IS_EDITABLE(&image->id)) {
+        r_images.add(image);
+      }
+    }
+  }
 }
 
 int BKE_paint_layers_pack_maps(const Main &bmain, const bool for_autosave, ReportList *reports)
@@ -5889,16 +6211,56 @@ int BKE_paint_layers_pack_maps(const Main &bmain, const bool for_autosave, Repor
   Vector<Image *> images;
   BKE_paint_layers_maps_collect(bmain, images);
 
+  /* Frozen channel images are owned by the snapshot rather than by a row slot, so the map walk
+   * cannot reach them. They have no rebuild-on-load path: if they are not packed, the file opens
+   * frozen and samples empty maps. Remember which of the collected images are frozen so the pack
+   * below can embed one even when it is generated and has never been painted. */
+  Set<Image *> frozen_images;
+  for (const Material &ma : bmain.materials) {
+    if (!BKE_paint_layers_is_layered(ma)) {
+      continue;
+    }
+    Vector<Image *> snapshot_images;
+    BKE_paint_layers_frozen_images_collect(ma, snapshot_images);
+    for (Image *image : snapshot_images) {
+      frozen_images.add(image);
+      if (!images.contains(image)) {
+        images.append(image);
+      }
+    }
+  }
+
   int packed_num = 0;
+  /* One save can walk through both collectors: a frozen image must not be packed twice. */
+  Set<Image *> seen;
   for (Image *image : images) {
+    if (!seen.add(image)) {
+      continue;
+    }
     if (!ID_IS_EDITABLE(&image->id)) {
       continue;
     }
     const bool generated = image->source == IMA_SRC_GENERATED;
+    const bool frozen = frozen_images.contains(image);
     if (for_autosave) {
-      /* The image editor's own flush already wrote the modified ones; what is left is a generated
-       * map nothing has touched since it was made, which the file would still reopen empty. */
-      if (!generated || image->autosave_packedfiles.first != nullptr) {
+      if (frozen) {
+        /* The autosave flush already wrote a frozen image that is embedded and unchanged; what is
+         * left is one that has never been written into an autosave, or one changed since. */
+        if (image->autosave_packedfiles.first != nullptr && !BKE_image_is_dirty(image)) {
+          continue;
+        }
+      }
+      else if (!generated || image->autosave_packedfiles.first != nullptr) {
+        /* The image editor's own flush already wrote the modified ones; what is left is a generated
+         * map nothing has touched since it was made, which the file would still reopen empty. */
+        continue;
+      }
+    }
+    else if (frozen) {
+      /* The snapshot is authoritative and has no other copy, so embed it even when it is not dirty.
+       * Skip it once its pixels are already in the file unchanged, so repeated saves do not encode
+       * the same megabytes again. */
+      if (BKE_image_has_packedfile(image) && !BKE_image_is_dirty(image)) {
         continue;
       }
     }

@@ -145,12 +145,14 @@ static CompositeBlend layer_channel_blend(const MaterialPaintLayer &layer, const
 static bool composite_channel_linear(const Span<PaintMaterialCompositeImageLayer> image_layers,
                                      const int channel,
                                      const PaintMaterialCompositeLinearTarget &target,
-                                     const rcti *region)
+                                     const rcti *region,
+                                     const int eval_width = 0,
+                                     const int eval_height = 0)
 {
   float bottom_color[4];
   BKE_paint_layers_channel_bottom_color(eMaterialPaintChannel(channel), bottom_color);
   return BKE_paint_material_composite_eval_images_linear(
-      image_layers, target, region, nullptr, bottom_color);
+      image_layers, target, region, nullptr, bottom_color, eval_width, eval_height);
 }
 
 /**
@@ -2918,13 +2920,16 @@ bool composite_image_layer_build(const Material &ma,
      * row slices them too. */
     reader_live = true;
   }
-  if (!reader_live && !ignore_own_bake && paint_layer_row_substituted(ma, layer)) {
-    Image *baked_color = nullptr;
-    if (!paint_layer_row_baked_channel(ma, layer, channel, &baked_color)) {
-      return false;
-    }
+  /* A substituted row reads its content bake. A channel the bake did not produce a map for (a
+   * partial or interrupted bake) must not make the row disappear: the generator/fill is what the
+   * bake is a cache of, and the CPU composite can evaluate it live. Only a channel that really has
+   * its baked map takes the substitution; the rest fall through to the live description below. */
+  Image *substituted_color = nullptr;
+  if (!reader_live && !ignore_own_bake && paint_layer_row_substituted(ma, layer) &&
+      paint_layer_row_baked_channel(ma, layer, channel, &substituted_color))
+  {
     const MaterialPaintLayerChannel *record = paint_layer_channel_find(layer, channel);
-    out.color_image = baked_color;
+    out.color_image = substituted_color;
     out.color_iuser = nullptr;
     out.mask_image = layer.bake->coverage;
     out.mask_iuser = nullptr;
@@ -3200,23 +3205,44 @@ bool BKE_paint_layers_composite_image_layers(
   return !r_layers.is_empty();
 }
 
-bool BKE_paint_layers_composite_channel(const Material &ma,
-                                        const int channel,
-                                        ImBuf &r_dst,
-                                        const rcti *region,
-                                        const int tile_number,
-                                        PaintLayerSurfaceRef painted_object)
+bool BKE_paint_layers_composite_channel(
+    const Material &ma,
+    const int channel,
+    ImBuf &r_dst,
+    const rcti *region,
+    const int tile_number,
+    PaintLayerSurfaceRef painted_object,
+    const int eval_width,
+    const int eval_height,
+    std::shared_ptr<const PaintMaterialCompositeSurface> surface)
 {
   Vector<PaintMaterialCompositeImageLayer> image_layers;
   if (!BKE_paint_layers_composite_image_layers(
-          ma, channel, image_layers, false, nullptr, nullptr, tile_number, painted_object))
+          ma, channel, image_layers, false, surface, nullptr, tile_number, painted_object))
   {
     return false;
   }
   int width = 0;
   int height = 0;
-  if (!BKE_paint_material_composite_stack_dimensions(image_layers, width, height) || width <= 0 ||
-      height <= 0 || r_dst.byte_buffer.data == nullptr || r_dst.x != width || r_dst.y != height ||
+  const bool stack_has_dimensions = BKE_paint_material_composite_stack_dimensions(
+                                        image_layers, width, height) &&
+                                    width > 0 && height > 0;
+  if (!stack_has_dimensions) {
+    if (eval_width > 0 && eval_height > 0) {
+      /* A stack with no map-backed layer (a constant-only channel) has no dimensions to describe;
+       * the caller's canvas is then the resolution the destination was made at. */
+      width = eval_width;
+      height = eval_height;
+    }
+    else {
+      return false;
+    }
+  }
+  /* The stack's own dimensions win whenever it has any; otherwise the grid the caller named is
+   * what #composite_channel_linear evaluates at. */
+  const int grid_width = stack_has_dimensions ? 0 : eval_width;
+  const int grid_height = stack_has_dimensions ? 0 : eval_height;
+  if (r_dst.byte_buffer.data == nullptr || r_dst.x != width || r_dst.y != height ||
       !ELEM(r_dst.channels, 0, 4))
   {
     return false;
@@ -3234,7 +3260,9 @@ bool BKE_paint_layers_composite_channel(const Material &ma,
   if (!composite_channel_linear(image_layers,
                                 channel,
                                 PaintMaterialCompositeLinearTarget::packed(linear, area),
-                                region))
+                                region,
+                                grid_width,
+                                grid_height))
   {
     return false;
   }
@@ -3263,22 +3291,43 @@ bool BKE_paint_layers_composite_image(const Material &ma,
                                       const rcti *region,
                                       ReportList *reports,
                                       const int tile_number,
-                                      PaintLayerSurfaceRef painted_object)
+                                      PaintLayerSurfaceRef painted_object,
+                                      const int source_tile_number,
+                                      const int eval_width,
+                                      const int eval_height,
+                                      std::shared_ptr<const PaintMaterialCompositeSurface> surface)
 {
+  /* The destination block and the source tile can differ: a per-object frozen snapshot writes an
+   * object's UV tile into its own block tile, and reading the block tile of the source maps would
+   * sample the wrong pixels for every object after the first. */
+  const int source_tile = source_tile_number >= 0 ? source_tile_number : tile_number;
   Vector<PaintMaterialCompositeImageLayer> image_layers;
   if (!BKE_paint_layers_composite_image_layers(
-          ma, channel, image_layers, false, nullptr, nullptr, tile_number, painted_object))
+          ma, channel, image_layers, false, surface, nullptr, source_tile, painted_object))
   {
     BKE_reportf(reports, RPT_ERROR, "Channel %d is not a compositable layer stack", channel);
     return false;
   }
   int width = 0, height = 0;
-  if (!BKE_paint_material_composite_stack_dimensions(image_layers, width, height) || width <= 0 ||
-      height <= 0)
-  {
-    BKE_report(reports, RPT_ERROR, "The layer stack has no dimensions to composite into");
-    return false;
+  const bool stack_has_dimensions = BKE_paint_material_composite_stack_dimensions(
+                                        image_layers, width, height) &&
+                                    width > 0 && height > 0;
+  if (!stack_has_dimensions) {
+    if (eval_width > 0 && eval_height > 0) {
+      /* A channel whose rows carry no map (a Fill/constant layer) describes no dimensions of its
+       * own; the caller that already sized its destination passes that resolution here. */
+      width = eval_width;
+      height = eval_height;
+    }
+    else {
+      BKE_report(reports, RPT_ERROR, "The layer stack has no dimensions to composite into");
+      return false;
+    }
   }
+  /* The stack's dimensions win over the caller's grid; the grid is only the fallback for a stack
+   * that describes none. */
+  const int grid_width = stack_has_dimensions ? 0 : eval_width;
+  const int grid_height = stack_has_dimensions ? 0 : eval_height;
 
   ImageUser iuser;
   BKE_imageuser_default(&iuser);
@@ -3322,7 +3371,9 @@ bool BKE_paint_layers_composite_image(const Material &ma,
           image_layers,
           channel,
           PaintMaterialCompositeLinearTarget::in_frame(storage, width, area),
-          region);
+          region,
+          grid_width,
+          grid_height);
       if (ok) {
         for (int y = area.ymin; y < area.ymax; y++) {
           float *row = dst_pixels + (int64_t(y) * width + area.xmin) * 4;
@@ -3337,7 +3388,17 @@ bool BKE_paint_layers_composite_image(const Material &ma,
     }
   }
   else {
-    ok = BKE_paint_layers_composite_channel(ma, channel, *ibuf, region, tile_number);
+    /* The byte path rebuilds the stack here; it has to carry the surface too, or an Object or
+     * Generated generator would silently fall back to the texel's UV. */
+    ok = BKE_paint_layers_composite_channel(ma,
+                                            channel,
+                                            *ibuf,
+                                            region,
+                                            source_tile,
+                                            painted_object,
+                                            grid_width,
+                                            grid_height,
+                                            surface);
   }
   if (ok) {
     /* The write bypasses the paint path, so nothing else tells the display buffer or the GPU copy

@@ -24,8 +24,10 @@
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_material.hh"
+#include "BKE_object.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
+#include "BKE_paint_layers_curve_patch_object.hh"
 #include "BKE_paint_layers_edit.hh"
 #include "BKE_paint_layers_generate.hh"
 #include "BKE_paint_vector.hh"
@@ -52,6 +54,7 @@
 #include "DNA_curves_types.h"
 #include "DNA_image_types.h"
 #include "DNA_material_types.h"
+#include "DNA_object_enums.h"
 #include "DNA_scene_types.h"
 #include "DNA_texture_types.h"
 
@@ -360,6 +363,37 @@ TEST_F(PaintLayersCurvePatch, AddCreatesOwnedPayload)
   ASSERT_TRUE(BKE_paint_layers_correction_remove(*ma, effect));
   EXPECT_EQ(payload_vectors->id.us, 0);
   EXPECT_EQ(payload_brush->id.us, 0);
+}
+
+TEST_F(PaintLayersCurvePatch, ObjectSetIsRefusedWhileFrozen)
+{
+  Material *ma = BKE_material_add(bmain, "CPFrozenMat");
+  MaterialPaintLayer *layer = add_layer(*ma);
+  ASSERT_NE(layer, nullptr);
+  MaterialPaintLayer *effect = add_effect(*ma, *layer);
+  ASSERT_NE(effect, nullptr);
+  ASSERT_NE(effect->curve_patch, nullptr);
+  PaintVector &vectors = *effect->curve_patch->vectors;
+  PaintVectorItem &item = BKE_paint_vector_item_add(vectors);
+  item.type = PAINT_VECTOR_ITEM_CURVE_PATCH;
+
+  Object *object = BKE_object_add_only_object(bmain, OB_CURVES, "CPFrozenCurves");
+  Curves *curves = BKE_curves_add(bmain, "CPFrozenCurves");
+  object->data = &curves->id;
+  id_us_plus(&curves->id);
+
+  ma->paint_layers_flag |= MA_PAINT_LAYERS_FROZEN;
+  /* The precondition does not check the material; only the setter applies the edit lock. */
+  EXPECT_EQ(BKE_paint_layers_curve_patch_item_object_validate(*bmain, vectors, 0, object, 0),
+            CurvePatchObjectSetResult::Ok);
+  EXPECT_EQ(BKE_paint_layers_curve_patch_item_object_set(*bmain, vectors, 0, object, 0),
+            CurvePatchObjectSetResult::NotEditable);
+  EXPECT_EQ(item.curve_object, nullptr) << "a refused set leaves the curve unchanged";
+
+  ma->paint_layers_flag &= ~MA_PAINT_LAYERS_FROZEN;
+  EXPECT_EQ(BKE_paint_layers_curve_patch_item_object_set(*bmain, vectors, 0, object, 0),
+            CurvePatchObjectSetResult::Ok);
+  EXPECT_EQ(item.curve_object, object);
 }
 
 TEST_F(PaintLayersCurvePatch, AddMaskCorrectionCreatesOneBaseColorMap)

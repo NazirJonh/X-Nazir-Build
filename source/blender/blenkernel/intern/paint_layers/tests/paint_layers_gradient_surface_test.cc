@@ -5,6 +5,7 @@
 #include "testing/testing.h"
 
 #include "BLI_index_range.hh"
+#include "BLI_math_matrix.hh"
 #include "BLI_math_vector.h"
 #include "BLI_math_vector_types.hh"
 
@@ -13,6 +14,7 @@
 #include "BKE_lib_id.hh"
 #include "BKE_mesh.hh"
 #include "BKE_object.hh"
+#include "BKE_object_types.hh"
 #include "BKE_paint_layers_composite.hh"
 #include "BKE_paint_layers_gradient.hh"
 #include "BKE_paint_layers_gradient_surface.hh"
@@ -164,6 +166,126 @@ TEST_F(PaintLayersGradientSurface, rasterizes_positions_and_marks_island_texels)
   /* The UV island stops at 0.5 on both axes; the rest of the square is invalid. */
   EXPECT_FALSE(surface->sample(float2(0.75f, 0.75f), position));
   EXPECT_FALSE(surface->sample(float2(-0.1f, 0.25f), position));
+}
+
+/**
+ * The surface carries a world-space normal per texel: the quad lies in the XY plane with its normal
+ * along +Z, and a -90° rotation about X (Blender's right-handed Euler) turns that into +Y for every
+ * valid texel.
+ */
+TEST_F(PaintLayersGradientSurface, normals_are_rasterized_in_world_space)
+{
+  object->runtime->object_to_world = math::from_rotation<float4x4>(
+      math::EulerXYZ(-float(M_PI_2), 0.0f, 0.0f));
+
+  auto surface = BKE_paint_layers_gradient_surface_get(*object, *mesh, "UVMap", 256);
+  ASSERT_NE(surface, nullptr);
+  ASSERT_EQ(surface->normals.size(), surface->positions.size());
+
+  int64_t index;
+  ASSERT_TRUE(surface->texel_index(float2(0.25f, 0.25f), index));
+  EXPECT_NEAR(surface->normals[index].x, 0.0f, 1e-4f);
+  EXPECT_NEAR(surface->normals[index].y, 1.0f, 1e-4f);
+  EXPECT_NEAR(surface->normals[index].z, 0.0f, 1e-4f);
+
+  /* An invalid texel keeps the zero the position grid has. */
+  EXPECT_FALSE(surface->texel_index(float2(0.75f, 0.75f), index));
+  EXPECT_EQ(surface->normals[int64_t(192) * 256 + 192], float3(0.0f));
+}
+
+/** Without a rotation the same quad's normals are the +Z the mesh has in object space. */
+TEST_F(PaintLayersGradientSurface, normals_of_an_unrotated_quad_point_up)
+{
+  auto surface = BKE_paint_layers_gradient_surface_get(*object, *mesh, "UVMap", 256);
+  ASSERT_NE(surface, nullptr);
+  ASSERT_EQ(surface->normals.size(), surface->positions.size());
+
+  int64_t index;
+  ASSERT_TRUE(surface->texel_index(float2(0.25f, 0.25f), index));
+  EXPECT_NEAR(surface->normals[index].x, 0.0f, 1e-4f);
+  EXPECT_NEAR(surface->normals[index].y, 0.0f, 1e-4f);
+  EXPECT_NEAR(surface->normals[index].z, 1.0f, 1e-4f);
+}
+
+/**
+ * The surface carries a world-space tangent frame per texel. The fixture's UV u runs along +X and
+ * v along +Y, so the object-space tangent is +X and the bitangent sign +1. A +90° rotation about Z
+ * turns +X into world +Y (the normal stays +Z), which an implementation that never applies the
+ * transform cannot fake. The sign is the UV orientation, not the normal, so it stays +1.
+ */
+TEST_F(PaintLayersGradientSurface, tangents_follow_a_rotation_about_z)
+{
+  object->runtime->object_to_world = math::from_rotation<float4x4>(
+      math::EulerXYZ(0.0f, 0.0f, float(M_PI_2)));
+
+  auto surface = BKE_paint_layers_gradient_surface_get(*object, *mesh, "UVMap", 256);
+  ASSERT_NE(surface, nullptr);
+  ASSERT_EQ(surface->tangents.size(), surface->positions.size());
+
+  int64_t index;
+  ASSERT_TRUE(surface->texel_index(float2(0.25f, 0.25f), index));
+  EXPECT_NEAR(surface->tangents[index].x, 0.0f, 1e-4f);
+  EXPECT_NEAR(surface->tangents[index].y, 1.0f, 1e-4f);
+  EXPECT_NEAR(surface->tangents[index].z, 0.0f, 1e-4f);
+  EXPECT_FLOAT_EQ(surface->tangents[index].w, 1.0f);
+
+  /* An invalid texel carries no tangent, with a finite +1 sign. */
+  EXPECT_FALSE(surface->texel_index(float2(0.75f, 0.75f), index));
+  EXPECT_EQ(surface->tangents[int64_t(192) * 256 + 192].xyz(), float3(0.0f));
+  EXPECT_FLOAT_EQ(surface->tangents[int64_t(192) * 256 + 192].w, 1.0f);
+
+  /* A padding pass copies the frame out of the island like it copies the normal. */
+  auto padded = BKE_paint_layers_gradient_surface_build(*object, *mesh, "UVMap", 256, 4, false);
+  ASSERT_NE(padded, nullptr);
+  ASSERT_EQ(padded->tangents.size(), padded->positions.size());
+  ASSERT_TRUE(padded->texel_index(float2(130.5f / 256.0f, 64.5f / 256.0f), index));
+  EXPECT_NEAR(padded->tangents[index].y, 1.0f, 1e-4f);
+  EXPECT_FLOAT_EQ(padded->tangents[index].w, 1.0f);
+}
+
+/**
+ * The tangent is transformed by the same inverse-linear matrix EEVEE's `attr_load_tangent` uses
+ * (`transpose(invert(linear))` in column terms), then renormalized. With a 45° rotation about Z
+ * followed by a X scale of 2, the object tangent +X lands on
+ * `normalize(S^-1 * R45 * X) = normalize((0.5 * 0.7071, 0.7071, 0)) ≈ (0.4472, 0.8944, 0)`.
+ * A plain linear transform would have given ≈ (0.8944, 0.4472, 0), so the two spellings differ.
+ */
+TEST_F(PaintLayersGradientSurface, tangents_follow_a_non_uniform_scale)
+{
+  object->runtime->object_to_world = math::from_scale<float4x4>(float3(2.0f, 1.0f, 1.0f)) *
+                                     math::from_rotation<float4x4>(
+                                         math::EulerXYZ(0.0f, 0.0f, float(M_PI_4)));
+
+  auto surface = BKE_paint_layers_gradient_surface_get(*object, *mesh, "UVMap", 256);
+  ASSERT_NE(surface, nullptr);
+  ASSERT_EQ(surface->tangents.size(), surface->positions.size());
+
+  int64_t index;
+  ASSERT_TRUE(surface->texel_index(float2(0.25f, 0.25f), index));
+  EXPECT_NEAR(surface->tangents[index].x, 0.4472f, 1e-3f);
+  EXPECT_NEAR(surface->tangents[index].y, 0.8944f, 1e-3f);
+  EXPECT_NEAR(surface->tangents[index].z, 0.0f, 1e-4f);
+  EXPECT_FLOAT_EQ(surface->tangents[index].w, 1.0f);
+}
+
+/**
+ * A negative-determinant object transform mirrors the surface: the tangent turns to world -X and
+ * the bitangent sign flips to -1, matching EEVEE's OBJECT_NEGATIVE_SCALE handedness flip.
+ */
+TEST_F(PaintLayersGradientSurface, tangents_flip_the_bitangent_sign_under_a_negative_scale)
+{
+  object->runtime->object_to_world = math::from_scale<float4x4>(float3(-1.0f, 1.0f, 1.0f));
+
+  auto surface = BKE_paint_layers_gradient_surface_get(*object, *mesh, "UVMap", 256);
+  ASSERT_NE(surface, nullptr);
+  ASSERT_EQ(surface->tangents.size(), surface->positions.size());
+
+  int64_t index;
+  ASSERT_TRUE(surface->texel_index(float2(0.25f, 0.25f), index));
+  EXPECT_NEAR(surface->tangents[index].x, -1.0f, 1e-4f);
+  EXPECT_NEAR(surface->tangents[index].y, 0.0f, 1e-4f);
+  EXPECT_NEAR(surface->tangents[index].z, 0.0f, 1e-4f);
+  EXPECT_FLOAT_EQ(surface->tangents[index].w, -1.0f);
 }
 
 TEST_F(PaintLayersGradientSurface, generated_bbox_comes_from_texture_space)
@@ -498,6 +620,11 @@ TEST_F(PaintLayersGradientSurface, the_padding_of_a_bake_surface_is_part_of_the_
     marked += valid != 0 ? 1 : 0;
   }
   EXPECT_EQ(padded->valid_texel_count, marked);
+
+  /* A padded texel carries the normal of the island edge it was grown from, not a zero. */
+  int64_t index;
+  ASSERT_TRUE(padded->texel_index(float2(130.5f / 256.0f, 64.5f / 256.0f), index));
+  EXPECT_NEAR(padded->normals[index].z, 1.0f, 1e-4f);
 }
 
 /** A surface with no UV island has a counted zero: the preview must not rescan it. */

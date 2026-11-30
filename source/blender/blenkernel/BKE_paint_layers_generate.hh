@@ -14,6 +14,7 @@ namespace blender {
 struct Main;
 struct Material;
 struct MaterialPaintLayer;
+struct MaterialPaintLayerFrozen;
 struct bNode;
 struct bNodeTree;
 
@@ -102,6 +103,34 @@ struct PaintLayersBuildContext {
 void BKE_paint_layers_tree_build(const Material &ma,
                              bNodeTree &tree,
                              const PaintLayersBuildContext &ctx = {});
+
+/**
+ * Build the frozen stack's root tree from \a frozen, in \a bmain: a new shader node tree whose
+ * interface is the live generated tree's own (the same `Result <channel>` outputs,
+ * `Source <channel>` inputs and `Result Mask` output, with their identifiers), and whose body is
+ * one Image Texture node per channel the live stack wires.
+ *
+ * Every image node samples the channel image the snapshot holds at the active UV, with the
+ * interpolation and extension the generated map nodes use, and is linked to its `Result <channel>`
+ * output. The tree has no row, blend, mask or filter node: the snapshot's pixels are the whole
+ * result, not a stack that is hidden behind a mix.
+ *
+ * The frozen tile-shift chain of a per-object snapshot (`frozen.scope ==
+ * PAINT_LAYERS_FROZEN_SCOPE_PER_OBJECT`) is added between the active UV and every Image Texture's
+ * Vector input, reading Frozen's own object properties; a shared snapshot leaves every Vector open.
+ *
+ * The tree is an ID reference the material owns, so it is created in \a bmain with one user. That
+ * user is the material's: the freeze pipeline (the caller) stores the returned pointer in
+ * #MaterialPaintLayerFrozen::tree without incrementing it, or, if a later freeze step fails, frees
+ * it with #BKE_id_free. Image nodes take a user on each channel image.
+ *
+ * \return the new tree, or null when \a ma has no live tree to take the interface from, the tree
+ * cannot be created, or a wired channel of the snapshot carries no image. A null return leaves
+ * nothing behind: the partially built tree is freed with \a bmain.
+ */
+bNodeTree *BKE_paint_layers_frozen_tree_build(Main &bmain,
+                                              const Material &ma,
+                                              const MaterialPaintLayerFrozen &frozen);
 
 /** Non-fatal notes the generator produced while regenerating a material. */
 struct PaintLayersRegenerateReport {

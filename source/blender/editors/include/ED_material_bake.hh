@@ -31,6 +31,7 @@
 #include "BLI_vector.hh"
 
 #include "BKE_paint_layers_tile.hh"
+#include "BKE_paint_material_composite_surface.hh"
 #include "BKE_paint_material_resolve.hh"
 
 #include "DNA_brush_types.h"
@@ -45,6 +46,7 @@ struct ImBuf;
 struct Image;
 struct Main;
 struct Material;
+struct Mesh;
 struct wmWindow;
 struct wmWindowManager;
 }  // namespace blender
@@ -253,9 +255,9 @@ bool material_bake_source_is_baking(const Image &image);
 struct BakeTargetSpec {
   eMaterialPaintChannel channel;
   /**
-   * A map that already exists and is re-filled instead of a new one being created. The caller
-   * checks that it is a bake of the same material (#BKE_image_material_source_get) and of the
-   * wanted size.
+   * A map that already exists and is re-filled instead of a new one being created. Unless
+   * #detached, the caller checks that it is a bake of the same material
+   * (#BKE_image_material_source_get) and of the wanted size.
    */
   Image *existing = nullptr;
   /**
@@ -263,6 +265,19 @@ struct BakeTargetSpec {
    * owner's channel set (#MaterialBakeToImagesParams::set_material) does not drop it.
    */
   bool is_coverage = false;
+  /**
+   * The target belongs to the caller and takes no #ImageMaterialSource link: the pixels land in it,
+   * but nothing in the file records what material or channel they were baked from. Every bake
+   * bookkeeping that needs that link -- finding the image back from the material, re-baking it,
+   * the "is baking" query -- skips a detached target, as does the cleanup that would release the
+   * images a bake created.
+   *
+   * Kept after #is_coverage so the positional initializers of existing callers keep their meaning.
+   *
+   * A detached target must name its image in #existing: the bake never creates one for it, and a
+   * spec without an image is skipped like an unavailable channel.
+   */
+  bool detached = false;
 };
 
 struct MaterialBakeToImagesResult;
@@ -282,6 +297,16 @@ struct MaterialBakeRowLink {
   /** The render is a preview: at the material's preview side, scaled into the row's maps. */
   int preview_side = 0;
 };
+
+/**
+ * Called on the main thread when an accepted bake ends.
+ *
+ * \param landed: whether every renderable channel arrived in every tile.
+ * \param cancelled: the user stopped the bake (a progress-bar stop or #G.is_break), so a `landed`
+ *                   false says nothing about whether the stack could have been baked: a caller
+ *                   must not retry the work or report it as a failure.
+ */
+using MaterialBakeToImagesDoneFn = void (*)(void *user_data, bool landed, bool cancelled);
 
 struct MaterialBakeToImagesParams {
   /** Source material. Not localized by the caller -- #material_bake_to_images copies it. */
@@ -336,6 +361,56 @@ struct MaterialBakeToImagesParams {
    * passes itself.
    */
   const void *job_owner = nullptr;
+  /**
+   * The tiles the bake covers, when the caller names them itself. Non-empty replaces the derived
+   * list: a row bake otherwise takes its owner stack's tiles and every other bake the base square.
+   * Used by a freeze, which covers exactly the tiles of the snapshot it fills.
+   */
+  Span<const int> tiles;
+  /**
+   * Run this bake in #WM_JOB_TYPE_PAINT_LAYERS_OBJECT_BAKE instead of the general material-images
+   * bake type. The per-object freeze chain sets it so the status bar can list and stop the chain.
+   */
+  bool object_freeze_job = false;
+  /** Title of the #wmJob; null keeps "Baking material to images...". */
+  const char *job_name = nullptr;
+  /**
+   * The job is a freeze (#material_bake_job_is_freeze): a kill predicate reads it to tell a freeze
+   * still worth finishing from a bake that is merely stale.
+   */
+  bool freeze_targets = false;
+  /**
+   * Called on the main thread exactly once per accepted bake, after the targets exist: immediately
+   * when every channel is a constant and no job is made, otherwise from the job's end callback --
+   * cancelled and material-gone endings included, with \a landed false. A preflight refusal that
+   * creates no target never calls it. With every renderable channel in every tile in place
+   * \a landed is true; \a cancelled distinguishes a user stop from a bake that failed.
+   */
+  MaterialBakeToImagesDoneFn on_finished = nullptr;
+  void *on_finished_user_data = nullptr;
+  /**
+   * The surface a per-object bake renders through, or null for the unit-quad bake.
+   *
+   * With a surface the material is not rendered on a flat quad but on #bake_surface_proxy_mesh: a
+   * grid whose screen positions are the surface's UV square and whose attributes carry the
+   * original object position, generated coordinate, world normal, world tangent frame and UV. The
+   * job's copy of the material is passed through #bake_surface_coordinates_retarget first, so
+   * Object/Generated/Normal/UV/Tangent coordinate sources read those attributes instead of the
+   * proxy's own geometry, and tangent-space Normal Map and Bump chains are remapped through the
+   * surface's TBN frame.
+   *
+   * The surface is copied on the main thread; the caller may free it as soon as this call returns.
+   * It covers exactly one render, into #image_tile, and no tile derivation of its own.
+   */
+  const PaintMaterialCompositeSurface *surface = nullptr;
+  /**
+   * The UDIM tile the surface's proxy UVs span. Only bookkeeping and progress read it -- the UV
+   * square itself comes from #PaintMaterialCompositeSurface::tile_number -- so it must be that
+   * same tile; 0 means the surface's own.
+   */
+  int uv_tile = 0;
+  /** The UDIM tile a surface bake's pixels land in. The unit-quad bake derives its own. */
+  int image_tile = PAINT_TILE_NUMBER_BASE;
 };
 
 struct MaterialBakeToImagesResult {
@@ -345,6 +420,112 @@ struct MaterialBakeToImagesResult {
   Vector<eMaterialPaintChannel> skipped_unavailable;
   bool ok = false;
 };
+
+/** The largest proxy side #bake_surface_proxy_mesh builds, in vertices minus one. A hard ceiling:
+ * above it the function returns null and the caller bakes on the CPU. */
+constexpr int BAKE_SURFACE_PROXY_MAX_SIDE = 2048;
+
+/**
+ * The proxy mesh a per-object bake renders \a surface through, added to \a bmain.
+ *
+ * A (width + 1) x (height + 1) vertex grid over the [-1, 1] screen square, so that the ortho camera
+ * of #bake_requests_render frames it exactly and every cell's center is a texel center. Cell
+ * (x, y) spans the surface texel (x, y); the mesh UV is the surface's tile origin
+ * (#BKE_image_get_tile_uv_origin) plus (x / width, y / height). Seven POINT attributes carry the
+ * original surface per vertex, sampled at the nearest texel with the edges clamped:
+ * - `paint_bake_position`: the texel's object-space position.
+ * - `paint_bake_world_position`: the same position through
+ *   #PaintMaterialCompositeSurface::object_to_world, which is what New Geometry's Position reads.
+ * - `paint_bake_generated`: its generated coordinate, `generated_positions * 0.5 + 0.5`, or the
+ *   0..1 normalization of the position when the surface has no orco grid.
+ * - `paint_bake_normal`: its world-space normal (zero when the surface carries none).
+ * - `paint_bake_tangent`: its world-space tangent (zero when the surface carries none), which
+ *   with the normal is the TBN frame a tangent-space Normal Map is remapped through.
+ * - `paint_bake_tangent_sign`: the float bitangent sign, +1 where the surface has none.
+ * - `paint_bake_uv`: the mesh UV, which is what a shader's UV coordinate reads.
+ *
+ * A cell is kept only when all four of its corner texels are valid, so neither the empty space
+ * around the UV islands nor an island border blended with zeros shades.
+ *
+ * Vertex samples are nearest-texel while the rasterizer interpolates them across a cell, so a
+ * texel's value at the pixel center is a blend of its neighbours rather than exactly the texel's
+ * own: an approximation, adequate for a coordinate source that varies as smoothly as an object or
+ * generated coordinate does.
+ *
+ * Returns null when \a surface is empty, or when either side exceeds #BAKE_SURFACE_PROXY_MAX_SIDE.
+ * The grid is O(width * height) in both vertices and memory: about 166 bytes per vertex (the six
+ * float3 attributes, the sign scalar, per-corner UVs and the computed edges), so a 2048-side
+ * surface is roughly 0.68 GiB of proxy. A caller that gets null bakes on the CPU instead.
+ */
+Mesh *bake_surface_proxy_mesh(Main &bmain, const PaintMaterialCompositeSurface &surface);
+
+/**
+ * Rewire every coordinate source of \a material's node graph -- its own tree and every group tree
+ * it reaches -- to the `paint_bake_*` attributes of #bake_surface_proxy_mesh.
+ *
+ * A linked `Object`, `Generated`, `Normal` or `UV` output of a Texture Coordinate node becomes an
+ * Attribute node (geometry domain) reading the matching attribute, and its consumers are relinked
+ * to that node's `Vector` output. A UV Map node with an empty `uv_map` becomes `paint_bake_uv` the
+ * same way; New Geometry's `Position` becomes `paint_bake_world_position` and its `Normal`
+ * `paint_bake_normal`. Its `Tangent` is the orco-radial tangent EEVEE computes there
+ * (`gpu_shader_material_geometry.glsl`), not the surface's UV tangent the proxy carries, so it is
+ * refused. A Tangent node's output becomes `paint_bake_tangent` only in its UV-map mode with an
+ * empty (active) map -- the frame the surface was rasterized with. Its radial/orco mode builds a
+ * tangent from the orco
+ * axes and is not the surface's UV tangent; a named map cannot be checked against the surface's
+ * single map here, so it is a refusal too.
+ *
+ * A linked tangent-space Normal Map, or a Bump node whose `Normal` input is *unconnected*, is not
+ * relinked to an attribute: its output is a set of coefficients in the surface's tangent frame, and
+ * the proxy only has its own identity plane. Every consumer of that output is instead relinked
+ * through an inline TBN remap built in the same tree,
+ * `N_world = normalize(T * Np.x + B * Np.y + N * Np.z)` with `B = sign * cross(N, T)`, where `T`,
+ * `N` and `sign` are `paint_bake_tangent`, `paint_bake_normal` and `paint_bake_tangent_sign`. The
+ * result is the world-space normal a tangent-space map produces on the original object for every
+ * unmirrored object; a mirrored (negative-determinant) object transform flips the stored bitangent
+ * sign the way EEVEE's `OBJECT_NEGATIVE_SCALE` does.
+ *
+ * A Bump node with a linked `Normal` input is a refusal (CPU fallback): its output then perturbs
+ * that input, which on the proxy is already world space, so reading it as tangent-space
+ * coefficients would apply the frame twice. A Bump whose Normal input is unconnected goes through
+ * the remap, with a documented approximation: its height derivatives are taken in the proxy's UV
+ * space rather than divided by the original surface's |dPdu|/|dPdv|, so the perturbed direction is
+ * remapped correctly but the relief strength can differ from a render on the object. A spike whose
+ * tolerance the difference exceeds is expected to look slightly flatter or stronger, not inverted;
+ * if that ever proves unacceptable the Bump node should be added back to the refusals while Normal
+ * Map stays supported.
+ *
+ * Returns false when a linked output cannot be expressed on the proxy. The whole reachable graph is
+ * pre-scanned before anything is rewritten, so a refusal leaves it untouched; should node creation
+ * fail during the rewrite, the caller discards the material copy rather than rendering it. The
+ * refusals cover the Camera, Reflection and Window outputs of Texture Coordinate, a Normal Map in
+ * object space (`SHD_SPACE_OBJECT` / the legacy Blender-object space: an absolute direction the
+ * proxy's plane cannot carry), a Bump with a linked Normal input, a Tangent node's radial mode or
+ * named map, and any linked New Geometry output other than Position/Normal. A world-space
+ * Normal Map is left as it is, since its output does not depend on the surface at all. Such
+ * material stacks fall back to the CPU path: refusing is safer than baking wrong normals.
+ *
+ * Callers retarget a localized copy of the material, never the user's tree.
+ *
+ * Known limitations, deliberate rather than failures: a UV Map node naming a specific map is left
+ * as it is (the proxy has one UV map); an Attribute node already present in a source material
+ * reads the proxy mesh's attributes, not the original mesh's; and a surface without tangents (no
+ * UV map, or corner normals unavailable) gives the remap a zero tangent, so a tangent-space normal
+ * map bakes relative to the surface normal alone. The rasterizer fills the frame for the ordinary
+ * tri/quad and n-gon cases alike.
+ */
+bool bake_surface_coordinates_retarget(Main &bake_main, Material &material);
+
+/**
+ * Whether \a material's graph -- its own tree and every group tree it reaches -- can be retargeted
+ * onto the surface proxy's attributes.
+ *
+ * A read-only pre-scan with the same rules as #bake_surface_coordinates_retarget, run against the
+ * original material without a copy or any mutation. A false answer means a per-object shader bake
+ * would have to be abandoned after preparing its images, so the caller sends the freeze straight to
+ * the CPU composite instead. A material without a node tree answers false.
+ */
+bool bake_surface_coordinates_supported(const Material &material);
 
 /**
  * Bake \a params.targets of \a params.material into one #Image each, on the unit UV square -- or,
@@ -359,6 +540,12 @@ MaterialBakeToImagesResult material_bake_to_images(Main &bmain,
                                                    wmWindowManager *wm,
                                                    wmWindow *win,
                                                    const MaterialBakeToImagesParams &params);
+
+/**
+ * Whether \a customdata is the job of a bake started with #MaterialBakeToImagesParams::freeze_targets.
+ * False for null. A #wmJob kill predicate reads this to spare a freeze it still wants.
+ */
+bool material_bake_job_is_freeze(const void *customdata);
 
 /** What a target image created by #bake_target_image_create is for. */
 enum class BakeTargetKind {
@@ -402,8 +589,9 @@ Image *bake_target_image_create(Main &bmain,
 /**
  * Write a rendered scene-linear buffer into \a image exactly as the completion callback does, into
  * the one buffer of a plain image or into \a tile_number's own tile for a UDIM image -- whose tile
- * is generated at the render's size when the image does not have it yet. Exposed for tests
- * alongside #bake_target_image_create.
+ * is generated at the render's size when the image does not have it yet. A byte image is written
+ * through its own colorspace (a color map encodes to sRGB bytes, a data map stays unchanged).
+ * Exposed for tests alongside #bake_target_image_create.
  */
 void bake_target_image_write_back(Image &image,
                                   const ImBuf &rendered,

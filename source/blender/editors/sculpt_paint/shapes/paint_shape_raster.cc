@@ -214,7 +214,7 @@ static ShapeGeom shape_geometry_build(const PaintShape &shape,
   const float fill_extent =
       (style.use_fill() && style.use_profile()) ? style.fill_profile_width + style.feather + 2.0f :
                                                   style.feather + 2.0f;
-  geom.margin = std::max(stroke_extent, fill_extent);
+  geom.margin = std::max({stroke_extent, fill_extent, style.fill_distance_margin});
 
   const Vector<ShapePolyline> outlines = shape_flatten(shape, 1.0f);
   geom.polys.reserve(outlines.size());

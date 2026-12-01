@@ -786,6 +786,43 @@ bool BKE_paint_layers_mask_contrast_set(Material &ma, MaterialPaintLayer *item, 
  */
 float BKE_paint_layers_mask_contrast_apply(float coverage, float contrast);
 
+/* -------------------------------------------------------------------- */
+/** \name Python layer types
+ * \{ */
+
+/**
+ * The reserved prefix of a Python layer type's keys in a row's system properties
+ * (`bpy_extras.paint_layers`).
+ *
+ * The type's metadata and parameters live beside the kind's own parameters in the same group, so
+ * they are told apart by name. One constant, read by the RNA parameter filter, the kind-parameter
+ * prune and the type code itself, so the prefix is never written twice.
+ */
+inline constexpr const char *BKE_PAINT_LAYER_TYPE_KEY_PREFIX = "_pl_";
+
+/**
+ * The nested group of the row's system properties that holds the Python layer type's keys.
+ *
+ * Every key with the reserved prefix lives inside it, so the root of the system properties stays
+ * the kind's own namespace and a parameter collection never has to tell the two apart by name.
+ * Files written before the container existed keep their keys flat; readers fall back to them.
+ */
+inline constexpr const char *BKE_PAINT_LAYER_TYPE_GROUP = "_pl";
+
+/** The key under which a Python layer type stores the icon name the C++ Outliner reads. */
+inline constexpr const char *BKE_PAINT_LAYER_TYPE_ICON_KEY = "_pl_icon";
+
+/**
+ * The string value of the IDProperty \a key in \a row's system properties, or null when the group
+ * is missing, \a key is absent, or it does not hold a string.
+ *
+ * The one reader of the Python layer type's own keys, so the format knowledge (group layout, key
+ * name, string type) stays in BKE rather than in each UI or RNA caller.
+ */
+const char *BKE_paint_layers_system_prop_string_get(const MaterialPaintLayer &row, const char *key);
+
+/** \} */
+
 /**
  * The value of the kind parameter of \a item named \a name (a Float or an Enum, read as a float),
  * or its schema default while unset. Null-named or unknown \a name reads as zero.

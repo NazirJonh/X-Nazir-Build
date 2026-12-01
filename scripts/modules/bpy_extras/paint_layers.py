@@ -55,6 +55,7 @@ __all__ = (
     "PARAM_PREFIX",
     "OWNER_KEY",
     "TOKEN_KEY",
+    "GROUP_KEY",
     "RESERVED_PREFIX",
     "register_layer_type",
     "unregister_layer_type",
@@ -78,6 +79,11 @@ __all__ = (
     "add_filter",
     "add_mask",
     "add_mask_filter",
+    "add_node_group_layer",
+    "add_node_group_filter",
+    "add_node_group_correction",
+    "add_node_group_generator",
+    "add_material_layer",
     "generated_children",
     "row_owner",
     "create_layer",
@@ -115,6 +121,10 @@ OWNER_KEY = "_pl_owner"
 TOKEN_KEY = "_pl_token"
 #: Every reserved key starts with this; the kind-parameter collection skips the prefix.
 RESERVED_PREFIX = "_pl_"
+#: The nested group in the row's system properties that holds every key above. The root then keeps
+#: only the kind's own parameters, and the type's keys are found in one place rather than by name;
+#: the keys inside keep their names, so ``'["_pl_p_x"]'`` paths and existing files stay valid.
+GROUP_KEY = "_pl"
 
 _MISSING = object()
 
@@ -374,6 +384,38 @@ class PaintLayerType:
 
 _TYPES: dict[str, PaintLayerType] = {}
 
+# A registration of a newly known type asks for one migration pass. It cannot run inside
+# `register_layer_type`: under `@register_layer_type(...)` the decorator call happens before the
+# class body and `__call__`, so `migrate`/`build`/`update` are not bound yet and a stale row would
+# be marked current without its user `migrate` ever running. A one-shot timer fires after both.
+_MIGRATE_PENDING = False
+
+
+def _run_pending_migrations():
+    """Run the migration a registration asked for, now that the callbacks are bound."""
+    global _MIGRATE_PENDING
+    _MIGRATE_PENDING = False
+    try:
+        migrate_materials()
+    except Exception as ex:
+        # Enabling an add-on must not fail because one row could not be migrated.
+        print("Paint layer type storage migration failed: {}".format(ex))
+    return None
+
+
+def _schedule_migration():
+    """Ask for one migration pass from a timer, folding repeated registrations into one."""
+    global _MIGRATE_PENDING
+    if _MIGRATE_PENDING:
+        return
+    _MIGRATE_PENDING = True
+    try:
+        bpy.app.timers.register(_run_pending_migrations, first_interval=0.0)
+    except (RuntimeError, ValueError):
+        # Timers are unavailable in some states (a file load); drop the flag so a later
+        # registration can ask again instead of leaving the request silently pending forever.
+        _MIGRATE_PENDING = False
+
 
 def register_layer_type(idname, label=None, **kwargs):
     """Register a layer type and return it.
@@ -382,9 +424,29 @@ def register_layer_type(idname, label=None, **kwargs):
     defined under ``@register_layer_type(...)`` supplies any callback the call did not pass.
     Re-registering an idname replaces the previous definition, which is what an add-on reload
     needs.
+
+    An idname is one global key, so two add-ons that register the same idname do not coexist: the
+    one registered last (the last enabled or reloaded) is the active definition, and the other's
+    rows now resolve to it. Unregistering the idname removes that active definition, and an
+    earlier one is not restored -- register again to bring a type back.
     """
     layer_type = PaintLayerType(idname, label=label, **kwargs)
+    newly_known = layer_type.idname not in _TYPES
+    if not newly_known:
+        # Last registration wins by policy; say so, because two add-ons fighting over one idname
+        # are otherwise invisible.
+        print("Paint layer type {!r} replaces an already registered type".format(layer_type.idname))
     _TYPES[layer_type.idname] = layer_type
+    # A file opened before the add-on was enabled kept its flat rows because the type was unknown.
+    # Now that it is known, migrate them so their parameter UI data is restored while the add-on is
+    # alive. Only a newly known idname can unlock such rows; a replacement type leaves migration to
+    # the caller, as before. Registration during startup has no data yet, and the pass is then empty.
+    #
+    # The pass is deferred to a timer on purpose: in the decorator form the class body and
+    # `__call__` bind `migrate`/`build`/`update` only after this call returns. Running here would
+    # bump a stale row's stored version with `migrate` still None and lose the user's migration.
+    if newly_known and getattr(bpy, "data", None) is not None:
+        _schedule_migration()
     return layer_type
 
 
@@ -407,7 +469,29 @@ def get_layer_type(idname):
 
 
 def _group(row, create=False):
-    """The row's system-property group, or None."""
+    """The group that holds the row's type keys, or None.
+
+    On a build with the read-only ``custom_properties`` property the type keys live in a nested
+    group, which only that property wraps with the UI data a parameter needs. Create it through the
+    root, because a group made straight from Python has none.
+    """
+    if hasattr(row, "custom_properties"):
+        group = row.custom_properties
+        if group is not None:
+            return group
+        if not create:
+            return None
+        try:
+            root = row.bl_system_properties_get(do_create=True)
+        except (AttributeError, TypeError):
+            return None
+        if root is None:
+            return None
+        if GROUP_KEY not in root.keys():
+            root[GROUP_KEY] = {}
+        return row.custom_properties
+    # A build that predates the property has no container at all: its keys are flat in the root. Keep
+    # reading and writing them there so the module works with the binary before its C++ rebuild.
     try:
         return row.bl_system_properties_get(do_create=create)
     except (AttributeError, TypeError):
@@ -453,6 +537,70 @@ def type_of(row):
     return _TYPES.get(type_id(row))
 
 
+def _adopt_flat_type_keys(row, group):
+    """Carry flat legacy keys into the container before a write through it.
+
+    `set_type` may be the first write on a row left flat because its type was not known when the
+    file was opened. Copying the values first keeps them when the flat keys are dropped; a value
+    already in the container wins, and a failed move is reported instead of losing the value.
+    """
+    if group is None or not hasattr(row, "custom_properties") or row.custom_properties is None:
+        return
+    try:
+        root = row.bl_system_properties_get(do_create=False)
+    except (AttributeError, TypeError):
+        return
+    if root is None:
+        return
+    existing = set(group.keys())
+    for key in list(root.keys()):
+        if key == GROUP_KEY or not key.startswith(RESERVED_PREFIX):
+            continue
+        if key not in existing:
+            value = _read(root, key)
+            # Arrays arrive as tuples; the writer takes the list `_coerce_for` also writes.
+            if isinstance(value, tuple):
+                value = list(value)
+            try:
+                group[key] = value
+                existing.add(key)
+            except (TypeError, RuntimeError) as ex:
+                print("Paint layer type: could not move flat key {!r} on {!r}: {}".format(
+                    key, getattr(row, "name", ""), ex))
+        try:
+            del root[key]
+        except (KeyError, TypeError, RuntimeError):
+            print("Paint layer type: could not drop flat key {!r} on {!r}".format(
+                key, getattr(row, "name", "")))
+
+
+def _drop_flat_type_keys(row):
+    """Remove stale flat type keys from the root once the container holds them.
+
+    A row written before the container existed keeps its keys flat. A later write through
+    :func:`_group` goes into the container, so the old flat keys would otherwise be saved forever,
+    enter the bake hash, and resurrect the type after :func:`clear_type` cleared only the container.
+    Only a row that actually has a container is touched: on an older build the root is the storage.
+    """
+    if not hasattr(row, "custom_properties") or row.custom_properties is None:
+        return
+    try:
+        root = row.bl_system_properties_get(do_create=False)
+    except (AttributeError, TypeError):
+        return
+    if root is None:
+        return
+    for key in list(root.keys()):
+        if key == GROUP_KEY or not key.startswith(RESERVED_PREFIX):
+            continue
+        try:
+            del root[key]
+        except (KeyError, TypeError, RuntimeError):
+            # The move is best-effort: a key the build refuses still leaves the container correct.
+            print("Paint layer type: could not drop stale flat key {!r} on {!r}".format(
+                key, getattr(row, "name", "")))
+
+
 def set_type(row, layer_type):
     """Mark the row as an instance of ``layer_type`` (a type or an idname)."""
     if isinstance(layer_type, PaintLayerType):
@@ -460,6 +608,11 @@ def set_type(row, layer_type):
     if not isinstance(layer_type, str) or not layer_type:
         raise LayerTypeError("set_type needs a registered type or its idname")
     group = _group(row, create=True)
+    if group is None:
+        raise LayerTypeError("The row cannot take a type mark on this build")
+    # A legacy flat row may be written through the container for the first time here; carry its
+    # values over before defaults and the flat-key cleanup could replace or drop them.
+    _adopt_flat_type_keys(row, group)
     old_type = _read(group, TYPE_KEY, "")
     # A row without a token is a fresh instance or a generated child of another one. A cleared
     # instance (no type but its own token) and a re-marked typed row keep theirs, so the children
@@ -473,6 +626,7 @@ def set_type(row, layer_type):
     if registered is not None:
         ensure_parameters(row, registered)
         _apply_display(row, registered)
+    _drop_flat_type_keys(row)
 
 
 def _apply_display(row, layer_type):
@@ -501,21 +655,32 @@ def clear_type(row):
     """Remove the type identity and the parameters; the built rows and the token stay.
 
     Keeping the instance token means a row re-marked with a type still finds the rows it built
-    before, so ``update`` does not build a second set. The bound script's name is part of the row,
-    not of the type, so it also stays. The row's colour tag is left as it is: the user may have
-    chosen it.
+    before, so ``update`` does not build a second set; that holds even when the type is not
+    registered at the time of the clear. The bound script's name is part of the row, not of the
+    type, so it also stays. The row's colour tag is left as it is: the user may have chosen it.
     """
     group = _group(row)
     if group is None:
+        # A legacy row written before the container existed, or a build without the property: its
+        # type keys are flat in the root, and the missing-type Remove button must still clear them.
+        try:
+            group = row.bl_system_properties_get(do_create=False)
+        except (AttributeError, TypeError):
+            group = None
+    if group is None:
         return
     for key in list(group.keys()):
-        if (key == TYPE_KEY or key == VERSION_KEY or key == ICON_KEY or
-                key.startswith(PARAM_PREFIX)):
+        if key == GROUP_KEY:
+            continue
+        if key == TYPE_KEY or key == VERSION_KEY or key == ICON_KEY or key.startswith(PARAM_PREFIX):
             try:
                 del group[key]
             except (KeyError, TypeError):
                 pass
     _tag_update(row)
+    # The root may still hold a copy from before the container was introduced; clearing only the
+    # container would let the flat fallback resurrect the type.
+    _drop_flat_type_keys(row)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -842,6 +1007,98 @@ def add_mask_filter(row, filter_type='INVERT', name=None):
     return _mark_owner(row.mask_filter_add(filter_type=filter_type), row)
 
 
+# ---------------------------------------------------------------------------------------------
+# Node-group and material definitions: rows that read a definition live.
+#
+# A node-group row points at a shader node tree (``kind_tree``) that lives in the file as its own
+# data-block. Every row that reads it shares the same tree, not a copy, so editing the group once
+# changes every instance; the row's own parameters are seeded from the tree's interface. A Material
+# row likewise reads another layered material's stack live, so layers added there show here.
+
+
+def _node_group_layers(row):
+    """The stack of ``row``'s material, checked for the node-group authoring methods."""
+    layers = _material_of(row).paint_layers
+    if not hasattr(layers, "node_group_add"):
+        raise LayerTypeError(
+            "Node-group paint layers need a newer Blender build: "
+            "MaterialPaintLayers.node_group_add is missing")
+    return layers
+
+
+def add_node_group_layer(row, tree=None, name=None):
+    """Add a layer inside ``row`` whose content is ``tree``'s paint channels and return it.
+
+    ``tree`` is shared live by every row that reads it; with none, the stack makes a template of
+    the layer kind and the new row owns it. The row reads the definition on every evaluation, so
+    editing the group changes this layer too.
+    """
+    child = _node_group_layers(row).node_group_add(
+        kind='SOURCE_LAYER', name=name or "", anchor=row, place='INTO', tree=tree)
+    return _mark_owner(child, row)
+
+
+def add_node_group_filter(row, tree=None, name=None):
+    """Add a filter over ``row`` whose kernel is ``tree`` and return it.
+
+    ``tree`` is shared live (a Bevel, a Blur or any graph the user authors); with none, a filter
+    template is made and the correction owns it. The filter corrects the row it hangs on.
+    """
+    child = _node_group_layers(row).node_group_add(
+        kind='FILTER', name=name or "", anchor=row, tree=tree)
+    return _mark_owner(child, row)
+
+
+def add_node_group_correction(row, tree=None, name=None):
+    """Add a correction on ``row`` that lays ``tree``'s outputs over it and return it.
+
+    ``tree`` is shared live; with none, a source template is made and the correction owns it. A
+    correction has no rows of its own: it reads the definition where it sits.
+    """
+    child = _node_group_layers(row).node_group_add(
+        kind='SOURCE_CORRECTION', name=name or "", anchor=row, tree=tree)
+    return _mark_owner(child, row)
+
+
+def add_node_group_generator(row, tree=None, name=None):
+    """Add a generator inside ``row`` whose ramp ``tree``'s ``Fac`` indexes and return it.
+
+    ``tree`` is shared live; with none, a generator template is made and the row owns it. The
+    generator's kind parameters are seeded from the tree's interface, so the panel lists them.
+    """
+    child = _node_group_layers(row).node_group_add(
+        kind='GENERATOR', name=name or "", anchor=row, place='INTO', tree=tree)
+    return _mark_owner(child, row)
+
+
+def add_material_layer(row, material, name=None):
+    """Add a layer inside ``row`` that reads another layered ``material``'s stack live.
+
+    The row holds the material, not a copy: layers added to ``material`` show here on the next
+    evaluation, and the row's own stack is empty. ``material`` must be layered and must not be
+    (or read) the row's own material -- the stack reports a cycle.
+    """
+    if material is None:
+        raise LayerTypeError("add_material_layer needs the material whose stack to read")
+    layers = _material_of(row).paint_layers
+    # The keyword only exists on a build with the Material-source RNA. Check the live signature so
+    # a real argument `TypeError` (say, a non-Material object) is not mislabelled as an old build.
+    func = layers.bl_rna.functions.get("new")
+    if func is None or "material" not in func.parameters.keys():
+        raise LayerTypeError(
+            "Material-source layers need a newer Blender build: "
+            "paint_layers.new takes no 'material' argument")
+    child = layers.new(
+        name=name or "",
+        anchor=row,
+        place='INTO',
+        make_active=False,
+        source='MATERIAL',
+        material=material,
+    )
+    return _mark_owner(child, row)
+
+
 def _walk_rows(rows):
     for item in rows:
         yield item
@@ -1046,6 +1303,57 @@ def _migrate_row(row, layer_type, context=None):
     return True
 
 
+def _migrate_storage(row):
+    """Move a row's flat type keys into the nested container; returns True when any moved.
+
+    A file written before the container existed keeps the keys flat in the system properties. A row
+    whose type is still unknown is left alone: without the type's schema its parameter UI data could
+    not be restored, so moving it would only lose the ranges and labels the file holds.
+    """
+    if not hasattr(row, "custom_properties"):
+        return False
+    try:
+        root = row.bl_system_properties_get(do_create=False)
+    except (AttributeError, TypeError):
+        return False
+    if root is None:
+        return False
+    flat_keys = [key for key in root.keys()
+                 if key.startswith(RESERVED_PREFIX) and key != GROUP_KEY]
+    if not flat_keys:
+        return False
+    flat_type = _read(root, TYPE_KEY, "")
+    if flat_type and _TYPES.get(flat_type) is None:
+        return False
+    container = _group(row, create=True)
+    if container is None:
+        return False
+    moved = False
+    for key in flat_keys:
+        try:
+            # A value already in the container wins: a partial earlier pass may have moved it.
+            if key not in list(container.keys()):
+                value = _read(root, key)
+                # Arrays arrive as tuples; the writer takes the list `_coerce_for` also writes.
+                if isinstance(value, tuple):
+                    value = list(value)
+                container[key] = value
+            del root[key]
+            moved = True
+        except (KeyError, TypeError, RuntimeError) as ex:
+            # A key that will not move stays flat forever; at least name the row and the key so the
+            # silent half-migration can be diagnosed.
+            print("Paint layer type: could not move {!r} on {!r}: {}".format(
+                key, getattr(row, "name", ""), ex))
+    if not moved:
+        return False
+    layer_type = type_of(row)
+    if layer_type is not None:
+        ensure_parameters(row, layer_type)
+    _tag_update(row)
+    return True
+
+
 def migrate_materials(context=None):
     """Migrate every instance of a registered type whose stored schema is older.
 
@@ -1053,6 +1361,9 @@ def migrate_materials(context=None):
     file written by an older add-on version reaches its ``update`` callbacks with parameters
     already brought up to date. A row that is not typed costs one key check and is skipped, so a
     big stack of ordinary rows stays cheap.
+
+    Every row is first offered the storage migration, typed or not: the children a type built carry
+    its owner marker and token without a type of their own, and they must move too.
     """
     migrated = 0
     for material in bpy.data.materials:
@@ -1060,6 +1371,13 @@ def migrate_materials(context=None):
             continue
         claimed = False
         for row in _walk_rows(material.paint_layers):
+            try:
+                if _migrate_storage(row):
+                    claimed = True
+                    migrated += 1
+            except Exception as ex:
+                # A format migration must not stop the file opening or the other rows.
+                print("Paint layer type storage migration failed on {!r}: {}".format(row.name, ex))
             if not _has(_group(row), TYPE_KEY):
                 continue
             layer_type = type_of(row)

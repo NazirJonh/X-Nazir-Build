@@ -172,10 +172,10 @@ static void generator_kind_params_prune(MaterialPaintLayer &row)
         }
       }
       if (!in_schema) {
-        /* The Python layer type's own metadata and parameters (`_pl_*`, see
+        /* The Python layer type's own metadata and parameters (the reserved prefix, see
          * `bpy_extras.paint_layers`) belong to the row, not to its kind: a kind switch must not
          * drop the type identity or the user's values. */
-        if (blender::StringRef(prop->name).startswith("_pl_")) {
+        if (blender::StringRef(prop->name).startswith(BKE_PAINT_LAYER_TYPE_KEY_PREFIX)) {
           prop = next;
           continue;
         }

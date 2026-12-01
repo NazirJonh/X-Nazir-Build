@@ -3152,6 +3152,68 @@ TEST_F(PaintLayersBakeTest, stale_mirror_bits_in_a_fill_row_do_not_move_the_bake
   EXPECT_EQ(clean[1], stale[1]);
 }
 
+/**
+ * The keys a Python layer type keeps beside its values -- the type mark, the schema version, the
+ * icon, the bound script, the owner marker and the instance token -- describe the row, not its
+ * pixels. Re-marking it or binding a script must keep the bakes; the parameter values inside the
+ * same `_pl` group do change the pixels and must still move the hash.
+ */
+TEST_F(PaintLayersBakeTest, layer_type_bookkeeping_does_not_move_the_bake_hash)
+{
+  MaterialPaintLayer *row = add_paint_layer("Typed", add_image("Typed"));
+  clear_active();
+
+  if (row->system_properties == nullptr) {
+    row->system_properties = bke::idprop::create_group("kind").release();
+  }
+  if (IDProperty *existing = IDP_GetPropertyFromGroup(row->system_properties,
+                                                     BKE_PAINT_LAYER_TYPE_GROUP))
+  {
+    IDP_FreeFromGroup(row->system_properties, existing);
+  }
+  IDProperty *type_group = bke::idprop::create_group(BKE_PAINT_LAYER_TYPE_GROUP).release();
+  IDP_AddToGroup(row->system_properties, type_group);
+  IDP_AddToGroup(type_group, bke::idprop::create("_pl_p_gain", 0.5f).release());
+  IDP_AddToGroup(type_group,
+                 bke::idprop::create("_pl_type", StringRefNull("example.typed")).release());
+  IDP_AddToGroup(type_group, bke::idprop::create("_pl_version", 1).release());
+  IDP_AddToGroup(type_group,
+                 bke::idprop::create("_pl_icon", StringRefNull("MATERIAL")).release());
+  IDP_AddToGroup(type_group,
+                 bke::idprop::create("_pl_script", StringRefNull("Bound Script")).release());
+  IDP_AddToGroup(type_group,
+                 bke::idprop::create("_pl_owner", StringRefNull("owner-a")).release());
+  IDP_AddToGroup(type_group,
+                 bke::idprop::create("_pl_token", StringRefNull("token-a")).release());
+
+  uint32_t before[2];
+  BKE_paint_layers_bake_hash(*ma, *row, before);
+
+  /* Every bookkeeping key changes as a re-mark, a rebind or a duplicate would change it. */
+  IDP_ReplaceInGroup(type_group,
+                     bke::idprop::create("_pl_type", StringRefNull("other.type")).release());
+  IDP_ReplaceInGroup(type_group, bke::idprop::create("_pl_version", 2).release());
+  IDP_ReplaceInGroup(type_group,
+                     bke::idprop::create("_pl_icon", StringRefNull("NODE")).release());
+  IDP_ReplaceInGroup(type_group,
+                     bke::idprop::create("_pl_script", StringRefNull("Other Script")).release());
+  IDP_ReplaceInGroup(type_group,
+                     bke::idprop::create("_pl_owner", StringRefNull("owner-b")).release());
+  IDP_ReplaceInGroup(type_group,
+                     bke::idprop::create("_pl_token", StringRefNull("token-b")).release());
+
+  uint32_t bookkeeping_changed[2];
+  BKE_paint_layers_bake_hash(*ma, *row, bookkeeping_changed);
+  EXPECT_EQ(before[0], bookkeeping_changed[0]);
+  EXPECT_EQ(before[1], bookkeeping_changed[1]);
+
+  /* The parameter is what the row is made of: a new value is a new bake. */
+  IDP_float_set(IDP_GetPropertyFromGroup(type_group, "_pl_p_gain"), 0.75f);
+  uint32_t value_changed[2];
+  BKE_paint_layers_bake_hash(*ma, *row, value_changed);
+  EXPECT_TRUE(before[0] != value_changed[0] || before[1] != value_changed[1]);
+}
+
 TEST_F(PaintLayersBakeTest, a_mask_effect_over_a_projected_item_waits_for_objects)
 {
   MaterialPaintLayer *row = add_paint_layer("Row", add_image("Row"));

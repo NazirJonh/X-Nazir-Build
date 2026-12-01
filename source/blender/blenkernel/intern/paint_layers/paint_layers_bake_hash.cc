@@ -57,7 +57,9 @@ static constexpr uint64_t BAKE_HASH_SEED = 1469598103934665603ull;
  * (#BKE_paint_layers_bake_notice_changes, `paint_layers_bake_coverage.cc`).
  * \{ */
 
-static uint64_t bake_hash_idprops(uint64_t h, const IDProperty *group)
+static uint64_t bake_hash_idprops(uint64_t h,
+                                  const IDProperty *group,
+                                  const bool skip_type_bookkeeping = false)
 {
   if (group == nullptr || group->type != IDP_GROUP) {
     return h;
@@ -70,6 +72,18 @@ static uint64_t bake_hash_idprops(uint64_t h, const IDProperty *group)
      * re-binding it must not invalidate its bakes, so the marks never reach the hash. */
     if (STREQ(prop->name, ASSET_PARAMS_PROP_NAME)) {
       continue;
+    }
+    /* Inside the Python layer type's `_pl` group only the parameter values (`_pl_p_*`) change the
+     * pixels. The type mark, schema version, icon, bound script, owner marker and instance token
+     * describe the row instead: re-marking it or binding a script must keep its bakes. Skipping
+     * these names rather than the whole group also keeps the parameters in the hash. */
+    if (skip_type_bookkeeping) {
+      if (STREQ(prop->name, "_pl_type") || STREQ(prop->name, "_pl_version") ||
+          STREQ(prop->name, "_pl_icon") || STREQ(prop->name, "_pl_script") ||
+          STREQ(prop->name, "_pl_owner") || STREQ(prop->name, "_pl_token"))
+      {
+        continue;
+      }
     }
     for (const char *c = prop->name; *c != '\0'; c++) {
       h = bake_hash_mix(h, uint8_t(*c));
@@ -86,7 +100,13 @@ static uint64_t bake_hash_idprops(uint64_t h, const IDProperty *group)
         break;
       }
       case IDP_GROUP:
-        h = bake_hash_idprops(h, prop);
+        /* The keys of the layer type's own container are hashed above as its name; inside it the
+         * bookkeeping is skipped. This is also why the one-time flat-to-container migration can
+         * re-bake a row: the parameter values genuinely moved into a new group. */
+        h = bake_hash_idprops(h,
+                              prop,
+                              skip_type_bookkeeping ||
+                                  STREQ(prop->name, BKE_PAINT_LAYER_TYPE_GROUP));
         break;
       default:
         /* Scalars live in the two int words (a double occupies both). */

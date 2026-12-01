@@ -2741,6 +2741,9 @@ class LAYER_MT_custom_type_script(Menu):
     """
 
     bl_label = "Layer Script"
+    # Typing filters the Text datablocks by name, like the stack Add menu: a file with many texts
+    # otherwise offers every one of them to scroll through.
+    bl_options = {'SEARCH_ON_KEY_PRESS'}
 
     def draw(self, context):
         layout = self.layout

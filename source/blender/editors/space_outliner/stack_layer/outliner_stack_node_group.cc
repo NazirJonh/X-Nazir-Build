@@ -147,7 +147,10 @@ static wmOperatorStatus node_group_add_exec(bContext *C, wmOperator *op)
         /* A source row of the node-group kind: no records of its own (it reads, like a Material
          * row), the definition assigned below. Written straight to the fields on purpose: BKE has
          * no setter for switching a row's source, and a fresh row has no state a setter would have
-         * to retire. When a setter appears, this operator should hand the switch over to it. */
+         * to retire. When a setter appears, this operator should hand the switch over to it.
+         *
+         * TODO: the RNA `MaterialPaintLayers.node_group_add` (`rna_material.cc`,
+         * SOURCE_LAYER case) carries the same direct write; both sites must switch together. */
         row->source = MA_PAINT_LAYER_SOURCE_NODE_GROUP;
         row->kind_subtype = 0;
       }

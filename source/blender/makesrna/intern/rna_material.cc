@@ -27,6 +27,7 @@
 #include "BLI_index_range.hh"
 #include "BLI_math_gradient.hh"
 #include "BLI_math_rotation.h"
+#include "BLI_string_ref.hh"
 
 #include "BLT_translation.hh"
 
@@ -714,6 +715,40 @@ static const EnumPropertyItem rna_enum_material_paint_layer_kind_param_type_item
     {0, nullptr, 0, nullptr, nullptr},
 };
 
+/* The public node-group kinds, mirroring the Outliner operator's `StackNodeGroupKind`
+ * (outliner_stack_node_group.cc), which owns the Add menu: the same number names the same row kind
+ * on both paths, so a script and the menu hand out the same definitions. */
+enum RNANodeGroupKind {
+  RNA_NODE_GROUP_FILTER = 0,
+  RNA_NODE_GROUP_SOURCE_LAYER = 1,
+  RNA_NODE_GROUP_GENERATOR = 2,
+  RNA_NODE_GROUP_SOURCE_CORRECTION = 3,
+};
+
+static const EnumPropertyItem rna_enum_material_paint_node_group_kind_items[] = {
+    {RNA_NODE_GROUP_FILTER,
+     "FILTER",
+     0,
+     "Node Group Filter",
+     "A filter whose kernel is a node group"},
+    {RNA_NODE_GROUP_SOURCE_LAYER,
+     "SOURCE_LAYER",
+     0,
+     "Node Group Layer",
+     "A layer whose content is a node group's paint-channel outputs"},
+    {RNA_NODE_GROUP_GENERATOR,
+     "GENERATOR",
+     0,
+     "Node Group Generator",
+     "A pattern generator that reads a node group"},
+    {RNA_NODE_GROUP_SOURCE_CORRECTION,
+     "SOURCE_CORRECTION",
+     0,
+     "Node Group Correction",
+     "A correction that lays a node group's outputs over its row"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
 /* Every side a canvas can be asked for, so raising the ceiling in BKE
  * (#BKE_paint_layers_material_canvas_max_side) starts offering the next one here without another
  * edit; the itemf keeps the sides the ceiling covers and hides the rest. The strings are literal,
@@ -782,6 +817,7 @@ static const EnumPropertyItem rna_material_paint_layer_canvas_size_all_items[] =
 #  include "BKE_paint_layers_edit.hh"
 #  include "BKE_paint_layers_export.hh"
 #  include "BKE_paint_layers_generate.hh"
+#  include "BKE_paint_layers_node_group.hh"
 #  include "BKE_paint_layers_target.hh"
 #  include "BKE_paint_material_composite.hh"
 #  include "BKE_report.hh"
@@ -2172,6 +2208,172 @@ static MaterialPaintLayer *rna_Material_paint_layers_new(Material *ma,
   return layer;
 }
 
+/* The template kind the two node-group methods share: the filter has a shape of its own, the layer
+ * and the correction read the same source shape (a correction lays it over its row, as a filter
+ * does), and the generator its own. False when \a kind is none of the public kinds. */
+static bool rna_paint_node_group_template_kind(const int kind,
+                                               PaintLayerNodeGroupTemplateKind &r_kind)
+{
+  switch (kind) {
+    case RNA_NODE_GROUP_FILTER:
+      r_kind = PaintLayerNodeGroupTemplateKind::Filter;
+      return true;
+    case RNA_NODE_GROUP_SOURCE_LAYER:
+    case RNA_NODE_GROUP_SOURCE_CORRECTION:
+      r_kind = PaintLayerNodeGroupTemplateKind::SourceLayer;
+      return true;
+    case RNA_NODE_GROUP_GENERATOR:
+      r_kind = PaintLayerNodeGroupTemplateKind::Generator;
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bNodeTree *rna_Material_paint_layers_node_group_template_new(Material * /*ma*/,
+                                                                    Main *bmain,
+                                                                    ReportList *reports,
+                                                                    const int kind,
+                                                                    const char *name)
+{
+  PaintLayerNodeGroupTemplateKind template_kind;
+  if (bmain == nullptr || !rna_paint_node_group_template_kind(kind, template_kind)) {
+    BKE_report(reports, RPT_ERROR, "Unknown node group kind");
+    return nullptr;
+  }
+  bNodeTree *tree = BKE_paint_layers_node_group_template_ensure(*bmain, template_kind, name);
+  if (tree == nullptr) {
+    BKE_report(reports, RPT_ERROR, "Cannot create the node group template");
+    return nullptr;
+  }
+  /* The new tree keeps its creation user on purpose: the caller owns the definition until a row
+   * reads it (the assignment takes a user of its own), so a script can inspect or edit it
+   * first. */
+  return tree;
+}
+
+static MaterialPaintLayer *rna_Material_paint_layers_node_group_add(Material *ma,
+                                                                    Main *bmain,
+                                                                    ReportList *reports,
+                                                                    const int kind,
+                                                                    const char *name,
+                                                                    PointerRNA *anchor_ptr,
+                                                                    const int place,
+                                                                    bNodeTree *tree)
+{
+  if (ma == nullptr || bmain == nullptr) {
+    BKE_report(reports, RPT_ERROR, "Node-group rows need a material and a main database");
+    return nullptr;
+  }
+  PaintLayerNodeGroupTemplateKind template_kind;
+  if (!rna_paint_node_group_template_kind(kind, template_kind)) {
+    BKE_report(reports, RPT_ERROR, "Unknown node group kind");
+    return nullptr;
+  }
+  MaterialPaintLayer *anchor = (anchor_ptr != nullptr) ?
+                                   static_cast<MaterialPaintLayer *>(anchor_ptr->data) :
+                                   nullptr;
+  if (anchor != nullptr && !rna_paint_layer_in_stack(*ma, anchor)) {
+    BKE_report(reports, RPT_ERROR, "The anchor is not a paint layer of this material");
+    return nullptr;
+  }
+  /* The operator's own default, so a row added without a name reads the same as one added from
+   * the Add menu; the template falls back to it too. */
+  const char *row_name = (name != nullptr && name[0] != '\0') ? name : "Node Group";
+  /* Only the kinds whose owner is a row need one; a layer and a generator take the anchor as their
+   * placement and may start at the top of the stack. */
+  MaterialPaintLayer *owner = anchor;
+  if (kind == RNA_NODE_GROUP_FILTER || kind == RNA_NODE_GROUP_SOURCE_CORRECTION) {
+    if (owner == nullptr) {
+      owner = BKE_paint_layers_active_layer_get(*ma);
+    }
+    if (owner == nullptr) {
+      BKE_report(reports, RPT_ERROR, "The active row cannot carry corrections");
+      return nullptr;
+    }
+    /* A folder is allowed here, unlike the Outliner operator's stricter owner check: the generic
+     * `effect_add` accepts one, and a node-group correction should not be narrower than it. */
+  }
+  bool tree_created = false;
+  if (tree == nullptr) {
+    tree = BKE_paint_layers_node_group_template_ensure(*bmain, template_kind, name);
+    if (tree == nullptr) {
+      BKE_report(reports, RPT_ERROR, "Cannot create the node group template");
+      return nullptr;
+    }
+    tree_created = true;
+  }
+
+  MaterialPaintLayer *row = nullptr;
+  switch (kind) {
+    case RNA_NODE_GROUP_FILTER:
+      row = BKE_paint_layers_filter_add(*ma, owner, MA_PAINT_LAYER_FILTER_NODE_GROUP, row_name);
+      break;
+    case RNA_NODE_GROUP_SOURCE_LAYER:
+      row = BKE_paint_layers_add(*ma, row_name, anchor, PaintLayerPlace(place));
+      if (row != nullptr) {
+        /* A source row of the node-group kind: no records of its own (it reads, like a Material
+         * row), the definition assigned below. Written straight to the fields on purpose: BKE has
+         * no setter for switching a row's source, and a fresh row has no state a setter would have
+         * to retire. When a setter appears, this should hand the switch over to it. */
+        row->source = MA_PAINT_LAYER_SOURCE_NODE_GROUP;
+        row->kind_subtype = 0;
+      }
+      break;
+    case RNA_NODE_GROUP_SOURCE_CORRECTION:
+      row = BKE_paint_layers_correction_add(
+          *ma, owner, row_name, MA_PAINT_LAYER_SOURCE_NODE_GROUP);
+      break;
+    case RNA_NODE_GROUP_GENERATOR:
+      /* Unlike the Outliner's call, which always passes no anchor and Above, this Add takes the
+       * anchor and the place: #BKE_paint_layers_generator_add accepts both, so the requested
+       * placement is honoured and the row still gets its payload and schema from the same path the
+       * operator uses. That keeps the node-group row complete -- no field is written around it. */
+      row = BKE_paint_layers_generator_add(
+          *ma, MA_PAINT_LAYER_GENERATOR_NODE_GROUP, row_name, anchor, PaintLayerPlace(place));
+      break;
+    default:
+      break;
+  }
+  if (row == nullptr) {
+    BKE_report(reports, RPT_ERROR, "Cannot create the node group row");
+    if (tree_created) {
+      /* The template was made for this row: with no row there is nothing that reads it, so it
+       * leaves the file instead of sitting orphaned in `Main`. A tree the caller passed is theirs
+       * and stays. */
+      BKE_id_free(bmain, &tree->id);
+    }
+    return nullptr;
+  }
+  /* The definition first: the assignment seeds the row's parameters from the tree's interface, so
+   * the panel lists them before the first draw. */
+  if (!BKE_paint_layers_kind_tree_set(*ma, row, tree)) {
+    BKE_report(reports, RPT_ERROR, "Cannot assign the node group to the row");
+    if (kind == RNA_NODE_GROUP_FILTER || kind == RNA_NODE_GROUP_SOURCE_CORRECTION) {
+      BKE_paint_layers_correction_remove(*ma, row);
+    }
+    else {
+      BKE_paint_layers_remove(*ma, row);
+    }
+    if (tree_created) {
+      /* The assignment was refused, so the template never gained a user: it leaves the file. */
+      BKE_id_free(bmain, &tree->id);
+    }
+    return nullptr;
+  }
+  if (tree_created) {
+    /* The row holds its own user on the definition now; drop the creation user the new tree came
+     * with, so the instances are the only owners. A caller-supplied tree keeps its users: the
+     * caller still owns it. */
+    id_us_min(&tree->id);
+  }
+  /* Deliberately no #BKE_paint_layers_active_set: a type helper builds rows without moving the
+   * user's cursor, unlike the Outliner Add operator. */
+  WM_main_add_notifier(NC_MATERIAL | ND_SHADING, &ma->id);
+  WM_main_add_notifier(NC_NODE | NA_EDITED, &tree->id);
+  return row;
+}
+
 /* The ID Browser popover assigns a data-block to a pointer property of an ID, and an operator has
  * none, so "add a Material layer" is the assignment of this write-only property: reading it always
  * answers none, setting it adds a row that reads the picked material above the active row. */
@@ -3112,6 +3314,27 @@ static IDProperty **rna_MaterialPaintLayer_system_idprops(PointerRNA *ptr)
 {
   MaterialPaintLayer *layer = static_cast<MaterialPaintLayer *>(ptr->data);
   return &layer->system_properties;
+}
+
+/**
+ * The Python layer type's container, wrapped so its properties have UI data (`id_properties_ui`).
+ *
+ * The container is created by Python through the root because a plain IDProperty group made from
+ * Python carries none of the UI data the parameter sliders need; only this wrapper exposes it. The
+ * getter therefore reads and never creates: a row without one simply has no custom properties.
+ */
+static PointerRNA rna_MaterialPaintLayer_custom_properties_get(PointerRNA *ptr)
+{
+  MaterialPaintLayer *layer = static_cast<MaterialPaintLayer *>(ptr->data);
+  IDProperty *group = layer->system_properties;
+  if (group == nullptr || group->type != IDP_GROUP) {
+    return PointerRNA_NULL;
+  }
+  IDProperty *custom = IDP_GetPropertyFromGroup(group, BKE_PAINT_LAYER_TYPE_GROUP);
+  if (custom == nullptr || custom->type != IDP_GROUP) {
+    return PointerRNA_NULL;
+  }
+  return RNA_pointer_create_with_parent(*ptr, RNA_PropertyGroup, custom);
 }
 
 static void rna_MaterialPaintLayer_name_set(PointerRNA *ptr, const char *value)
@@ -4898,14 +5121,15 @@ static void rna_MaterialPaintLayer_mask_items_begin(CollectionPropertyIterator *
  * \{ */
 
 /** Kind parameters are the row's own scalars; the binding-marker group a smart-asset import
- * stores beside them is not one, and a group has no value a parameter could draw. The `_pl_`
- * prefix is reserved for a Python layer type's own metadata and parameters (see
+ * stores beside them is not one, and a group has no value a parameter could draw. The reserved
+ * prefix marks a Python layer type's own metadata and parameters (see
  * `bpy_extras.paint_layers`): they are the row's, not its kind's, and no kind reads them. */
 static bool rna_MaterialPaintLayerKindParam_group_skip(CollectionPropertyIterator * /*iter*/,
                                                        void *data)
 {
   const IDProperty *prop = static_cast<const IDProperty *>(data);
-  return prop->type == IDP_GROUP || strncmp(prop->name, "_pl_", 4) == 0;
+  return prop->type == IDP_GROUP ||
+         blender::StringRef(prop->name).startswith(BKE_PAINT_LAYER_TYPE_KEY_PREFIX);
 }
 
 static void rna_MaterialPaintLayer_kind_params_begin(CollectionPropertyIterator *iter,
@@ -9426,6 +9650,18 @@ static void rna_def_material_paint_layer(BlenderRNA *brna)
   RNA_def_property_ui_text(
       prop, "Kind Parameters", "The parameters of the row's kind, such as a filter's, in order");
 
+  /* Read-only: the nested group a Python layer type keeps its keys in. Created through the root by
+   * `bpy_extras.paint_layers`, because only this wrapper gives the values UI data; the property
+   * exists so scripts and panels read the container in a supported way instead of the debug-only
+   * `bl_system_properties_get`. */
+  prop = RNA_def_property(srna, "custom_properties", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "PropertyGroup");
+  RNA_def_property_pointer_funcs(
+      prop, "rna_MaterialPaintLayer_custom_properties_get", nullptr, nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Custom Properties", "The Python layer type's metadata and parameters");
+
   prop = RNA_def_property(srna, "mask_items", PROP_COLLECTION, PROP_NONE);
   RNA_def_property_struct_type(prop, "MaterialPaintLayer");
   RNA_def_property_collection_funcs(prop,
@@ -10330,6 +10566,79 @@ static void rna_def_material_paint_layers(BlenderRNA *brna, PropertyRNA *cprop)
                "Generator",
                "Which generator pattern the layer lays, with the Generator source");
   parm = RNA_def_pointer(func, "layer", "MaterialPaintLayer", "", "The newly created paint layer");
+  RNA_def_function_return(func, parm);
+
+  /* The node-group authoring pair: a definition tree shared by every row that reads it, and a row
+   * of one of the node-group kinds pointing at it. The Outliner operator is the UI path; these are
+   * the same shapes for a Python layer type. */
+  func = RNA_def_function(
+      srna, "node_group_template_new", "rna_Material_paint_layers_node_group_template_new");
+  RNA_def_function_ui_description(
+      func,
+      "Build a template definition tree for one of the node-group kinds. The tree is a standalone "
+      "node group in the file, shared live by every row that reads it; the returned tree keeps "
+      "the creation user of the new data-block, so the caller owns it until a row reads it "
+      "(node_group_add takes a user of its own) or the caller frees it");
+  RNA_def_function_flag(func, FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_enum(func,
+                      "kind",
+                      rna_enum_material_paint_node_group_kind_items,
+                      RNA_NODE_GROUP_FILTER,
+                      "Kind",
+                      "Which kind of row the tree serves");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_string(func,
+                 "name",
+                 nullptr,
+                 MAX_NAME,
+                 "Name",
+                 "Name of the definition tree, empty for the kind's default");
+  parm = RNA_def_pointer(func, "tree", "NodeTree", "", "The new definition tree");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "node_group_add", "rna_Material_paint_layers_node_group_add");
+  RNA_def_function_ui_description(
+      func,
+      "Add a row that reads a node group definition live: a filter, a layer, a correction or a "
+      "generator. A filter or a correction hangs on the anchor row (or the active row), a layer "
+      "or a generator is placed relative to it (none lands on top of the stack). With no tree a "
+      "template of the same kind is made and the row owns it; a given tree is shared, and the "
+      "caller keeps its user");
+  RNA_def_function_flag(func, FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_enum(func,
+                      "kind",
+                      rna_enum_material_paint_node_group_kind_items,
+                      RNA_NODE_GROUP_FILTER,
+                      "Kind",
+                      "Which kind of row to add");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_string(func,
+                 "name",
+                 nullptr,
+                 MAX_NAME,
+                 "Name",
+                 "Name of the new row, empty for the operator's default");
+  parm = RNA_def_pointer(
+      func,
+      "anchor",
+      "MaterialPaintLayer",
+      "",
+      "The row a filter or a correction hangs on, or the placement anchor of a layer or a "
+      "generator; none uses the active row / the top of the stack");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_RNAPTR);
+  RNA_def_parameter_clear_flags(parm, PROP_THICK_WRAP, ParameterFlag(0));
+  parm = RNA_def_enum(func,
+                      "place",
+                      rna_enum_material_paint_layer_place_items,
+                      0,
+                      "Place",
+                      "Where to put a layer or a generator relative to the anchor");
+  parm = RNA_def_pointer(func,
+                         "tree",
+                         "NodeTree",
+                         "",
+                         "The definition tree to read, or none to make a template the row owns");
+  parm = RNA_def_pointer(func, "layer", "MaterialPaintLayer", "", "The newly created row");
   RNA_def_function_return(func, parm);
 
   func = RNA_def_function(srna, "paste_correction", "rna_Material_paint_layers_paste_correction");

@@ -42,7 +42,6 @@
 #include "BKE_layer.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_icons.hh"
-#include "BKE_idprop.hh"
 #include "BKE_image.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_library.hh"
@@ -411,15 +410,7 @@ static bool paint_layer_row_is_adjustment_view(const MaterialPaintLayer &layer)
  */
 static int paint_layer_custom_icon(const MaterialPaintLayer &row, const int fallback)
 {
-  const IDProperty *group = row.system_properties;
-  if (group == nullptr || group->type != IDP_GROUP) {
-    return fallback;
-  }
-  const IDProperty *prop = IDP_GetPropertyFromGroup(group, "_pl_icon");
-  if (prop == nullptr || prop->type != IDP_STRING) {
-    return fallback;
-  }
-  const char *name = IDP_string_get(prop);
+  const char *name = BKE_paint_layers_system_prop_string_get(row, BKE_PAINT_LAYER_TYPE_ICON_KEY);
   int icon = fallback;
   if (name != nullptr && name[0] != '\0' &&
       RNA_enum_value_from_id(rna_enum_icon_items, name, &icon))

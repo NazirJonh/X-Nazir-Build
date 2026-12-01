@@ -2966,6 +2966,32 @@ float BKE_paint_layers_mask_contrast_apply(const float coverage, const float con
   return clamp_f((coverage - 0.5f) * contrast + 0.5f, 0.0f, 1.0f);
 }
 
+static const char *paint_layer_system_prop_string_get_from_group(const IDProperty *group,
+                                                                 const char *key)
+{
+  if (group == nullptr || group->type != IDP_GROUP) {
+    return nullptr;
+  }
+  const IDProperty *prop = IDP_GetPropertyFromGroup(group, key);
+  if (prop == nullptr || prop->type != IDP_STRING) {
+    return nullptr;
+  }
+  return IDP_string_get(prop);
+}
+
+const char *BKE_paint_layers_system_prop_string_get(const MaterialPaintLayer &row, const char *key)
+{
+  const IDProperty *root = row.system_properties;
+  if (root == nullptr || root->type != IDP_GROUP) {
+    return nullptr;
+  }
+  /* The container is the current format. A file written before it existed still has the key flat
+   * in the root until Python migrates the row, and this reader runs before Python does. */
+  const IDProperty *container = IDP_GetPropertyFromGroup(root, BKE_PAINT_LAYER_TYPE_GROUP);
+  const char *value = paint_layer_system_prop_string_get_from_group(container, key);
+  return value != nullptr ? value : paint_layer_system_prop_string_get_from_group(root, key);
+}
+
 float BKE_paint_layers_kind_param_get(const MaterialPaintLayer &item, const char *name)
 {
   const int index = paint_layer_kind_param_index(item, name);

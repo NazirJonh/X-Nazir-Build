@@ -5636,15 +5636,25 @@ static bool paint_layers_active_row_blocks_strokes(Object &ob,
 
 /**
  * The layered material's counterpart of the graph path of
- * #paint_material_images_ensure_writable_for_mask: the active row grows a map for every channel in
- * \a channel_mask it takes and has none for, and copies a map it shares with another row or reads
- * from a linked library before the stroke can write into it (copy-on-paint).
+ * #paint_material_images_ensure_writable_for_mask: the active row takes every channel in
+ * \a channel_mask it has a record for, and copies a map it shares with another row or reads from a
+ * linked library before the stroke can write into it (copy-on-paint).
  *
- * A layered material grows its description on the first stroke: the active row's record gets a
- * map, with no node touched. The stroke's invoke owns the undo group around this.
+ * A layered material used to grow its description on the first stroke: the active row's record got
+ * a map, with no node touched. The stroke's invoke owns the undo group around this.
+ *
+ * Growing happens when \a create_missing allows it: a stroke passes true, so the active row's
+ * record gets the map it lacks on the first stroke (a colour channel's map is minted transparent,
+ * laying nothing until painted). false is for a caller that wants only copy-on-paint plus the report
+ * of the channels it could not paint. Mask mode keeps growing at the stroke whatever the caller
+ * passes.
  */
 static PaintMaterialImagesEnsureResult paint_layers_images_ensure_writable_for_mask(
-    Main &bmain, Object &ob, const PaintModeSettings &mode_settings, const uint32_t channel_mask)
+    Main &bmain,
+    Object &ob,
+    const PaintModeSettings &mode_settings,
+    const uint32_t channel_mask,
+    const bool create_missing)
 {
   PaintMaterialImagesEnsureResult result;
   if (paint_layers_active_row_blocks_strokes(ob, mode_settings)) {
@@ -5654,6 +5664,9 @@ static PaintMaterialImagesEnsureResult paint_layers_images_ensure_writable_for_m
   /* The channels the row takes and that have no map yet. Collected first and resolved again one by
    * one below: adding a map edits the row, and a target points into its records. */
   const PaintLayersTargetMode mode = BKE_paint_layers_target_mode(&mode_settings);
+  /* A Mask stroke resolves the mask's own map, which keeps growing at the stroke: the mask is the
+   * canvas of that mode, not a layer the user assembles first. */
+  const bool allow_create = create_missing || mode == PaintLayersTargetMode::Mask;
   Vector<int> channels;
   for (const MaterialPaintChannelInfo &info : BKE_paint_material_channels()) {
     if (!info.stores_image() ||
@@ -5682,9 +5695,21 @@ static PaintMaterialImagesEnsureResult paint_layers_images_ensure_writable_for_m
       continue;
     }
     const Image *image = BKE_paint_layers_target_image(target);
+    if (image == nullptr) {
+      /* A map is grown here only when the caller allows it: a stroke starts on what exists, and
+       * the user adds a map through the Add Paint Slot dialog. A channel left without one is
+       * reported through #PaintMaterialImagesEnsureResult::missing_channels. */
+      if (allow_create) {
+        channels.append(info.channel);
+      }
+      else {
+        result.missing_channels |= 1u << int(info.channel);
+      }
+      continue;
+    }
     /* A map another row shares, or one from a linked library, is copied by
      * #BKE_paint_layers_target_ensure_writable before the stroke writes into it. */
-    if (image == nullptr || image->id.us > 1 || ID_IS_LINKED(&image->id)) {
+    if (image->id.us > 1 || ID_IS_LINKED(&image->id)) {
       channels.append(info.channel);
     }
   }
@@ -5710,10 +5735,15 @@ static PaintMaterialImagesEnsureResult paint_layers_images_ensure_writable_for_m
  * The shared body of both public entry points, so both the brush and the shape path get it.
  */
 static PaintMaterialImagesEnsureResult paint_material_images_ensure_writable_for_mask(
-    Main &bmain, Object &ob, PaintModeSettings &mode_settings, const uint32_t channel_mask)
+    Main &bmain,
+    Object &ob,
+    PaintModeSettings &mode_settings,
+    const uint32_t channel_mask,
+    const bool create_missing)
 {
   if (BKE_paint_layers_active_material_get(&ob) != nullptr) {
-    return paint_layers_images_ensure_writable_for_mask(bmain, ob, mode_settings, channel_mask);
+    return paint_layers_images_ensure_writable_for_mask(
+        bmain, ob, mode_settings, channel_mask, create_missing);
   }
 
   BKE_paint_material_channel_cache_invalidate(BKE_object_material_get(&ob, ob.actcol));
@@ -5800,7 +5830,8 @@ PaintMaterialImagesEnsureResult BKE_paint_material_images_ensure_writable(
     Object &ob,
     const BrushMaterialPaint &brush_paint,
     PaintModeSettings &mode_settings,
-    const int visible_material_channels)
+    const int visible_material_channels,
+    const bool create_missing)
 {
   uint32_t mask = 0;
   for (const MaterialPaintChannelInfo &info : BKE_paint_material_channels()) {
@@ -5810,13 +5841,19 @@ PaintMaterialImagesEnsureResult BKE_paint_material_images_ensure_writable(
       mask |= (1u << int(info.channel));
     }
   }
-  return paint_material_images_ensure_writable_for_mask(bmain, ob, mode_settings, mask);
+  return paint_material_images_ensure_writable_for_mask(
+      bmain, ob, mode_settings, mask, create_missing);
 }
 
 PaintMaterialImagesEnsureResult BKE_paint_material_images_ensure_writable_for_channels(
-    Main &bmain, Object &ob, PaintModeSettings &mode_settings, const uint32_t channel_mask)
+    Main &bmain,
+    Object &ob,
+    PaintModeSettings &mode_settings,
+    const uint32_t channel_mask,
+    const bool create_missing)
 {
-  return paint_material_images_ensure_writable_for_mask(bmain, ob, mode_settings, channel_mask);
+  return paint_material_images_ensure_writable_for_mask(
+      bmain, ob, mode_settings, channel_mask, create_missing);
 }
 
 void BKE_paint_material_enable_added_visible_channels(Paint &paint, const int added_channel_bits)

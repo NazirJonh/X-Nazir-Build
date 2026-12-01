@@ -136,6 +136,24 @@ inline uint64_t mesh_map_hash_string(uint64_t h, const StringRef text)
   return mesh_map_hash_bytes(h, text.data(), text.size());
 }
 
+/**
+ * Fold what an ID_OBJECT map writes for \a ob in \a ma: the custom colour when a record names it,
+ * else the stable name-hash colour. The low-poly and every high-poly source fold through here, so
+ * editing a source's colour invalidates the map like editing the low-poly's own does.
+ * \a ob must be the original object, since the records name originals
+ * (#BKE_mesh_maps_id_color_find).
+ */
+uint64_t mesh_map_hash_id_object(uint64_t h, const Material &ma, const Object &ob)
+{
+  float custom_color[3];
+  if (BKE_mesh_maps_id_color_find(ma, ob, custom_color)) {
+    /* A distinct marker keeps a custom colour from colliding with a name spelled like its bytes. */
+    h = mesh_map_hash_mix(h, 0x4944434F4C4F5231ull);
+    return mesh_map_hash_bytes(h, custom_color, sizeof(custom_color));
+  }
+  return mesh_map_hash_string(h, StringRef(ob.id.name + 2));
+}
+
 template<typename T> uint64_t mesh_map_hash_span(uint64_t h, const Span<T> span)
 {
   return mesh_map_hash_bytes(h, span.data(), size_t(span.size()) * sizeof(T));
@@ -818,11 +836,13 @@ void BKE_mesh_maps_object_hash(const Object &ob_eval,
    * is taken from the evaluated one; resolve it once for the colour and the source lookups below. */
   const Object *ob_orig = DEG_get_original(&ob_eval);
   if (type == MA_MESH_MAP_ID_OBJECT) {
-    h = mesh_map_hash_string(h, StringRef(ob_eval.id.name + 2));
-    float custom_color[3];
-    if (ob_orig != nullptr && BKE_mesh_maps_id_color_find(ma, *ob_orig, custom_color)) {
-      /* The colour is what the bake writes, so a custom record is part of the claim. */
-      h = mesh_map_hash_bytes(h, custom_color, sizeof(custom_color));
+    /* The colour the map writes for this object is what the claim is about, custom record or
+     * stable name hash; an object without an original spelling keeps the name it has. */
+    if (ob_orig != nullptr) {
+      h = mesh_map_hash_id_object(h, ma, *ob_orig);
+    }
+    else {
+      h = mesh_map_hash_string(h, StringRef(ob_eval.id.name + 2));
     }
   }
 
@@ -850,7 +870,13 @@ void BKE_mesh_maps_object_hash(const Object &ob_eval,
       const float4x4 rel = math::invert(mat_low) * hp_ref->object_to_world();
       h = mesh_map_hash_bytes(h, rel.ptr(), sizeof(float4x4));
       if (ELEM(type, MA_MESH_MAP_ID_OBJECT, MA_MESH_MAP_ID_MATERIAL)) {
-        h = mesh_map_hash_string(h, StringRef(hp->id.name + 2));
+        if (type == MA_MESH_MAP_ID_OBJECT) {
+          /* The bake colours the hit source by its custom record, so that record is content. */
+          h = mesh_map_hash_id_object(h, ma, *hp);
+        }
+        else {
+          h = mesh_map_hash_string(h, StringRef(hp->id.name + 2));
+        }
       }
     }
     if (cage != nullptr) {

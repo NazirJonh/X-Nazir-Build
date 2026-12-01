@@ -29,6 +29,7 @@
 #include "IMB_interp.hh"
 
 #include <cfloat>
+#include <string>
 
 #include "DNA_screen_types.h"
 
@@ -541,6 +542,30 @@ bool paint_layers_row_takes_no_fill_stroke(const MaterialPaintLayer *row,
   return row != nullptr &&
          BKE_paint_layers_target_mode(&settings) == PaintLayersTargetMode::Content &&
          BKE_paint_layers_row_is_fill(*row);
+}
+
+void paint_layers_missing_maps_report(const uint32_t missing_channels, ReportList *reports)
+{
+  if (missing_channels == 0 || reports == nullptr) {
+    return;
+  }
+  std::string names;
+  for (const MaterialPaintChannelInfo &info : BKE_paint_material_channels()) {
+    if ((missing_channels & (1u << int(info.channel))) == 0) {
+      continue;
+    }
+    if (!names.empty()) {
+      names += ", ";
+    }
+    names += info.ui_name;
+  }
+  if (names.empty()) {
+    return;
+  }
+  BKE_reportf(reports,
+              RPT_WARNING,
+              TIP_("The active layer has no map for %s -- add one with the Add Paint Slot button"),
+              names.c_str());
 }
 
 bool paint_layers_stroke_gate_report(bContext &C,

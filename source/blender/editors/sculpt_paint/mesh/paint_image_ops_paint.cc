@@ -49,6 +49,8 @@
 
 #include "BLT_translation.hh"
 
+#include "DNA_ID.h"
+
 #include "ED_paint.hh"
 #include "ED_screen.hh"
 #include "ED_undo.hh"
@@ -1550,6 +1552,12 @@ static void gradient_draw_line(bContext * /*C*/,
  * of their own: the first Ctrl+Z after the stroke reverts only the paint, and cancelling the stroke
  * keeps the maps for a retry instead of recreating them.
  *
+ * A stroke grows the maps its channels need before the dabs start: a row without a map gets one
+ * here, and a colour channel's new map is minted transparent, so the first stroke paints over what
+ * is below instead of covering it with an opaque neutral. A map another row shares or one from a
+ * linked library is copied (copy-on-paint) first. (The mask target keeps growing at the stroke; the
+ * mask is the canvas of that mode.)
+ *
  * Projection paint writes the channel of the active texture slot of every layered material the
  * object has; the Image Editor writes the channels its brush enables on the active material, like
  * the Sculpt Mode canvas does.
@@ -1612,10 +1620,21 @@ static bool texture_paint_prepare_layered_maps(bContext *C,
         continue;
       }
       if (BKE_paint_layers_target_image(target) != nullptr) {
+        /* A map another row shares, or one from a linked library, is copied before the stroke
+         * writes into it; a map of the row's own needs nothing here. */
+        Image *image = BKE_paint_layers_target_image(target);
+        if (image->id.us > 1 || ID_IS_LINKED(&image->id)) {
+          if (BKE_paint_layers_target_ensure_writable(
+                  *bmain, target, paint_mode.new_channel_image_size) != nullptr)
+          {
+            created++;
+          }
+        }
         continue;
       }
-      /* The slot names a channel the user chose to paint, so a row that has no record for it yet
-       * gets one together with the map. */
+      /* The slot names a channel the user chose to paint, so a row that has no map for it gets
+       * one now. The map is minted transparent for a colour channel, so the first stroke paints
+       * over what is below instead of covering it with an opaque neutral. */
       if (BKE_paint_layers_target_ensure_writable(
               *bmain, target, paint_mode.new_channel_image_size) != nullptr)
       {

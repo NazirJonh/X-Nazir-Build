@@ -2146,6 +2146,12 @@ struct PaintMaterialImagesEnsureResult {
   /** Number of Image maps newly created this call. */
   int created = 0;
   /**
+   * The channels of a layered material's active row that had no map and were not grown, because
+   * the caller passed #create_missing as false. A caller that asks for the report passes them on
+   * instead of silently painting nothing. Zero when creation was allowed.
+   */
+  uint32_t missing_channels = 0;
+  /**
    * True only when the ensured channels already carried more than one distinct non-nil
    * #Image::paint_layer_id AND at least one new Image was created this call, i.e. the new maps
    * were put in a freshly minted layer. Only #PAINT_OT_material_paint_images_ensure acts on this
@@ -2158,19 +2164,29 @@ struct PaintMaterialImagesEnsureResult {
  * Create missing Principled maps for every channel this brush currently writes to. Maps created in
  * one call are tagged with a single #Image::paint_layer_id (see the spec).
  *
- * A layered material grows its description instead: the active row gets a map for every channel
+ * A layered material handles its description instead: the active row takes a map for every channel
  * the brush writes and the row has a record for (a record that is switched off, or a channel the row
- * lacks, is left alone). No #Image::paint_layer_id is written: the map's owner is the description.
+ * lacks, is left alone), unless \a create_missing is false (see below). No #Image::paint_layer_id is
+ * written: the map's owner is the description.
  * This is an ID creation and a persistent side effect, deliberately not part of the stroke's undo
  * step: callers run it in the stroke's invoke, before that step opens. Cancelling the stroke or
  * undoing its paint keeps the maps, so a retry does not recreate them.
+ *
+ * \param create_missing: when false, a layered row's channel without a map is not grown: the call
+ * only copies maps another row shares or reads from a linked library (copy-on-paint), and reports
+ * the channels it left without a map through
+ * #PaintMaterialImagesEnsureResult::missing_channels. Stroke-init passes true -- a stroke grows the
+ * maps its channels need, and a colour channel's new map is minted transparent so it never covers
+ * what lies below. A caller that only wants the report passes false. A Mask stroke always grows:
+ * the mask map is the canvas of that mode.
  */
 PaintMaterialImagesEnsureResult BKE_paint_material_images_ensure_writable(
     Main &bmain,
     Object &ob,
     const BrushMaterialPaint &brush_paint,
     PaintModeSettings &mode_settings,
-    int visible_material_channels);
+    int visible_material_channels,
+    bool create_missing = true);
 
 /**
  * Same as #BKE_paint_material_images_ensure_writable, but for an explicit set of channels
@@ -2185,7 +2201,11 @@ PaintMaterialImagesEnsureResult BKE_paint_material_images_ensure_writable(
  * shape path agree on it.
  */
 PaintMaterialImagesEnsureResult BKE_paint_material_images_ensure_writable_for_channels(
-    Main &bmain, Object &ob, PaintModeSettings &mode_settings, uint32_t channel_mask);
+    Main &bmain,
+    Object &ob,
+    PaintModeSettings &mode_settings,
+    uint32_t channel_mask,
+    bool create_missing = true);
 
 /**
  * When channels are newly shown in a #Paint's visible material channels, also enable

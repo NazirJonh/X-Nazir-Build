@@ -768,8 +768,11 @@ bool leaf_participates(const Material &ma, const MaterialPaintLayer &layer, int 
 bool row_participates(const Material &ma, const MaterialPaintLayer &layer, int channel);
 
 /**
- * The channels \a ma wires at all, in channel order: a channel nothing participates in gets no
- * output, so the material keeps whatever the user had on that Principled input.
+ * The channels \a ma wires at all, in channel order. Normally a channel nothing participates in gets
+ * no output, so the material keeps whatever the user had on that Principled input; a stack with no
+ * participating row at all (an empty fresh stack) wires every channel of its set from the channel
+ * bottom instead, so the generated group is connected rather than leaving the Principled on its own
+ * values.
  */
 Vector<int> paint_layers_wired_channels(const Material &ma);
 

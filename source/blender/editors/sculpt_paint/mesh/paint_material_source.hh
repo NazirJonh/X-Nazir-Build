@@ -332,6 +332,14 @@ bool paint_layers_status_report(Material &ma,
                                 ReportList *reports);
 
 /**
+ * Report the channels #BKE_paint_material_images_ensure_writable left without a map because the
+ * caller asked it not to grow one (#PaintMaterialImagesEnsureResult::missing_channels): the active
+ * layer paints nothing for them until the user adds the map. Nothing for an empty mask, a null
+ * \a reports or a mask naming no known channel.
+ */
+void paint_layers_missing_maps_report(uint32_t missing_channels, ReportList *reports);
+
+/**
  * The Curve Patch half of #paint_layers_stroke_gate_report: decide what a stroke with \a brush
  * does on the active row when that row is a Curve Patch effect. Used by itself for callers whose
  * brush does not paint into the layer maps (a geometry brush: the lock/hidden half of the gate

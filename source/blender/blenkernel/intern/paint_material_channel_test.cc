@@ -1346,6 +1346,66 @@ TEST_F(PaintMaterialChannelTest, layered_height_map_is_a_float_data_map)
   EXPECT_STREQ(height_map->colorspace_settings.name, data_space);
 }
 
+TEST_F(PaintMaterialChannelTest, layered_color_map_mints_transparent)
+{
+  Object *ob = add_mesh_object("TransparentMintOb");
+  Material *ma = BKE_material_add(bmain, "TransparentMintMat");
+  MaterialPaintLayer *row = paint_material_channel_test_add_layered_row(bmain, *ob, *ma);
+  ASSERT_NE(row, nullptr);
+
+  PaintModeSettings mode_settings{};
+  mode_settings.canvas_source = PAINT_CANVAS_SOURCE_MATERIAL;
+  mode_settings.new_channel_image_size = PAINT_NEW_CHANNEL_IMAGE_SIZE_256;
+  const int visible_channels = paint_material_channel_test_default_visibility();
+
+  BrushMaterialPaint brush_paint{};
+  brush_paint.channels[PAINT_MATERIAL_CHANNEL_BASE_COLOR].use = 1;
+
+  const PaintMaterialImagesEnsureResult res = BKE_paint_material_images_ensure_writable(
+      *bmain, *ob, brush_paint, mode_settings, visible_channels);
+  EXPECT_EQ(res.created, 1);
+  EXPECT_EQ(res.missing_channels, 0u) << "an explicit creator grows the map it was asked for";
+
+  Image *map = paint_material_channel_test_row_map(*row, PAINT_MATERIAL_CHANNEL_BASE_COLOR);
+  ASSERT_NE(map, nullptr);
+  /* A colour channel's alpha is its coverage: a fresh map is premultiplied-transparent, so the
+   * stack below shows through every texel no stroke has covered. */
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(map, nullptr, &lock);
+  ASSERT_NE(ibuf, nullptr);
+  ASSERT_NE(ibuf->byte_data(), nullptr);
+  const uchar *p = ibuf->byte_data();
+  EXPECT_EQ(p[0], 0);
+  EXPECT_EQ(p[1], 0);
+  EXPECT_EQ(p[2], 0);
+  EXPECT_EQ(p[3], 0);
+  BKE_image_release_ibuf(map, ibuf, lock);
+}
+
+TEST_F(PaintMaterialChannelTest, layered_stroke_does_not_grow_a_missing_map)
+{
+  Object *ob = add_mesh_object("NoGrowOb");
+  Material *ma = BKE_material_add(bmain, "NoGrowMat");
+  MaterialPaintLayer *row = paint_material_channel_test_add_layered_row(bmain, *ob, *ma);
+  ASSERT_NE(row, nullptr);
+
+  PaintModeSettings mode_settings{};
+  mode_settings.canvas_source = PAINT_CANVAS_SOURCE_MATERIAL;
+  mode_settings.new_channel_image_size = PAINT_NEW_CHANNEL_IMAGE_SIZE_256;
+  const int visible_channels = paint_material_channel_test_default_visibility();
+
+  BrushMaterialPaint brush_paint{};
+  brush_paint.channels[PAINT_MATERIAL_CHANNEL_BASE_COLOR].use = 1;
+
+  /* A caller can ask for no growth: the channel it cannot paint is reported instead of a map being
+   * minted, which is what a UI check that wants the list of missing maps does. Strokes pass true. */
+  const PaintMaterialImagesEnsureResult res = BKE_paint_material_images_ensure_writable(
+      *bmain, *ob, brush_paint, mode_settings, visible_channels, /*create_missing=*/false);
+  EXPECT_EQ(res.created, 0);
+  EXPECT_NE(res.missing_channels & (1u << int(PAINT_MATERIAL_CHANNEL_BASE_COLOR)), 0u);
+  EXPECT_EQ(paint_material_channel_test_row_map(*row, PAINT_MATERIAL_CHANNEL_BASE_COLOR), nullptr);
+}
+
 TEST_F(PaintMaterialChannelTest, a_partial_alpha_height_texel_decodes_to_its_straight_value)
 {
   Object *ob = add_mesh_object("HeightAlphaOb");

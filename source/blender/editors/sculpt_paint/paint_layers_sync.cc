@@ -17,9 +17,13 @@
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_target.hh"
 #include "BKE_paint_material_sync.hh"
+#include "BKE_paint_types.hh"
 #include "BKE_report.hh"
 
+#include "BLI_utildefines.h"
+
 #include "DNA_material_types.h"
+#include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
 #include "ED_paint.hh"
@@ -111,17 +115,31 @@ void paint_stack_mask_edit_enter(bContext &C, Material &material, const bUUID &m
 
 void paint_stack_mask_brush_tool_activate(bContext &C)
 {
-  /* A mask is added to be painted: the Projection Frame tool that a Projection Box placement left
-   * in the hand cannot do that. Any other tool stays, the user picked it. */
-  Paint *paint = BKE_paint_get_active_from_context(&C);
-  Brush *mask_brush = (paint != nullptr) ? paint->brush : nullptr;
-  /* The brush bindings alone would leave the toolbar on the frame tool, as that tool accepts any
-   * brush type: the toolbar is switched explicitly. */
-  if (!projection::ED_paint_projection_frame_tool_leave_for_brush(&C)) {
+  /* A mask is added to be painted: whatever tool the hand holds -- a Projection Frame that a
+   * Projection Box placement left there, the Gradient tool of a gradient row, or any other pick --
+   * it yields to the Mask brush, and the toolbar follows the brush's own tool. Only a paint mode
+   * can hold a mask brush, so outside one there is nothing to put in the hand. */
+  const Object *object = CTX_data_active_object(&C);
+  if (object == nullptr || (object->mode & (OB_MODE_SCULPT | OB_MODE_TEXTURE_PAINT)) == 0) {
     return;
   }
+  /* The layer mask is painted in Sculpt Mode and in the Image Editor's Texture Paint. Texture
+   * Paint 3D paints no mask: its tool change would either be a no-op or take the content brush's
+   * tool away (see #toolsystem_brush_activate_from_toolref_for_object_paint), so it is skipped
+   * here like #WM_toolsystem_activate_brush_and_tool skips it. */
+  const PaintMode paint_mode = BKE_paintmode_get_active_from_context(&C);
+  if (!ELEM(paint_mode, PaintMode::Sculpt, PaintMode::Texture2D)) {
+    return;
+  }
+  Paint *paint = BKE_paint_get_active_from_context(&C);
+  Brush *mask_brush = (paint != nullptr) ? paint->brush : nullptr;
+  /* The Projection Frame tool remembers the tool to give back: the Mask brush is the user's pick
+   * now, so the memory is dropped before the switch. */
+  projection::ED_paint_projection_frame_tool_leave_for_brush(&C);
   if (mask_brush != nullptr) {
-    /* Switching the tool may restore that tool's last brush, so the Mask brush is put back. */
+    /* Switching the tool may restore that tool's last brush, so the Mask brush is put back. While
+     * the target is the mask, a tool switch never reads the content bindings
+     * (#toolsystem_mask_brush_activate_for_tool), so the Mask brush survives the detour. */
     WM_toolsystem_activate_brush_and_tool(&C, paint, mask_brush);
   }
 }

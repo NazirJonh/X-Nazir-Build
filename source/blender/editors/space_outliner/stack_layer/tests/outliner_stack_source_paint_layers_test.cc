@@ -1077,6 +1077,34 @@ TEST_F(OutlinerStackPaintLayersSourceTest, a_colourless_fill_previews_a_sphere_b
   EXPECT_EQ(row.preview_slots[1].icon, int(ICON_MOD_MASK));
 }
 
+TEST_F(OutlinerStackPaintLayersSourceTest, a_gradient_with_a_mask_shows_no_extra_content_slot)
+{
+  /* A Generator row already previews the pattern through its own slot, which opens the content
+   * section. The mask's fallback content slot -- the one a folder needs to leave the mask -- would
+   * otherwise sit beside it as a second, meaningless brush icon. */
+  PaintLayerAddParams params;
+  params.name = "Gradient";
+  params.kind = PaintLayerAddKind::Gradient;
+  MaterialPaintLayer *gradient = BKE_paint_layers_add_with_policy(*material, params);
+  ASSERT_NE(gradient, nullptr);
+  ASSERT_NE(BKE_paint_layers_mask_add(*material, gradient, 0.5f), nullptr);
+
+  Vector<StackRow> rows;
+  paint_stack_rows_from_description(*material, PAINT_MATERIAL_CHANNEL_BASE_COLOR, rows);
+  ASSERT_EQ(rows.size(), 1u);
+  const StackRow &row = rows[0];
+  ASSERT_EQ(row.preview_slots.size(), 2u);
+  EXPECT_EQ(row.preview_slots[0].section_id, "CHANNELS");
+  EXPECT_NE(row.preview_slots[0].icon, int(ICON_BRUSHES_ALL))
+      << "the Generator's own slot switches to the content";
+  EXPECT_EQ(row.preview_slots[1].section_id, "MASK");
+  EXPECT_EQ(row.preview_slots[1].icon, int(ICON_MOD_MASK));
+  for (const StackRowPreview &slot : row.preview_slots) {
+    EXPECT_NE(slot.icon, int(ICON_FILE_REFRESH))
+        << "a fresh Generator has never rendered a stale cache to refresh";
+  }
+}
+
 TEST_F(OutlinerStackPaintLayersSourceTest, white_mask_slot_keeps_the_clip_icon_once_it_has_a_map)
 {
   MaterialPaintLayer *layer = add_layer("A");

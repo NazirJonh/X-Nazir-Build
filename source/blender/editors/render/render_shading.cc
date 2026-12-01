@@ -61,7 +61,7 @@
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_edit.hh"
-#include "BKE_paint_layers_target.hh"
+#include "BKE_paint_layers_generate.hh"
 #include "BKE_paint_material_sync.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
@@ -967,12 +967,10 @@ static wmOperatorStatus new_layered_material_exec(bContext *C, wmOperator *op)
   PaintLayerAddParams add_params;
   add_params.name = has_base_color ? "Base Color" : "Layer";
   MaterialPaintLayer *base = BKE_paint_layers_add_with_policy(*ma, add_params);
-  if (has_base_color) {
-    /* The default grey gives the row a look like any other new material until something is
-     * painted into it. Without the channel there is no record to hold it. */
-    const float base_color[4] = {0.8f, 0.8f, 0.8f, 1.0f};
-    BKE_paint_layers_channel_set_value(*ma, base, PAINT_MATERIAL_CHANNEL_BASE_COLOR, base_color);
-  }
+  /* The row starts empty: its records keep the transparent value a fresh record has and no map is
+   * made here. The user grows the maps through the Add Paint Slot button (or the first stroke, for
+   * the mask), exactly as a Paint row added to an existing stack does -- a layer that has never
+   * been painted lays nothing down. */
   BKE_paint_layers_active_set(*ma, base->marker);
   /* The new base row is the one the stack shows: follow it with the Projection Frame tool, like a
    * stack row click does. */
@@ -984,21 +982,16 @@ static wmOperatorStatus new_layered_material_exec(bContext *C, wmOperator *op)
     int &cursor = scene->toolsettings->paint_mode.stack_layer_channel;
     cursor = BKE_paint_layers_channel_clamp_to_set(*ma, cursor);
   }
-  /* The new material has no mask yet, so the first map is content. The Stack takes its channel from
-   * the active texture-paint slot instead: both name "the channel being painted", through the
-   * cursor the user set here and through the slot the brush writes there. */
-  const int first_channel = (scene != nullptr) ?
-                                scene->toolsettings->paint_mode.stack_layer_channel :
-                                int(PAINT_MATERIAL_CHANNEL_BASE_COLOR);
-  BKE_paint_layers_active_channel_map_ensure(
-      *bmain,
-      *ma,
-      first_channel,
-      PaintLayersTargetMode::Content,
-      scene ? scene->toolsettings->paint_mode.new_channel_image_size :
-              int(PAINT_NEW_CHANNEL_IMAGE_SIZE_4K));
 
   new_material_assign(C, *bmain, *ma, ptr, prop, ob);
+
+  /* Build and wire the generated node group now. The Add runs outside the event loop, and until
+   * the stack's tree is generated the Principled keeps its own socket values -- a material with an
+   * empty stack would show the default surface instead of the (nothing-laying) stack. The map the
+   * user paints first is created later, so this is the only chance to connect the group before the
+   * first draw. */
+  BKE_paint_layers_regenerate_tagged(*bmain);
+  CTX_data_ensure_evaluated_depsgraph(C);
 
   /* The base layer is already active, so a brush in a paint mode needs no opt-in button. */
   if (Paint *paint = BKE_paint_get_active_from_context(C)) {

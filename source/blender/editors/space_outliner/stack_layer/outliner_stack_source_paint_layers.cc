@@ -301,14 +301,20 @@ void paint_issue_slots_append(const Span<PaintLayersIssue> issues,
  * The bake status of \a layer, shown on the row it is about: a cache that exists but no longer
  * stands for the row's description (the same answer the Bake panel gives through the active row's
  * #BKE_paint_layers_bake_is_valid) says "rendering or out of date", so the stack itself tells
- * which rows' caches the debounce still owes. No slot while the row carries no bake at all: a
- * row that was never baked has no cache to go stale, and its first bake lands with one.
+ * which rows' caches the debounce still owes. No slot while the row carries no bake at all, and
+ * none for a cache that has never rendered: a generator row creates its maps together with the row
+ * (a zero hash says the first bake is still owed), and that first bake is not a stale cache.
  */
 void paint_bake_stale_slot_append(const Material &material,
                                   const MaterialPaintLayer &layer,
                                   StackRow &row)
 {
   if (layer.bake == nullptr || BKE_paint_layers_bake_is_valid(material, layer)) {
+    return;
+  }
+  if (layer.bake->hash[0] == 0 && layer.bake->hash[1] == 0) {
+    /* Precreated maps that no bake has filled yet: there is no older result the row stopped
+     * matching, so the row is not out of date. */
     return;
   }
   StackRowPreview stale;
@@ -1088,13 +1094,14 @@ void paint_stack_rows_append(const Material &material,
     /* The mask: a slot of its own, whose click switches the brush to it, and the section that slot
      * reveals. Its switch rides on the row, so a switched-off mask is kept and listed. */
     if (const MaterialPaintLayer *mask = BKE_paint_layers_mask_base(layer)) {
-      if (folder || adjustment || layer.source == MA_PAINT_LAYER_SOURCE_GENERATOR ||
+      if (folder || adjustment ||
           (layer.source == MA_PAINT_LAYER_SOURCE_MATERIAL && layer.material == nullptr))
       {
         /* The slot that switches back to the content, ahead of the mask's. The row icon stays in
          * front of it, as it does for a folder with no mask; these rows have no map of their own to
          * show in a slot, so without this one the brush could not leave the mask. A Material row
-         * with a source switches with its own preview slot, which opens the same section. */
+         * with a source and a Generator row switch with their own preview slot, which opens the
+         * same section. */
         StackRowPreview content_slot;
         content_slot.section_id = "CHANNELS";
         content_slot.icon = ICON_BRUSHES_ALL;
@@ -3226,12 +3233,14 @@ class PaintLayersStackSource final : public StackSource,
        * asks there for the Paint Brush. */
       blender::ed::sculpt_paint::ED_paint_layers_curve_patch_row_seed_curve(*created->curve_patch);
     }
-    /* The row the stack shows changed: the Projection Frame tool follows it first, so a row that
-     * is both a volume projection and a Gradient ends up with the Gradient tool, like the stack
-     * row click. */
-    sculpt_paint::projection::ED_paint_projection_frame_tool_activate_if_needed(
-        &C, material, created);
-    sculpt_paint::paint_stack_gradient_tool_activate(C, created);
+    /* The row the stack shows changed: the tool follows it, exactly as a stack row click does. */
+    sculpt_paint::paint_stack_row_tool_follow(C, material, created);
+    /* A mask correction is the mask the user means to paint: the Mask brush's tool goes in the
+     * hand, like a mask Add does. A row that keeps a tool of its own (a Gradient's ramp) already
+     * has the right one in hand. */
+    if (is_mask_correction && !sculpt_paint::paint_stack_row_keeps_tool(*created)) {
+      sculpt_paint::paint_stack_mask_brush_tool_activate(C);
+    }
     /* The map the user is about to paint -- the active slot's, or the Paint mask correction's -- is
      * made together with the row, so the first stroke already lands in it; the other channels get
      * theirs when they are used. A Fill mask correction keeps no map of its own until it is painted,

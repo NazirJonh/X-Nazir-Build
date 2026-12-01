@@ -162,7 +162,7 @@ TEST_F(PaintLayersGenerateTest, regenerate_builds_group_instance_and_principled)
   EXPECT_FALSE(BLI_uuid_is_nil(ma->paint_layers_owner_uid));
 }
 
-TEST_F(PaintLayersGenerateTest, unpainted_default_channels_are_not_generated)
+TEST_F(PaintLayersGenerateTest, unpainted_default_channels_wire_the_stack_from_the_bottom)
 {
   MaterialPaintLayer *layer = BKE_paint_layers_add(
       *ma, "Paint", nullptr, PaintLayerPlace::Above);
@@ -170,18 +170,21 @@ TEST_F(PaintLayersGenerateTest, unpainted_default_channels_are_not_generated)
   BKE_paint_layers_default_channels_apply(*ma, *layer);
   ASSERT_GT(layer->channels_num, 0);
 
-  /* Records with no map and no coverage lay nothing down, so nothing is wired and the material
-   * keeps what the user had on its Principled inputs. */
+  /* Records with no map and no coverage lay nothing down, but the stack still drives the material's
+   * set channels from their bottom: an empty stack must not leave the Principled fed by its own
+   * socket values, unconnected to the stack. No row group is built -- no row participates. */
   ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *ma));
   ASSERT_NE(ma->paint_layers_tree, nullptr);
   ma->paint_layers_tree->ensure_interface_cache();
-  EXPECT_TRUE(ma->paint_layers_tree->interface_outputs().is_empty());
+  EXPECT_TRUE(interface_has_socket(*ma->paint_layers_tree, "Result Base Color", true));
+  EXPECT_TRUE(interface_has_socket(*ma->paint_layers_tree, "Result Roughness", true));
   EXPECT_EQ(layer_tree_count(*bmain), 0);
   bNodeSocket *base_color = principled_input("Base Color");
   ASSERT_NE(base_color, nullptr);
-  EXPECT_TRUE(base_color->directly_linked_links().is_empty());
+  EXPECT_FALSE(base_color->directly_linked_links().is_empty());
 
-  /* A value with coverage is a row that takes part: its channel is wired, with no map behind it. */
+  /* A value with coverage is a row that takes part: its channel alone is wired, with no map behind
+   * it, and the other set channels stop being wired from the bottom. */
   const float value[4] = {0.2f, 0.4f, 0.6f, 1.0f};
   ASSERT_TRUE(BKE_paint_layers_channel_set_value(
       *ma, layer, PAINT_MATERIAL_CHANNEL_BASE_COLOR, value));

@@ -468,6 +468,22 @@ bool paint_stack_row_activate(bContext &C,
  */
 void paint_stack_gradient_tool_activate(bContext &C, const MaterialPaintLayer *layer);
 
+/**
+ * Make the tool follow the row the stack shows: the Projection Frame tool for a projected row,
+ * then the Gradient tool for a Gradient row. The Add and the row activation both call this, so
+ * they use the same order; the frame goes first and the Gradient last, so a row that is both ends
+ * up with the Gradient tool. Entering a Curve Patch row's session belongs to the activation only
+ * and is not done here.
+ */
+void paint_stack_row_tool_follow(bContext &C, Material &material, const MaterialPaintLayer *layer);
+
+/**
+ * True when \a layer is edited with a tool of its own, which a mask activation must leave in the
+ * hand: a Gradient row is painted with the Gradient tool even when its target is the mask, as that
+ * is what paints its ramp. A row type that gains a tool of its own adds itself here.
+ */
+bool paint_stack_row_keeps_tool(const MaterialPaintLayer &layer);
+
 /** The dedicated `PaintVector <-> CurvePatchDocument` converter (the shapes converter produces a
  * `VectorDocument`, not this document). Only `PAINT_VECTOR_ITEM_CURVE_PATCH` items are read;
  * Shape items keep their indices untouched on the way back. Each patch remembers its item index in

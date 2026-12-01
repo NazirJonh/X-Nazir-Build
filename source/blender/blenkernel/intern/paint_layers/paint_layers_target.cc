@@ -875,6 +875,13 @@ Image *BKE_paint_layers_target_ensure_writable(Main &bmain,
   else if (new_channel_fill_linear != nullptr) {
     copy_v4_v4(fill, new_channel_fill_linear);
   }
+  else if (info.is_color && BKE_paint_material_channel_tracks_content_alpha(channel)) {
+    /* A colour channel's alpha is its coverage, and a fresh record is transparent: it takes part
+     * but lays nothing down until painted. The first map keeps that -- the stack below shows
+     * through every texel no stroke has covered. A scalar has no coverage to keep and reads its
+     * neutral below. */
+    zero_v4(fill);
+  }
   else {
     /* The same table the composite starts from, so a first stroke on Specular or Roughness fills
      * the rest of the map with the neutral mid value instead of a zero that darkens the whole mesh. */

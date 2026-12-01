@@ -884,8 +884,10 @@ bool paint_stack_target_mode_set(bContext &C, ePaintLayerTargetMode mode);
 
 /**
  * Start working on a mask just added for a layer: make \a mask_marker the active row and Mask the
- * paint target. When the Projection Frame tool of a Projection Box placement is still active, the
- * Mask brush's own tool takes over so the mask can be painted right away; any other tool stays.
+ * paint target, and put the Mask brush's own tool in the hand so the mask can be painted right
+ * away. Whatever tool was active yields -- the Projection Frame of a Projection Box placement, the
+ * Gradient tool of a gradient row, or any other pick. Outside a paint mode there is no brush to
+ * hold, so the tool is left alone.
  */
 void paint_stack_mask_edit_enter(bContext &C, Material &material, const bUUID &mask_marker);
 

@@ -398,6 +398,10 @@ bool source_channel_adoptable(const int channel)
 Vector<int> paint_layers_wired_channels(const Material &ma)
 {
   Vector<int> wired;
+  /* A material without a stack is driven by its own graph, not by a channel set. */
+  if (!BKE_paint_layers_is_layered(ma)) {
+    return wired;
+  }
   for (const MaterialPaintChannelInfo &info : BKE_paint_material_channels()) {
     /* A folder owns no records, so a channel is wired exactly when some leaf, at any depth, takes
      * part in it. */
@@ -414,8 +418,14 @@ Vector<int> paint_layers_wired_channels(const Material &ma)
   /* A stack that composites over the material's own graph wires every channel of its set: each one
    * needs a `Source <channel>` interface input and a chain lane, even where no row takes part, or
    * the graph's contribution to a channel the set offers would be dropped instead of passed
-   * through to the Principled. */
-  if ((ma.paint_layers_flag & MA_PAINT_LAYERS_SOURCE_GRAPH) != 0) {
+   * through to the Principled.
+   *
+   * A stack with no participating row at all -- a fresh material's empty Paint row, every row
+   * switched off -- gets the same treatment: without a lane the generated group would expose no
+   * result and the Principled would stay fed by its own socket values, unconnected to the stack.
+   * The set's channels are wired from the channel bottom instead. */
+  const bool source_graph = (ma.paint_layers_flag & MA_PAINT_LAYERS_SOURCE_GRAPH) != 0;
+  if (source_graph || wired.is_empty()) {
     const uint32_t set = BKE_paint_layers_channel_set_mask_get(ma);
     for (const MaterialPaintChannelInfo &info : BKE_paint_material_channels()) {
       const int channel = int(info.channel);

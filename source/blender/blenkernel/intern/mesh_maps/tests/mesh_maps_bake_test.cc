@@ -3049,6 +3049,35 @@ TEST_F(MeshMapBakeTest, fill_id_from_high_poly_respects_custom_color)
 }
 
 /**
+ * A high-poly source's custom colour is what the bake writes for it, so the content hash must fold
+ * the colour: a colour edit has to invalidate the low-poly's ID map like a name change does.
+ */
+TEST_F(MeshMapBakeTest, id_object_hash_folds_high_poly_custom_color)
+{
+  Material *ma = add_material("IdHashMat");
+  Object *low = add_simple_object("LowHash", add_quad_two_uv("LowHashMesh"), ma);
+  Object *high = add_simple_object("HighHash", add_quad_two_uv("HighHashMesh"), ma);
+  ObjectMeshMapSource *source = BKE_mesh_maps_source_ensure(*low, *ma);
+  ASSERT_NE(source, nullptr);
+  source->high_poly = high;
+
+  uint32_t before[2] = {};
+  BKE_mesh_maps_object_hash(*low, *ma, MA_MESH_MAP_ID_OBJECT, before);
+
+  MaterialMeshMapIdColor *record = BKE_mesh_maps_id_color_ensure(*ma, *high);
+  ASSERT_NE(record, nullptr);
+  record->color[0] = 0.25f;
+  uint32_t named[2] = {};
+  BKE_mesh_maps_object_hash(*low, *ma, MA_MESH_MAP_ID_OBJECT, named);
+  EXPECT_NE(memcmp(before, named, sizeof(before)), 0);
+
+  record->color[0] = 0.75f;
+  uint32_t recolored[2] = {};
+  BKE_mesh_maps_object_hash(*low, *ma, MA_MESH_MAP_ID_OBJECT, recolored);
+  EXPECT_NE(memcmp(named, recolored, sizeof(named)), 0);
+}
+
+/**
  * The atlas copies of one type are never bake sources: the Packing compose resolves each channel's
  * atlas through #BKE_mesh_maps_slot_find, so the source is the source type's primary (uid 0) atlas
  * even while a copy of that type holds different pixels, and the Curvature Normal Filter reads the

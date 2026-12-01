@@ -3398,6 +3398,19 @@ void paint_stack_gradient_tool_activate(bContext &C, const MaterialPaintLayer *l
   saved_tool_id.clear();
 }
 
+bool paint_stack_row_keeps_tool(const MaterialPaintLayer &layer)
+{
+  return BKE_paint_layers_gradient_supported(layer);
+}
+
+void paint_stack_row_tool_follow(bContext &C, Material &material, const MaterialPaintLayer *layer)
+{
+  /* The frame tool follows the row first, so a row that is both a volume projection and a Gradient
+   * ends up with the Gradient tool. */
+  projection::ED_paint_projection_frame_tool_activate_if_needed(&C, material, layer);
+  paint_stack_gradient_tool_activate(C, layer);
+}
+
 /** Whether a free-standing Curve Patch session (3D or 2D) is alive, so the active row must not
  * change: it has no effect row to keep its curves in, so it writes into the layer that was active
  * when it started and that layer must not change under it. A session owned by an effect row never
@@ -3510,6 +3523,14 @@ static CurvePatchStrokeTarget curve_patch_layer_stroke_target_apply(bContext &C,
   /* A 2D effect is edited in the Image Editor; the brush in hand is irrelevant there and the
    * stroke-target table would otherwise refuse a brush that cannot stamp a patch. */
   if (curve_patch_layer_row_space(row) == MA_CURVE_PATCH_SPACE_2D) {
+    /* Not a brush stroke: the 2D entry itself runs this gate for its lock/hidden half, and a
+     * shape carries its own checks (the same rule the table below applies). Entering the tool
+     * from here would recurse into the very entry that is still running -- each round pushes the
+     * same activate/activate_2d/gate frames again until the stack is exhausted -- so hand the
+     * decision back to the caller, exactly as the 3D table answers #Allow for a null brush. */
+    if (brush == nullptr) {
+      return CurvePatchStrokeTarget::Allow;
+    }
     if (curve_patch_layer_activate(C, material, row)) {
       BKE_report(reports, RPT_INFO, TIP_("The 2D Curve Patch opened in the Image Editor"));
       return CurvePatchStrokeTarget::Redirect;
@@ -3660,11 +3681,12 @@ bool paint_stack_row_activate(bContext &C,
       effect->curve_patch->vectors->active_item = curve_item_index;
     }
   }
-  /* The Projection Frame tool follows the row first, so a row that is both a volume projection and
-   * a Gradient ends up with the Gradient tool, like before the frame tool existed. */
-  projection::ED_paint_projection_frame_tool_activate_if_needed(
-      &C, material, BKE_paint_layers_find(material, row_marker));
-  paint_stack_gradient_tool_activate(C, BKE_paint_layers_find(material, row_marker));
+  /* The tool follows the row exactly as a fresh Add makes it follow: the frame tool first, the
+   * Gradient last. */
+  paint_stack_row_tool_follow(C, material, BKE_paint_layers_find(material, row_marker));
+  /* The Mask brush is not put in the hand here: a row click only moves the target, and a user who
+   * paints a mask with another tool (a Gradient's ramp) keeps it. The Add is the different case --
+   * it is the user asking to paint the mask it just made (see #paint_stack_row_keeps_tool). */
   if (MaterialPaintLayer *active = BKE_paint_layers_find(material, row_marker);
       active != nullptr && active->source == MA_PAINT_LAYER_SOURCE_CURVE_PATCH)
   {

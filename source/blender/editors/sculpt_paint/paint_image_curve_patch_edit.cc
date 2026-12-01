@@ -506,6 +506,12 @@ static wmOperatorStatus curve_patch_edit_invoke(bContext *C,
   if (session == nullptr) {
     return OPERATOR_CANCELLED;
   }
+  /* A running invocation already owns `op->customdata`: a Space switch may re-invoke the editor
+   * while its modal is still up, and replacing that pointer would drop the previous modal and its
+   * bookkeeping instead of handing the switch to it. */
+  if (op->customdata != nullptr) {
+    return OPERATOR_CANCELLED;
+  }
 
   op->customdata = MEM_new<ImageCurvePatchModal>(__func__, *session, op->reports);
 

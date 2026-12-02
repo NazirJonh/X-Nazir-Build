@@ -101,7 +101,7 @@ BLI_STATIC_ASSERT(MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_ID_MATERIAL].emit_tree_bu
 /* The DNA layout rule: every member aligned to its size and the struct size a multiple of 8;
  * makesdna enforces it when the SDNA is built, but this pins the C++ layout too, so an edit that
  * breaks the rule also fails every normal compile of the bake bookkeeping. */
-BLI_STATIC_ASSERT(sizeof(MaterialMeshMapSlot) == 120, "MaterialMeshMapSlot DNA 8-byte alignment");
+BLI_STATIC_ASSERT(sizeof(MaterialMeshMapSlot) == 192, "MaterialMeshMapSlot DNA 8-byte alignment");
 BLI_STATIC_ASSERT(sizeof(ObjectMeshMapSource) == 72, "ObjectMeshMapSource DNA 8-byte alignment");
 BLI_STATIC_ASSERT(sizeof(ObjectMeshMapState) == 240, "ObjectMeshMapState DNA 8-byte alignment");
 BLI_STATIC_ASSERT(offsetof(ObjectMeshMapState, slot_uid) == 36,
@@ -1844,8 +1844,10 @@ Image *BKE_mesh_maps_bake_atlas_ensure_slot(Main &bmain,
     return nullptr;
   }
   image->alpha_mode = IMA_ALPHA_STRAIGHT;
-  /* The atlas lands on this copy's slot, not the type's primary: copies own their images. */
+  /* The atlas lands on this copy's slot, not the type's primary: copies own their images. A fresh
+   * atlas invalidates the curvature ladder built from the previous one. */
   if (slot.image != nullptr) {
+    BKE_mesh_maps_curvature_levels_clear(&bmain, slot);
     id_us_min(&slot.image->id);
   }
   slot.image = image;

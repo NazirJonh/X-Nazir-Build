@@ -5284,6 +5284,14 @@ bool BKE_paint_layers_set_source(Material &ma,
   {
     return false;
   }
+  /* The base mask never becomes a generator: it is the Multiply item of the row's own mask, built
+   * from its record without a generator's branch, so a kind there would lay in the CPU composite
+   * alone. Leaving a generator the file carries is not refused: that switch is the fix-back. */
+  if (source == MA_PAINT_LAYER_SOURCE_GENERATOR &&
+      (layer->flag & MA_PAINT_LAYER_MASK_BASE) != 0)
+  {
+    return false;
+  }
   if (layer->source == source) {
     return true;
   }

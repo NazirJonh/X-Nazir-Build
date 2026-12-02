@@ -38,6 +38,7 @@
 #include "BKE_paint_layers_composite.hh"
 #include "BKE_paint_layers_generate.hh"
 #include "BKE_paint_layers_generator.hh"
+#include "BKE_paint_layers_tile.hh"
 #include "BKE_paint_material_composite.hh"
 
 #include "BLI_hash.h"
@@ -85,6 +86,10 @@ class GraphInterpreter {
   /** What an Attribute node reading the object's mask record returns, the shader's per-object
    * value: 0 for a missing record, which is "nothing hidden". */
   float object_mask_value = 0.0f;
+  /** The UV offset of the tile the reference texel sits in: a tiled atlas reads the tile the
+   * coordinate's integer part names, as a real Image Texture does. Zero is the base tile. */
+  float uv_offset_x = 0.0f;
+  float uv_offset_y = 0.0f;
 
   /** The value a group-input output socket carries: the instance's matching input socket. */
   RGBA instance_input(const char *identifier) const
@@ -265,6 +270,114 @@ class GraphInterpreter {
     return out;
   }
 
+  /** Whether \a image carries the data role, the mark #make_image_data gives an atlas. */
+  static bool image_is_data(const Image *image)
+  {
+    if (image == nullptr) {
+      return false;
+    }
+    return STREQ(image->colorspace_settings.name,
+                 IMB_colormanagement_role_colorspace_name_get(COLOR_ROLE_DATA));
+  }
+
+  /**
+   * The Image Texture read bilinearly at `(u, v)` with Extend clamping, the way a mesh-map atlas
+   * is sampled: the taps stay raw -- bytes over 255, or the stored floats of a float atlas, the
+   * bake writing its mesh maps float -- the atlas being data (Non-Color) whose value is the R the
+   * CPU's copy carries, and the alpha is full so the straightening is the identity. The
+   * Curvature generator's pattern reads its atlas this way, and the CPU factor reads its copy the
+   * same way, which is the parity this fixture holds the graph to. A tiled atlas is read on the
+   * tile the UV names, the local coordinate within it.
+   */
+  RGBA sample_image_extend_at(Image *image, float u, float v, const char *output) const
+  {
+    RGBA out;
+    if (image == nullptr) {
+      return out;
+    }
+    ImageUser iuser;
+    BKE_imageuser_default(&iuser);
+    const int tile_number = PAINT_TILE_NUMBER_BASE + int(floorf(u)) + 10 * int(floorf(v));
+    if (BKE_image_get_tile(image, tile_number) != nullptr) {
+      iuser.tile = tile_number;
+    }
+    else if (image->source == IMA_SRC_TILED) {
+      /* The GPU's tiled lookup answers a tile the image does not hold with this sentinel
+       * (#node_tex_tile_linear), not with the base tile: the micro taps must see it too. */
+      if (STREQ(output, "Alpha")) {
+        return {1.0f, 1.0f, 1.0f, 1.0f};
+      }
+      return {1.0f, 0.0f, 1.0f, 1.0f};
+    }
+    if (image->source == IMA_SRC_TILED) {
+      /* A tiled lookup names the tile above and reads the local coordinate inside it; a plain
+       * image's UV stays whole and the Extend clamp below holds it at the border texel. */
+      u -= floorf(u);
+      v -= floorf(v);
+    }
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(image, &iuser, &lock);
+    if (ibuf == nullptr || ibuf->x <= 0 || ibuf->y <= 0) {
+      if (ibuf != nullptr) {
+        BKE_image_release_ibuf(image, ibuf, lock);
+      }
+      return out;
+    }
+    const bool is_float = (ibuf->byte_buffer.data == nullptr && ibuf->float_buffer.data != nullptr);
+    if (!is_float && ibuf->byte_buffer.data == nullptr) {
+      BKE_image_release_ibuf(image, ibuf, lock);
+      return out;
+    }
+    const int channels = ibuf->channels == 0 ? 4 : ibuf->channels;
+    const auto tap_at = [&](const int tx, const int ty, float r_tap[4]) {
+      if (is_float) {
+        const float *p = ibuf->float_buffer.data + (int64_t(ty) * ibuf->x + tx) * channels;
+        r_tap[0] = p[0];
+        r_tap[1] = (channels > 1) ? p[1] : p[0];
+        r_tap[2] = (channels > 2) ? p[2] : p[0];
+        r_tap[3] = (channels > 3) ? p[3] : 1.0f;
+        return;
+      }
+      const uchar *p = ibuf->byte_data() + (int64_t(ty) * ibuf->x + tx) * channels;
+      r_tap[0] = float(p[0]) / 255.0f;
+      r_tap[1] = float((channels > 1) ? p[1] : p[0]) / 255.0f;
+      r_tap[2] = float((channels > 2) ? p[2] : p[0]) / 255.0f;
+      r_tap[3] = (channels > 3) ? float(p[3]) / 255.0f : 1.0f;
+    };
+    const float su = u * float(ibuf->x) - 0.5f;
+    const float sv = v * float(ibuf->y) - 0.5f;
+    const int x0 = int(floorf(su));
+    const int y0 = int(floorf(sv));
+    const float fx = su - float(x0);
+    const float fy = sv - float(y0);
+    const auto clamp_at = [](const int i, const int n) {
+      return std::clamp(i, 0, n - 1);
+    };
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (const int dy : {0, 1}) {
+      for (const int dx : {0, 1}) {
+        const int tx = clamp_at(x0 + dx, ibuf->x);
+        const int ty = clamp_at(y0 + dy, ibuf->y);
+        float tap[4];
+        tap_at(tx, ty, tap);
+        const float weight = (dx != 0 ? fx : 1.0f - fx) * (dy != 0 ? fy : 1.0f - fy);
+        for (const int k : IndexRange(4)) {
+          sum[k] += tap[k] * weight;
+        }
+      }
+    }
+    BKE_image_release_ibuf(image, ibuf, lock);
+    if (STREQ(output, "Alpha")) {
+      out.r = out.g = out.b = out.a = sum[3];
+      return out;
+    }
+    out.r = sum[0];
+    out.g = sum[1];
+    out.b = sum[2];
+    out.a = sum[3];
+    return out;
+  }
+
   /** The reference grid is 4x4, the size of the fixture's solid images. */
   static constexpr float kGridSize = 4.0f;
 
@@ -308,14 +421,27 @@ class GraphInterpreter {
         const bNodeSocket *vector = bke::node_find_socket(mutable_node, SOCK_IN, "Vector"_ustr);
         if (vector != nullptr && !vector->directly_linked_links().is_empty()) {
           const RGBA uv = eval_socket(*vector);
-          return sample_image_at(id_cast<Image *>(node.id), uv.r, uv.g, out_identifier);
+          const NodeTexImage *storage = static_cast<const NodeTexImage *>(node.storage);
+          Image *image = id_cast<Image *>(node.id);
+          if (storage != nullptr && storage->extension == SHD_IMAGE_EXTENSION_EXTEND &&
+              image_is_data(image))
+          {
+            /* The mesh-map atlases read Extend and raw: the Curvature generator's atlas is data,
+             * its value the R the CPU's copy carries, no colorspace on the way. */
+            return sample_image_extend_at(image, uv.r, uv.g, out_identifier);
+          }
+          return sample_image_at(image, uv.r, uv.g, out_identifier);
         }
         return sample_image(id_cast<Image *>(node.id), out_identifier);
       }
       case SH_NODE_TEX_COORD:
         /* The reference texel's centre in UV space. The projection chains read this as the Object
-         * output too: the reference surface is the flat grid whose object XY is its UV. */
-        return {(float(x) + 0.5f) / kGridSize, (float(y) + 0.5f) / kGridSize, 0.0f, 1.0f};
+         * output too: the reference surface is the flat grid whose object XY is its UV. The tile
+         * offset shifts the whole UV, so a tiled image lookup reads the tile the shader would. */
+        return {(float(x) + 0.5f) / kGridSize + uv_offset_x,
+                (float(y) + 0.5f) / kGridSize + uv_offset_y,
+                0.0f,
+                1.0f};
       case SH_NODE_TEX_WHITE_NOISE: {
         /* The deband's hash family at the reference texel, the W carrying which pass reads: a
          * noise stable for the texel, of the same shape the CPU composite lays. The shader itself
@@ -1087,6 +1213,8 @@ class GraphInterpreter {
     child.y = y;
     child.parent = this;
     child.object_mask_value = object_mask_value;
+    child.uv_offset_x = uv_offset_x;
+    child.uv_offset_y = uv_offset_y;
     group->ensure_topology_cache();
     group->ensure_interface_cache();
     const bNode *output = active_group_output(*group);
@@ -1166,6 +1294,9 @@ class PaintLayersGraphEvalTest : public bke::BlenderGTestBase {
   /** The value an object-mask Attribute node reads in #graph_pixel, see
    * #GraphInterpreter::object_mask_value. */
   float object_mask_value = 0.0f;
+  /** The UV tile offset #graph_pixel gives the graph, see #GraphInterpreter::uv_offset_x. */
+  float uv_offset_x = 0.0f;
+  float uv_offset_y = 0.0f;
 
   void SetUp() override
   {
@@ -1420,6 +1551,8 @@ class PaintLayersGraphEvalTest : public bke::BlenderGTestBase {
     interpreter.x = x;
     interpreter.y = y;
     interpreter.object_mask_value = object_mask_value;
+    interpreter.uv_offset_x = uv_offset_x;
+    interpreter.uv_offset_y = uv_offset_y;
     return interpreter.eval_result(result_name(channel));
   }
 

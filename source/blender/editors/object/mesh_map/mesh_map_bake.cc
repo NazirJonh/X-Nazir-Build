@@ -2070,8 +2070,48 @@ void mesh_map_bake_commit_current(MeshMapBakeJob &job, MeshMapBakePairState &pai
   BKE_mesh_maps_bake_state_commit(
       *state, pair.start_hash, now_hash, int(BLI_time_now_seconds_i()));
   job.baked_num++;
+  /* The bake's completion is a material event on the CPU side too: the evaluated copy re-reads
+   * the atlas only after a shading tag, and a generator waiting for this bake rebuilds on the
+   * update the tag schedules (a new-image bake tagged the rebuild at the slot's swap already). */
+  DEG_id_tag_update(&ma->id, ID_RECALC_SHADING | ID_RECALC_SYNC_TO_EVAL);
   WM_main_add_notifier(NC_IMAGE | NA_EDITED, atlas);
   WM_main_add_notifier(NC_MATERIAL | ND_SHADING, ma);
+}
+
+/**
+ * Rebuild the Curvature ladder once for the material, after the run wrote its atlas tiles. The
+ * ladder is derived from the atlas, so it is not rebuilt as every pair commits on the main thread:
+ * a rebake into an atlas that already had the right resolution keeps the same image and the key
+ * would still match, so drop the ladder of every curvature slot this run wrote first and let the
+ * material-wide ensure rebuild all of them from the atlases just committed. Called by the wmJob's
+ * `end` callback and by the synchronous `exec` path, which never runs that callback.
+ */
+void mesh_map_bake_curvature_levels_rebuild(MeshMapBakeJob &job)
+{
+  Material *ma = mesh_map_bake_find_material(job);
+  if (ma == nullptr) {
+    return;
+  }
+  bool rebuilt = false;
+  /* Only the pairs the run got to commit: a cancelled run leaves the rest with their old ladder
+   * and their atlas untouched. */
+  for (const int i : IndexRange(job.current)) {
+    const MeshMapBakePairState &pair = job.pairs[i];
+    if (pair.failed || pair.type != MA_MESH_MAP_CURVATURE) {
+      continue;
+    }
+    if (MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find_uid(*ma, pair.type, pair.slot_uid)) {
+      BKE_mesh_maps_curvature_levels_clear(job.bmain, *slot);
+      rebuilt = true;
+    }
+  }
+  if (!rebuilt) {
+    return;
+  }
+  BKE_mesh_maps_curvature_levels_ensure_material(*job.bmain, *ma);
+  /* The ladder is structure the generator's topology hash reads, and it landed after the commit's
+   * own tag: tag again so the graph that is waiting rebuilds with the levels in place. */
+  DEG_id_tag_update(&ma->id, ID_RECALC_SHADING | ID_RECALC_SYNC_TO_EVAL);
 }
 
 /**
@@ -2230,6 +2270,7 @@ void mesh_map_bake_end(void *customdata)
     mesh_map_bake_commit_current(*job, job->pairs[job->current]);
     job->current++;
   }
+  mesh_map_bake_curvature_levels_rebuild(*job);
   mesh_map_bake_world_free(job->world);
   mesh_map_bake_finalize(*job, cancelled);
 }
@@ -2401,6 +2442,8 @@ wmOperatorStatus mesh_map_bake_run_sync(MeshMapBakeJob *job)
     job->current++;
   }
   mesh_map_bake_world_free(job->world);
+  /* The synchronous path has no wmJob `end` callback, so it rebuilds the ladder here. */
+  mesh_map_bake_curvature_levels_rebuild(*job);
   G.is_rendering = was_rendering;
   G.is_break = false;
   mesh_map_bake_finalize(*job, job->stop_requested.load(std::memory_order_relaxed));

@@ -16,11 +16,16 @@
 #include "BKE_paint_material_composite.hh"
 
 #include "BKE_colorband.hh"
+#include "BKE_image.hh"
+#include "BKE_main.hh"
+#include "BKE_mesh_maps.hh"
 #include "BKE_paint_layers_generator.hh"
 #include "BKE_paint_layers_generator_registry.hh"
 #include "BKE_paint_layers_gradient.hh"
 
+#include "BLI_array.hh"
 #include "BLI_hash.hh"
+#include "BLI_index_range.hh"
 #include "BLI_math_base.h"
 #include "BLI_math_base.hh"
 #include "BLI_math_vector.h"
@@ -28,17 +33,25 @@
 #include "BLI_noise.hh"
 #include "BLI_procedural_texture.hh"
 #include "BLI_span.hh"
+#include "BLI_task.hh"
 #include "BLI_utildefines.h"
+#include "BLI_vector.hh"
 
+#include "DNA_image_types.h"
 #include "DNA_material_types.h"
 #include "DNA_node_types.h"
 
-#include "paint_layers/paint_layers_kind.hh"
+#include "IMB_imbuf_types.hh"
+
 #include "paint_layers/paint_layers_generator_registry_intern.hh"
+#include "paint_layers/paint_layers_intern.hh"
+#include "paint_layers/paint_layers_kind.hh"
+#include "paint_layers/paint_layers_runtime_intern.hh"
 #include "paint_material_composite_internal.hh"
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 
 namespace blender {
 
@@ -64,6 +77,50 @@ using GeneratorParams = std::array<float, PAINT_MATERIAL_COMPOSITE_GENERATOR_PAR
 static bool generator_dimension_2d(const int16_t space)
 {
   return space == MA_PAINT_LAYER_GRADIENT_SPACE_UV;
+}
+
+/**
+ * One channel of a mesh-map atlas, bilinearly read at the texel-centre UV with Extend clamping --
+ * the way the graph's Image Texture (also Extend) reads the same atlas, and the way
+ * #composite_resample_mesh_map spells the mesh maps' read. The channel rides the interleaved
+ * buffer, so the read starts at its offset and steps the atlas' own channel count. The bilinear
+ * weights and the two reads per axis are the generic sampler's own, spelled out here because the
+ * generic one writes every channel of the atlas out -- four floats for an RGBA -- and a single
+ * float out parameter would take them all into the caller's stack.
+ */
+static float mesh_map_atlas_sample(const PaintMaterialMeshMapAtlas &atlas,
+                                   const float u,
+                                   const float v,
+                                   const int channel)
+{
+  BLI_assert(channel >= 0 && channel < atlas.channels_num);
+  BLI_assert(!atlas.channels.is_empty() && atlas.width > 0 && atlas.height > 0);
+  const float su = u * float(atlas.width) - 0.5f;
+  const float sv = v * float(atlas.height) - 0.5f;
+  /* The generic sampler's #wrap_coord under Extend: inside the image the texel itself, past an
+   * edge the edge texel, before the first the first. */
+  const auto wrap_extend = [](const float x, const int size) {
+    if (x >= 0.0f) {
+      return (x < float(size)) ? int(x) : size - 1;
+    }
+    return 0;
+  };
+  const int x1 = wrap_extend(su, atlas.width);
+  const int x2 = wrap_extend(su + 1.0f, atlas.width);
+  const int y1 = wrap_extend(sv, atlas.height);
+  const int y2 = wrap_extend(sv + 1.0f, atlas.height);
+  const int64_t stride = atlas.channels_num;
+  const auto texel = [&](const int x, const int y) {
+    return atlas.channels.data() + (int64_t(atlas.width) * y + x) * stride + channel;
+  };
+  const float a = su - std::floor(su);
+  const float b = sv - std::floor(sv);
+  const float ma_mb = (1.0f - a) * (1.0f - b);
+  const float a_mb = a * (1.0f - b);
+  const float ma_b = (1.0f - a) * b;
+  const float a_b = a * b;
+  return ma_mb * texel(x1, y1)[0] + a_mb * texel(x2, y1)[0] + ma_b * texel(x1, y2)[0] +
+         a_b * texel(x2, y2)[0];
 }
 
 static float generator_factor_noise(const GeneratorParams &params,
@@ -317,6 +374,335 @@ float paint_layer_generator_grunge_cpu_factor(const PaintMaterialCompositeGradie
       coordinate, gradient.params, generator_dimension_2d(gradient.space));
 }
 
+float paint_layer_generator_curvature_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                 const float3 &coordinate)
+{
+  const PaintMaterialMeshMapAtlas *atlas = gradient.mesh_map_atlas.atlas.get();
+  if (atlas == nullptr || atlas->channels.is_empty() || atlas->width <= 0 || atlas->height <= 0) {
+    /* No atlas baked: the describe refuses such a row, so this only guards a hand-built item. */
+    return 0.0f;
+  }
+  const auto sample_red = [&](const PaintMaterialMeshMapAtlas &map) {
+    if (map.channels.is_empty() || map.width <= 0 || map.height <= 0) {
+      return 0.0f;
+    }
+    return mesh_map_atlas_sample(map, coordinate.x, coordinate.y, 0);
+  };
+  const float blur = gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR];
+  /* The ladder: level zero is the atlas itself, level i is copy i-1. A missing level falls back
+   * to the atlas, so a partly baked ladder still reads the row's own curvature. */
+  float levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM];
+  levels[0] = sample_red(*atlas);
+  for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
+    const PaintMaterialMeshMapAtlas *level = gradient.mesh_map_levels[i].atlas.get();
+    levels[i + 1] = (level != nullptr) ? sample_red(*level) : levels[0];
+  }
+  const float bands[PAINT_LAYER_GEN_CURVATURE_BANDS_NUM] = {
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_SHARP],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_FINE],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_SOFT],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_MEDIUM],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_LARGE],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_BIG],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_HUGE]};
+  float curvature = paint_layer_generator_curvature_bands(levels, bands, blur);
+
+  /* The micro curvature the secondary normal atlas adds: four neighbours at the reported radius,
+   * blended in by the intensity. A bake with no image at all reads as no micro detail; a tile the
+   * atlas does not hold blends the neutral half, the answer the graph's missing-tile colour gives,
+   * so a partly baked UDIM keeps the two sides in step. */
+  const float micro_intensity = gradient.params[PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY];
+  if (micro_intensity > 0.0f) {
+    const PaintMaterialMeshMapAtlas *secondary = gradient.mesh_map_atlas_secondary.atlas.get();
+    const bool has_tile = secondary != nullptr && secondary->channels_num >= 3 &&
+                          !secondary->channels.is_empty() && secondary->width > 0 &&
+                          secondary->height > 0;
+    if (has_tile || gradient.mesh_map_atlas_secondary_missing_tile) {
+      float micro = 0.5f;
+      if (has_tile) {
+        /* A full Global Blur widens the taps over the whole level span, the design's r_eff. */
+        const float radius =
+            gradient.params[PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS] *
+            (1.0f + PAINT_LAYERS_CURVATURE_MICRO_BLUR_GROWTH * blur *
+                        float(PAINT_LAYERS_CURVATURE_LEVELS_NUM));
+        const float u = coordinate.x;
+        const float v = coordinate.y;
+        float right[3];
+        float left[3];
+        float up[3];
+        float down[3];
+        for (const int c : IndexRange(3)) {
+          right[c] = mesh_map_atlas_sample(*secondary, u + radius, v, c);
+          left[c] = mesh_map_atlas_sample(*secondary, u - radius, v, c);
+          up[c] = mesh_map_atlas_sample(*secondary, u, v + radius, c);
+          down[c] = mesh_map_atlas_sample(*secondary, u, v - radius, c);
+        }
+        micro = paint_layer_generator_curvature_from_normals(
+            right, left, up, down, gradient.params[PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE]);
+      }
+      curvature += (micro - curvature) * clamp_f(micro_intensity, 0.0f, 1.0f);
+    }
+  }
+
+  curvature = paint_layer_generator_curvature_side(
+      curvature, int(gradient.params[PAINT_LAYER_GEN_CURVATURE_MODE]));
+  curvature = paint_layer_generator_levels_apply(
+      curvature,
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_CONTRAST],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_INVERT] != 0.0f);
+  return paint_layer_generator_curvature_balance(
+      curvature, gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE]);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name The mesh-map generators' atlas
+ *
+ * The baked mesh maps the mesh-map generators read: the material's shared atlas of one type
+ * (#paint_layer_generator_mesh_map_atlas_type names it per kind), copied to an owned
+ * channel buffer a describe can hand its payload and the payload can hand its factor. The copies
+ * a composite pass shares live in the pass's #PaintLayersMeshMapAtlasCache, keyed by the image,
+ * its tile, the image's #ImageRuntime::pixel_version and the colorspace tag: a re-bake writes new
+ * pixels in place and marks them, so the next describe reads the new bake rather than the old one
+ * without probing the texels. The described payload holds its copy's strong reference, so a copy
+ * lives exactly as long as the stacks that were made of it. A pass naming a #Main also reads the
+ * session's own weak map of the same key (#PaintLayersMeshMapAtlasSessionCache), so a copy one
+ * describe left serves the describes after it without a fresh pixel copy.
+ * \{ */
+
+/** The atlas' copied channels, read into the owned buffer the factor bilinearly samples. A
+ * scalar atlas contributes its R alone; a vector one its RGB. The bytes are read raw over 255
+ * -- what the graph's Image Texture gives a Non-Color image -- so the two sides agree whatever
+ * the atlas' storage; the bake makes its atlases float anyway.
+ *
+ * NOTE: The whole tile is copied, one channel or three, although the factor may read only a part
+ * of it: that is a deliberate compromise for a preview cache, and the copy could be narrowed to
+ * the rectangle actually read if the memory ever matters. */
+static Array<float> mesh_map_atlas_read(const ImBuf &ibuf, const int channels_num)
+{
+  const int64_t pixels = int64_t(ibuf.x) * int64_t(ibuf.y);
+  /* Both storages step the buffer's own channel count, as the read of the same buffer does. */
+  const int channels = (ibuf.channels == 0) ? 4 : ibuf.channels;
+  if (channels < channels_num) {
+    /* A vector atlas assigned as a scalar image has fewer channels than the kind reads: an empty
+     * read refuses the row instead of stepping past the buffer's channels. */
+    return {};
+  }
+  Array<float> values(pixels * size_t(channels_num));
+  if (ibuf.float_buffer.data != nullptr) {
+    const float *data = ibuf.float_buffer.data;
+    threading::parallel_for(IndexRange(pixels), 4096, [&](const IndexRange range) {
+      for (const int64_t i : range) {
+        for (const int c : IndexRange(channels_num)) {
+          values[i * channels_num + c] = data[i * channels + c];
+        }
+      }
+    });
+  }
+  else if (ibuf.byte_buffer.data != nullptr) {
+    const uchar *data = ibuf.byte_buffer.data;
+    threading::parallel_for(IndexRange(pixels), 4096, [&](const IndexRange range) {
+      for (const int64_t i : range) {
+        for (const int c : IndexRange(channels_num)) {
+          values[i * channels_num + c] = float(data[i * channels + c]) / 255.0f;
+        }
+      }
+    });
+  }
+  else {
+    /* No pixels yet: an empty read is the "nothing baked" answer, and the caller answers null. */
+    return {};
+  }
+  return values;
+}
+
+/**
+ * The identity of the atlas copy \a image holds at \a tile_number, read off \a ibuf: the image, its
+ * session uid, the atlas type and tile, the image's #ImageRuntime::pixel_version, the size and the
+ * colorspace tag. Compared field by field in the caches (#PaintLayersMeshMapAtlasKey), so a hash
+ * collision cannot serve a foreign atlas. The colorspace tag rides it: the copy is read raw, which
+ * agrees with the graph's Image Texture only while the atlas stays the data image the bake created
+ * it as, so a re-tagged image must not serve the copy read under the old tag. The pixel version is
+ * what a re-bake or a marked edit moves -- the same version the paint caches of this module key on
+ * -- so no probe of the texels is needed. The identity carries the image's session uid as well as
+ * its address: a freed image's address can be reused by a new one of the same size and version, and
+ * the uid cannot collide across images of one file. These copies are a preview cache, never the
+ * authority on what the bake holds.
+ */
+static PaintLayersMeshMapAtlasKey mesh_map_atlas_key_from_ibuf(const Image &image,
+                                                               const int16_t type,
+                                                               const int tile_number,
+                                                               const ImBuf &ibuf)
+{
+  PaintLayersMeshMapAtlasKey key;
+  key.image = &image;
+  key.session_uid = image.id.session_uid;
+  key.type = type;
+  key.tile_number = tile_number;
+  key.pixel_version = (image.runtime != nullptr) ?
+                          image.runtime->pixel_version.load(std::memory_order_relaxed) :
+                          0;
+  key.width = ibuf.x;
+  key.height = ibuf.y;
+  key.colorspace_hash = hash_string(image.colorspace_settings.name);
+  return key;
+}
+
+PaintLayersMeshMapAtlasKey BKE_paint_material_mesh_map_atlas_image_key_get(const Image &image,
+                                                                           const int16_t type,
+                                                                           const int tile_number)
+{
+  /* The image API reads through a mutable handle; the copy itself never writes the image. */
+  Image *mutable_image = const_cast<Image *>(&image);
+  ImageUser iuser;
+  BKE_imageuser_default(&iuser);
+  iuser.tile = tile_number;
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(mutable_image, &iuser, &lock);
+  if (ibuf == nullptr || ibuf->x <= 0 || ibuf->y <= 0) {
+    if (ibuf != nullptr) {
+      BKE_image_release_ibuf(mutable_image, ibuf, lock);
+    }
+    return {};
+  }
+  const PaintLayersMeshMapAtlasKey key = mesh_map_atlas_key_from_ibuf(
+      image, type, tile_number, *ibuf);
+  BKE_image_release_ibuf(mutable_image, ibuf, lock);
+  return key;
+}
+
+PaintLayersMeshMapAtlasKey BKE_paint_material_mesh_map_atlas_key_get(const Material &ma,
+                                                                     const int8_t type,
+                                                                     const int tile_number)
+{
+  const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, type);
+  Image *image = (slot != nullptr) ? slot->image : nullptr;
+  if (image == nullptr) {
+    return {};
+  }
+  return BKE_paint_material_mesh_map_atlas_image_key_get(*image, type, tile_number);
+}
+
+/**
+ * The session's cross-pass cache of the mesh-map atlas copies (#PaintLayersMeshMapAtlasSessionCache,
+ * owned by the #Main's #PaintLayersRuntime): the copies the describes of every pass of this file
+ * share, weakly, expired ones dropped as their lookup answers them. Freed on #BKE_main_clear by
+ * #BKE_paint_layers_runtime_free, which is also the file-load reset.
+ */
+static PaintMaterialMeshMapAtlasRef mesh_map_atlas_copy_get(
+    const Image &image,
+    const int16_t type,
+    const int tile_number,
+    PaintLayersMeshMapAtlasCache *cache)
+{
+  /* The image API reads through a mutable handle; the copy itself never writes the image. */
+  Image *mutable_image = const_cast<Image *>(&image);
+  /* A scalar atlas' value is its R alone; a vector one carries three channels. The classification
+   * reads the mesh-map generators' spec table, the same answer the describe's own fetch and the
+   * GPU emissions read. */
+  const int channels_num = paint_layer_mesh_map_is_scalar(type) ? 1 : 3;
+
+  ImageUser iuser;
+  BKE_imageuser_default(&iuser);
+  /* The tile the describe composites: the bake writes one raster per UDIM tile, and the copy the
+   * factor samples is that tile's own -- the composite reads its texels in the tile's own UV, and
+   * the graph's Image Texture picks the same raster by the UV's integer part, so the two sides
+   * read the same one. A plain atlas ignores the tile, as the acquisition does. */
+  iuser.tile = tile_number;
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(mutable_image, &iuser, &lock);
+  if (ibuf == nullptr || ibuf->x <= 0 || ibuf->y <= 0) {
+    if (ibuf != nullptr) {
+      BKE_image_release_ibuf(mutable_image, ibuf, lock);
+    }
+    return {};
+  }
+  /* The identity of the copy, field by field (#PaintLayersMeshMapAtlasKey), so a hash collision
+   * cannot serve a foreign atlas. See #mesh_map_atlas_key_from_ibuf for what makes it move. */
+  const PaintLayersMeshMapAtlasKey key = mesh_map_atlas_key_from_ibuf(
+      image, type, tile_number, *ibuf);
+  /* The pass's copies are touched from the describe phase, which one thread walks, so the map
+   * needs no lock of its own; the image lock below guards only the buffer read. */
+  if (cache != nullptr) {
+    if (const std::shared_ptr<const PaintMaterialMeshMapAtlas> *found =
+            cache->copies.lookup_ptr(key))
+    {
+      BKE_image_release_ibuf(mutable_image, ibuf, lock);
+      return {*found, key};
+    }
+  }
+  /* The session's cache beside the pass: the copies the describes of every pass of this file share.
+   * The entries are weak -- the payload's strong reference is what keeps a copy's memory alive --
+   * and expired ones are dropped as their lookup answers them. The mutex guards lookup and insert
+   * alone; the pixel copy below runs outside it, under the image lock only. */
+  PaintLayersMeshMapAtlasSessionCache *main_cache = nullptr;
+  if (cache != nullptr && cache->main_owner != nullptr) {
+    /* The runtime creates the cache lazily, so a Main naming a pass always has one. */
+    main_cache = BKE_paint_layers_mesh_map_atlas_session_cache_ensure(*cache->main_owner);
+    BLI_assert(main_cache != nullptr);
+    if (main_cache != nullptr) {
+      std::lock_guard<std::mutex> main_lock(main_cache->mutex);
+      if (std::weak_ptr<const PaintMaterialMeshMapAtlas> *weak = main_cache->copies.lookup_ptr(key))
+      {
+        std::shared_ptr<const PaintMaterialMeshMapAtlas> cached = weak->lock();
+        if (cached != nullptr) {
+          /* Seed the pass's map, so the next lookup of this pass skips the mutex again. */
+          cache->copies.add(key, cached);
+          BKE_image_release_ibuf(mutable_image, ibuf, lock);
+          return {std::move(cached), key};
+        }
+        main_cache->copies.remove(key);
+      }
+    }
+  }
+  auto atlas = std::make_shared<PaintMaterialMeshMapAtlas>();
+  atlas->channels = mesh_map_atlas_read(*ibuf, channels_num);
+  atlas->channels_num = channels_num;
+  atlas->width = ibuf->x;
+  atlas->height = ibuf->y;
+  atlas->tile_number = tile_number;
+  BKE_image_release_ibuf(mutable_image, ibuf, lock);
+  if (atlas->channels.is_empty()) {
+    return {};
+  }
+  if (cache != nullptr) {
+    cache->copies.add(key, atlas);
+  }
+  if (main_cache != nullptr) {
+    std::lock_guard<std::mutex> main_lock(main_cache->mutex);
+    /* An old key carries an old pixel version and is never asked for again, so a long session of
+     * re-bakes would keep its expired weak entries forever: sweep them as a new copy goes in. */
+    main_cache->copies.remove_if([](auto item) { return item.value.expired(); });
+    main_cache->copies.add_overwrite(key, atlas);
+  }
+  return {std::move(atlas), key};
+}
+
+PaintMaterialMeshMapAtlasRef BKE_paint_material_mesh_map_atlas_image_get(
+    const Image &image,
+    const int16_t type,
+    const int tile_number,
+    PaintLayersMeshMapAtlasCache *cache)
+{
+  return mesh_map_atlas_copy_get(image, type, tile_number, cache);
+}
+
+PaintMaterialMeshMapAtlasRef BKE_paint_material_mesh_map_atlas_get(
+    const Material &ma,
+    const int8_t type,
+    const int tile_number,
+    PaintLayersMeshMapAtlasCache *cache)
+{
+  const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, type);
+  Image *image = (slot != nullptr) ? slot->image : nullptr;
+  if (image == nullptr) {
+    return {};
+  }
+  return mesh_map_atlas_copy_get(*image, type, tile_number, cache);
+}
+
 /** \} */
 
 bool BKE_paint_material_generator_sample(const PaintMaterialCompositeGradient &generator,
@@ -499,6 +885,19 @@ uint64_t composite_generator_hash(uint64_t hash, const PaintMaterialCompositeGra
                           gradient.surface_key,
                           gradient.approximate,
                           gradient.surface ? gradient.surface->revision : 0);
+  /* The mesh-map generators' atlas: the key names the pixels the factor reads, so a re-bake of
+   * the mesh map moves the hash like an edit of the row's own map does. */
+  hash = get_default_hash(hash,
+                          gradient.mesh_map_atlas.key.hash(),
+                          gradient.mesh_map_atlas_secondary.key.hash());
+  /* An atlas without this tile and a row without the atlas lay different pixels, although both
+   * hash an empty secondary key: the missing-tile answer rides the hash of its own. */
+  hash = get_default_hash(hash, gradient.mesh_map_atlas_secondary_missing_tile);
+  /* The curvature ladder's copies are pixels the factor reads: a re-bake of a level moves the
+   * hash the way the atlas' own does. */
+  for (const PaintMaterialMeshMapAtlasRef &level : gradient.mesh_map_levels) {
+    hash = get_default_hash(hash, level.key.hash());
+  }
   hash = get_default_hash(hash,
                           gradient.scalar_start,
                           gradient.scalar_end,

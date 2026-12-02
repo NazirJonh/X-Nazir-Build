@@ -168,6 +168,19 @@ static constexpr PaintLayerGeneratorInfo generators[] = {
      .group_coordinate_id = nullptr,
      .group_factor_id = nullptr,
      .gpu_emit = &bke::paint_layers::paint_layer_generator_node_group_gpu_emit},
+    /* The Curvature: the one pattern of the mesh rather than of the coordinates. Its data is the
+     * baked #MA_MESH_MAP_CURVATURE atlas, which the payload carries as an owned copy the factor
+     * reads; a row with no bake laid yet lays nothing, on either side. No single texture node
+     * answers it, so the emission is its own and the entry names no shader node. The pattern is
+     * the bake itself, which the user asks for; the layer asks nothing of the bake's policy. */
+    {.subtype = MA_PAINT_LAYER_GENERATOR_CURVATURE,
+     .name = "Curvature",
+     .identifier = "CURVATURE",
+     .menu_name = N_("Curvature Layer"),
+     .description = N_("The baked mesh curvature: the convex edges, the cavities or both, through a contrast"),
+     .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
+     .cpu_factor = &paint_layer_generator_curvature_cpu_factor,
+     .gpu_emit = &bke::paint_layers::paint_layer_generator_curvature_gpu_emit},
 };
 
 const PaintLayerGeneratorInfo *BKE_paint_layers_generator_find(const int16_t subtype)

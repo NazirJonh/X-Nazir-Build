@@ -84,8 +84,8 @@ bool BKE_mesh_maps_bake_type_cpu_simple(int8_t type);
 
 /**
  * Whether \a type is a scalar atlas -- its R is the whole value -- rather than an RGB one.
- * Mirrors `paint_layer_mesh_map_is_scalar`, the classification the generator and the CPU composite
- * already share.
+ * The generator and the CPU composite read their classification through this, and
+ * `paint_layer_mesh_map_is_scalar` delegates to it for the types that table does not name.
  */
 bool BKE_mesh_maps_bake_type_scalar(int8_t type);
 

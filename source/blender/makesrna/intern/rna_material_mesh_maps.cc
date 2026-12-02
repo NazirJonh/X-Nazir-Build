@@ -81,6 +81,7 @@ const EnumPropertyItem rna_enum_material_mesh_map_type_items[] = {
 #  include "BKE_main.hh"
 #  include "BKE_mesh_maps.hh"
 #  include "BKE_mesh_maps_bake.hh"
+#  include "BKE_paint_layers.hh"
 
 #  include "ED_mesh_map_bake.hh"
 
@@ -193,7 +194,14 @@ void rna_MaterialMeshMapSlot_image_set(PointerRNA *ptr, PointerRNA value, Report
     return;
   }
   /* The exact slot, not the type's primary: a copy owns its own atlas. */
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  Image *old_image = slot->image;
   BKE_mesh_maps_slot_image_set_slot(*slot, static_cast<Image *>(value.data));
+  /* A map assigned by hand rebuilds the graph like a bake: the slot's presence and session uid
+   * are part of the row's topology hash and the CPU's atlas copies key on the image. */
+  if (ma != nullptr && old_image != slot->image) {
+    BKE_paint_layers_tag_edited(*ma);
+  }
 }
 
 void rna_Material_mesh_map_id_colors_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)

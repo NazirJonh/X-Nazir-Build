@@ -599,6 +599,18 @@ void OUTLINER_OT_stack_layer_effect_add_pattern(wmOperatorType *ot)
   RNA_def_enum_funcs(prop, stack_effect_pattern_type_itemf);
 }
 
+void OUTLINER_OT_stack_layer_effect_add_generator_mask(wmOperatorType *ot)
+{
+  /* As the pattern operator: its own `type` enum, listing the generators of the "Generator Mask"
+   * submenu. */
+  OUTLINER_OT_stack_layer_add(ot);
+  ot->name = "Add Generator Mask";
+  ot->idname = "OUTLINER_OT_stack_layer_effect_add_generator_mask";
+  ot->description = "Add a generator that reads a bake or the mesh to the active layer or its mask";
+  PropertyRNA *prop = RNA_struct_type_find_property(ot->srna, "type");
+  RNA_def_enum_funcs(prop, stack_effect_generator_mask_type_itemf);
+}
+
 void OUTLINER_OT_stack_layer_effect_add_correction(wmOperatorType *ot)
 {
   /* As the other submenu operators: its own `type` enum, listing the filters of the original

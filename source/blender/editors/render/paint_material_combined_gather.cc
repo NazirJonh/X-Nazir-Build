@@ -593,6 +593,13 @@ ImBuf *combined_preview_ensure(Main &bmain,
    * so one pass renders it once: two canvas-sized evaluations per Compare row per channel
    * otherwise. Good for this gather only -- the description can change between them. */
   PaintLayersHeightWonCache height_won_cache;
+  /* The mesh-map atlases the stacks of this gather share: one bake read once for the pass's
+   * channels, the described payloads holding the strong references. Good for this gather only,
+   * like the masks -- a re-bake between two gathers must be read again. The Main's cache stands
+   * beside it: a copy a previous gather left (its payload still alive) is served from there, weak
+   * references, rather than copied again. */
+  PaintLayersMeshMapAtlasCache atlas_cache;
+  atlas_cache.main_owner = &bmain;
   {
     bke::paint_perf::ScopedTimer perf_stacks("gather.stacks");
     int stacks_found = 0;
@@ -611,7 +618,8 @@ ImBuf *combined_preview_ensure(Main &bmain,
                              surface,
                              &height_won_cache,
                              request.tile_number,
-                             painted_object) :
+                             painted_object,
+                             &atlas_cache) :
                          BKE_paint_material_composite_stack_from_material(
                              bmain, ma, combined_shading_channels[i], stacks[i]);
       stacks_found += has_stack[i] ? 1 : 0;
@@ -770,7 +778,8 @@ ImBuf *combined_preview_ensure(Main &bmain,
                                                         surface,
                                                         &height_won_cache,
                                                         request.tile_number,
-                                                        painted_object);
+                                                        painted_object,
+                                                        &atlas_cache);
         };
         /* The octave the gather decided for every channel, or zero for the canvas. Passed as a size
          * rather than as a display cap: the hysteresis is the preview's, not each channel's, or two

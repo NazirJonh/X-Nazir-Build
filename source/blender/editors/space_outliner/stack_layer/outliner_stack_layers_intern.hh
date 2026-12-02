@@ -56,6 +56,8 @@ enum class StackAddKindsView {
   Filter2Effects,
   /** Only the entries of the "Generate Patterns" submenu. */
   PatternEffects,
+  /** Only the entries of the "Generator Mask" submenu. */
+  GeneratorMaskEffects,
   /** Only the entries of the "Correction" submenu. */
   CorrectionEffects,
   /** Only the entries of the "Transform" submenu. */

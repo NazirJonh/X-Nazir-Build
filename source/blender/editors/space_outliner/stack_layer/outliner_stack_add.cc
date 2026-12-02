@@ -426,6 +426,9 @@ StackAddKindsView stack_effect_menu_group(const StackEffectMenuKind &entry)
   if (entry.is_anchor) {
     return StackAddKindsView::AnchorEffects;
   }
+  if (entry.is_generator_mask) {
+    return StackAddKindsView::GeneratorMaskEffects;
+  }
   if (entry.is_pattern) {
     return StackAddKindsView::PatternEffects;
   }
@@ -517,6 +520,14 @@ const EnumPropertyItem *stack_effect_pattern_type_itemf(bContext *C,
                                                         bool *r_free)
 {
   return stack_add_kinds_itemf(C, StackAddKindsView::PatternEffects, r_free);
+}
+
+const EnumPropertyItem *stack_effect_generator_mask_type_itemf(bContext *C,
+                                                               PointerRNA * /*ptr*/,
+                                                               PropertyRNA * /*prop*/,
+                                                               bool *r_free)
+{
+  return stack_add_kinds_itemf(C, StackAddKindsView::GeneratorMaskEffects, r_free);
 }
 
 const EnumPropertyItem *stack_effect_correction_type_itemf(bContext *C,

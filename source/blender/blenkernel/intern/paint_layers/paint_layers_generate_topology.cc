@@ -24,6 +24,7 @@
 #include "BLI_uuid.h"
 
 #include "BKE_idprop.hh"
+#include "BKE_mesh_maps.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_gradient.hh"
 
@@ -357,7 +358,9 @@ static void gradient_payload_hash_mix(uint64_t &hash, const MaterialPaintLayer &
  * in place. The row's colour band and its Enum choices are folded by #filter_payload_hash_mix; a
  * Gradient's own payload is folded by #gradient_payload_hash_mix.
  */
-static void generator_topology_hash_mix(uint64_t &hash, const MaterialPaintLayer &row)
+static void generator_topology_hash_mix(uint64_t &hash,
+                                        const Material &ma,
+                                        const MaterialPaintLayer &row)
 {
   if (paint_layer_generator_kind_of(row) == MA_PAINT_LAYER_GENERATOR_GRADIENT) {
     return;
@@ -368,6 +371,44 @@ static void generator_topology_hash_mix(uint64_t &hash, const MaterialPaintLayer
   }
   hash = topology_hash_mix(hash, PAINT_LAYER_GENERATOR_TOPOLOGY_HASH_VERSION);
   hash = topology_hash_mix(hash, uint64_t(paint_layer_generator_space_of(row)));
+  /* A mesh-map generator builds its atlas read only once the bake stands, so the presence of the
+   * primary and secondary atlases is structure: a bake appearing is a rebuild, or the row would
+   * stay empty until something else moved it (#paint_layer_generator_lays). Which image an atlas
+   * is, is structure too: a re-bake into the same image changes no node, but a bake at another
+   * resolution or a map assigned by hand mints a new image, and the read cannot be synced in place
+   * -- the session uid is hashed so the rebuild reads the new atlas without a rename of the same
+   * image rebuilding for nothing. The pixels are not structure: those follow the bake's own
+   * freshness. */
+  if (const MeshMapGeneratorSpec *spec = paint_layer_mesh_map_generator_spec_find(
+          paint_layer_generator_kind_of(row));
+      spec != nullptr)
+  {
+    for (const int8_t atlas_type : {spec->primary_map, spec->secondary_map}) {
+      if (atlas_type < 0) {
+        continue;
+      }
+      const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, atlas_type);
+      hash = topology_hash_mix(hash, (slot != nullptr && slot->image != nullptr) ? 1 : 0);
+      if (slot != nullptr && slot->image != nullptr) {
+        hash = topology_hash_mix(hash, uint64_t(slot->image->id.session_uid));
+      }
+    }
+    /* The Curvature's blurred ladder is structure like its atlas: the build lays one Image Texture
+     * per level that exists, so a ladder appearing (or being rebuilt into new images) has to move
+     * the hash, or the group would keep reading the levels it was built against. */
+    if (spec->primary_map == MA_MESH_MAP_CURVATURE) {
+      const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, MA_MESH_MAP_CURVATURE);
+      for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
+        const Image *level = (slot != nullptr) ?
+                                 BKE_mesh_maps_curvature_level_image(*slot, i + 1) :
+                                 nullptr;
+        hash = topology_hash_mix(hash, (level != nullptr) ? 1 : 0);
+        if (level != nullptr) {
+          hash = topology_hash_mix(hash, uint64_t(level->id.session_uid));
+        }
+      }
+    }
+  }
   for (const int i : IndexRange(info->params_num)) {
     if (!paint_layer_generator_param_is_value(row, i) &&
         !paint_layer_generator_param_is_dormant(row, i))
@@ -535,7 +576,7 @@ static void topology_mask_hash_mix(uint64_t &hash,
     mapping_topology_hash_mix(hash, ma, item);
     projection_topology_hash_mix(hash, ma, item);
     gradient_payload_hash_mix(hash, item);
-    generator_topology_hash_mix(hash, item);
+    generator_topology_hash_mix(hash, ma, item);
     filter_payload_hash_mix(hash, item);
     const MaterialPaintLayerChannel *record = paint_layer_channel_find(
         item, PAINT_MATERIAL_CHANNEL_BASE_COLOR);
@@ -578,7 +619,7 @@ uint64_t paint_layers_layer_topology_hash(const Material &ma,
   /* Which filter an adjustment is decides its nodes; its parameters are inputs. */
   hash = topology_hash_mix(hash, uint64_t(uint16_t(layer.kind_subtype)));
   gradient_payload_hash_mix(hash, layer);
-  generator_topology_hash_mix(hash, layer);
+  generator_topology_hash_mix(hash, ma, layer);
   filter_payload_hash_mix(hash, layer);
   hash = topology_hash_mix(hash, paint_layer_blend_shape(layer));
   /* The runtime tier changes which node a participating channel gets (the dynamic group against a
@@ -714,7 +755,7 @@ uint64_t paint_layers_layer_topology_hash(const Material &ma,
     projection_topology_hash_mix(hash, ma, effect);
     content_crop_topology_hash_mix(hash, effect);
     gradient_payload_hash_mix(hash, effect);
-    generator_topology_hash_mix(hash, effect);
+    generator_topology_hash_mix(hash, ma, effect);
     filter_payload_hash_mix(hash, effect);
     if (effect.source == MA_PAINT_LAYER_SOURCE_TEXT && effect.text_decal != nullptr &&
         effect.text_decal->coverage != nullptr)

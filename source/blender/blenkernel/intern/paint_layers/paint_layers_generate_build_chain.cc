@@ -478,33 +478,11 @@ NodeOutput PaintLayersTreeBuilder::mask_contrast_nodes_add(bNodeTree &tree,
      * describe): the coverage passes through untouched instead of failing the whole mask. */
     return coverage;
   }
-  /* Math over \a a and the constant \a b, as a #NodeOutput. */
-  const auto with_constant = [&](const int operation, const NodeOutput a, const float b) {
-    bNode *node = math_constant_node_add(tree, grid_, nodes, operation, a, b);
-    return (node != nullptr) ? NodeOutput{node, socket_out(*node, "Value")} : NodeOutput{};
-  };
-
   /* `clamp((cov - 0.5) * contrast + 0.5)`, the node form of #BKE_paint_layers_mask_contrast_apply
    * (the group value is the actual multiplier, not the DNA offset):
    * the contrast is a group value, so a slider move never rewires the chain. */
-  const NodeOutput centered = with_constant(NODE_MATH_SUBTRACT, coverage, 0.5f);
-  if (centered.node == nullptr) {
-    return {};
-  }
-  const NodeOutput scaled = math_node_add(
-      tree, grid_, nodes, NODE_MATH_MULTIPLY, centered, {group.group_input, contrast}, 0.0f);
-  if (scaled.node == nullptr) {
-    return {};
-  }
-  const NodeOutput shifted = with_constant(NODE_MATH_ADD, scaled, 0.5f);
-  if (shifted.node == nullptr) {
-    return {};
-  }
-  const NodeOutput low = with_constant(NODE_MATH_MAXIMUM, shifted, 0.0f);
-  if (low.node == nullptr) {
-    return {};
-  }
-  return with_constant(NODE_MATH_MINIMUM, low, 1.0f);
+  return contrast_around_half_nodes_add(
+      tree, grid_, nodes, coverage, {group.group_input, contrast});
 }
 
 NodeOutput PaintLayersTreeBuilder::mask_factor_ensure(bNodeTree &tree,
@@ -779,7 +757,13 @@ NodeOutput PaintLayersTreeBuilder::mask_factor_ensure(bNodeTree &tree,
     else if (generates) {
       /* The generator's colour as the grey, its alpha as the coverage: the same pair a painted
        * item's map supplies. The item is read in Base Color because its grey is one scalar, and
-       * the Gradient -- the one generator today -- lays the ramp's alpha as that coverage. */
+       * the Gradient -- the one generator today -- lays the ramp's alpha as that coverage.
+       * A mesh-map generator without its bake lays nothing: a quiet pass, so the mask keeps its
+       * other items and the CPU describe leaves the item out the same way. An empty emission past
+       * this check is a build failure of a laying item, not a missing bake. */
+      if (!paint_layer_generator_lays(ma_, item)) {
+        continue;
+      }
       const RowEmitContext emit_context{tree, group, item, PAINT_MATERIAL_CHANNEL_BASE_COLOR};
       const KindEmitResult emitted = this->generator_source_emit(emit_context);
       if (emitted.color.socket == nullptr || emitted.content_alpha.socket == nullptr) {
@@ -1085,6 +1069,37 @@ bNode *math_constant_node_add(bNodeTree &tree,
   static_cast<bNodeSocketValueFloat *>(b_in->default_value)->value = b;
   r_nodes.append(node);
   return node;
+}
+
+NodeOutput contrast_around_half_nodes_add(bNodeTree &tree,
+                                          layout::LayoutGrid &grid,
+                                          Vector<bNode *> &r_nodes,
+                                          const NodeOutput value,
+                                          const NodeOutput contrast)
+{
+  /* Math over \a a and the constant \a b, as a #NodeOutput. */
+  const auto with_constant = [&](const int operation, const NodeOutput a, const float b) {
+    bNode *node = math_constant_node_add(tree, grid, r_nodes, operation, a, b);
+    return (node != nullptr) ? NodeOutput{node, socket_out(*node, "Value")} : NodeOutput{};
+  };
+  const NodeOutput centered = with_constant(NODE_MATH_SUBTRACT, value, 0.5f);
+  if (centered.node == nullptr) {
+    return {};
+  }
+  const NodeOutput scaled = math_node_add(
+      tree, grid, r_nodes, NODE_MATH_MULTIPLY, centered, contrast, 0.0f);
+  if (scaled.node == nullptr) {
+    return {};
+  }
+  const NodeOutput shifted = with_constant(NODE_MATH_ADD, scaled, 0.5f);
+  if (shifted.node == nullptr) {
+    return {};
+  }
+  const NodeOutput low = with_constant(NODE_MATH_MAXIMUM, shifted, 0.0f);
+  if (low.node == nullptr) {
+    return {};
+  }
+  return with_constant(NODE_MATH_MINIMUM, low, 1.0f);
 }
 
 /** A Value node holding \a value; the null output when it cannot be made. */
@@ -1949,7 +1964,11 @@ bool PaintLayersTreeBuilder::correction_lay(bNodeTree &tree,
     /* The generator's colour in a colour channel, its scalar mix in another, and the alpha it lays
      * as the coverage, exactly what the row emits. The per-channel shape is the emission's own
      * (the Gradient's ramp covers, its scalar ends do not), so the correction path shares it
-     * instead of re-deriving it. */
+     * instead of re-deriving it. A mesh-map generator without its bake lays nothing in the channel:
+     * the correction passes, the way the CPU describe refuses it. */
+    if (!paint_layer_generator_lays(ma_, effect)) {
+      return false;
+    }
     if (opacity == nullptr) {
       return false;
     }
@@ -3094,6 +3113,11 @@ KindEmitResult PaintLayersTreeBuilder::row_source_emit(const RowEmitContext &ctx
   else if (ctx.baked_color == nullptr &&
            paint_layer_kind_has_flag(ctx.layer, PAINT_LAYER_KIND_GENERATES))
   {
+    /* A mesh-map generator without its bake lays nothing in the channel: the row passes, exactly
+     * what the CPU describe refuses it with (#composite_generator_describe). */
+    if (!paint_layer_generator_lays(ma_, ctx.layer)) {
+      return {};
+    }
     /* The flag is the kind schema's word that the row generates; which generator and how is the
      * table's (#generator_source_emit). */
     out = this->generator_source_emit(ctx);

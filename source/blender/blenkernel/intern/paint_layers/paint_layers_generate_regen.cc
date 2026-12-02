@@ -36,6 +36,7 @@
 #include "BKE_library.hh"
 #include "BKE_main.hh"
 #include "BKE_material.hh"
+#include "BKE_mesh_maps.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
@@ -1979,6 +1980,10 @@ bool BKE_paint_layers_regenerate(Main &bmain,
    * maps and marks it too, and rebuilding the whole tree for that is what the hash exists to avoid.
    * A dangling id left by an undo decode is not invisible to it either, since
    * #BKE_paint_layers_undo_validate drops the stored hash of such a tree. */
+  /* The curvature ladder a generator reads is built before the topology hash, so its presence is
+   * part of the material's shape from the first pass instead of arriving one update late. A
+   * material without a curvature atlas pays nothing: the ensure walks the slots and skips them. */
+  BKE_mesh_maps_curvature_levels_ensure_material(bmain, ma);
   const uint64_t root_hash = paint_layers_root_topology_hash(ma, wired_channels);
   uint64_t stored_root = 0;
   /* The kept root also has to still be instantiated in the material: a user can delete the group
@@ -2098,6 +2103,9 @@ bool BKE_paint_layers_regenerate(Main &bmain,
 
     bNode *instance = instance_ensure(ma, *tree);
     if (instance == nullptr) {
+      /* The pass failed before it could rebuild the tree: free any level whose last user already
+       * went, and leave the rest to the next pass. */
+      BKE_mesh_maps_curvature_levels_purge(bmain);
       report_out();
       return false;
     }
@@ -2154,6 +2162,10 @@ bool BKE_paint_layers_regenerate(Main &bmain,
   /* A rebuild re-creates the instance's sockets, so the viewport pass viewer has to find the
    * channel result again. Idempotent and cheap when the combined shading is shown. */
   BKE_paint_layers_view_pass_sync(&bmain, ma);
+
+  /* The tree above now drops every Image Texture node the previous pass built, so a curvature
+   * ladder released before this rebuild has lost its last user and can leave the database. */
+  BKE_mesh_maps_curvature_levels_purge(bmain);
 
 #if PBR_LAYERS_DIAGNOSTICS
   PBR_LAYERS_LOG("[PBR-Layers regen] time material=\"%s\" kept=%d total=%.2f ms\n",

@@ -28,6 +28,55 @@
 
 namespace blender {
 
+struct Image;
+
+/* -------------------------------------------------------------------- */
+/** \name The baked atlases a generator reads
+ *
+ * The mesh-map generators read their pattern from the material's baked atlases, which live in the
+ * material's mesh map slots rather than on the row. These name and address the slots a kind reads
+ * off the spec table, so the RNA and the panel can draw and assign them without a copy of the
+ * table: the UI asks the row, never a list of its own. \{ */
+
+/**
+ * The #eMaterialMeshMapType \a row's generator reads as its primary baked atlas, or -1 for the
+ * kinds that read none (the Gradient and the patterns of the coordinates).
+ */
+int8_t BKE_paint_layers_generator_map_type_get(const MaterialPaintLayer &row);
+
+/**
+ * The atlas the row's generator reads beside its primary, or -1: the Edge Wear weights its edges
+ * by the Ambient Occlusion. A missing secondary bake is a missing weight, not a refused row.
+ */
+int8_t BKE_paint_layers_generator_map_type_secondary_get(const MaterialPaintLayer &row);
+
+/**
+ * Whether generator \a kind reads a baked atlas, as the mesh-map generator spec table classifies
+ * it. A consumer that groups the kinds by what they need -- the Add menu's submenus -- asks this
+ * rather than comparing the subtype against a kind that happens to read one today.
+ */
+bool BKE_paint_layers_generator_kind_reads_atlas(int16_t kind);
+
+/**
+ * The image the material holds in \a row's primary -- or, with \a secondary, secondary -- atlas
+ * slot, or null when the slot has none yet (no bake laid, nothing assigned).
+ */
+Image *BKE_paint_layers_generator_map_image_get(const Material &ma,
+                                                const MaterialPaintLayer &row,
+                                                bool secondary);
+
+/**
+ * Assign \a image to \a row's primary -- or, with \a secondary, secondary -- atlas slot: the slot
+ * is created when the material has none, and the swap invalidates the atlas copies and the graph
+ * the same way a bake does. A kind that reads no atlas takes no image.
+ */
+void BKE_paint_layers_generator_map_image_set(Material &ma,
+                                              const MaterialPaintLayer &row,
+                                              bool secondary,
+                                              Image *image);
+
+/** \} */
+
 /**
  * The move a seed gives the pattern, in the coordinate's own units: a pair of the irrational
  * low-discrepancy sequence, so neighbouring seeds land far apart without a table or a random

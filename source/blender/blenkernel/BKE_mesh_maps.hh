@@ -282,11 +282,73 @@ int BKE_mesh_maps_object_refresh_all(Object &ob, const Object &ob_eval);
 /** \} */
 
 /* -------------------------------------------------------------------- */
+/** \name Curvature level ladder
+ *
+ * The smoothed copies of a Curvature atlas the generators and the blur read as a ladder: L0 is
+ * #MaterialMeshMapSlot::image and L1..L7 are #MaterialMeshMapSlot::curvature_levels, each half the
+ * side of the one before it (floored at 4 texels). They are data maps (Non-Color, eight bit, a
+ * scalar in R=G=B with an opaque alpha) that repeat the atlas's tiles one for one.
+ * \{ */
+
+/**
+ * Build the seven levels of \a slot from its atlas when they are missing or stale; do nothing when
+ * all seven already match the atlas resolution. \a ma names the images; \a bmain owns them.
+ *
+ * A tiled atlas yields tiled levels with the same tiles; a plain image yields plain ones.
+ *
+ * \return false when \a slot has no atlas or a level could not be built (the levels are then
+ * cleared, so no half ladder is left behind).
+ */
+bool BKE_mesh_maps_curvature_levels_ensure(Main &bmain, Material &ma, MaterialMeshMapSlot &slot);
+
+/**
+ * Release the level users and clear them, leaving only the atlas in \a slot.
+ *
+ * A level the slot alone owned is freed from \a bmain outright, so a rebuild (a rebake, a
+ * resolution change) or an atlas swap does not leave seven orphaned images and their pixels in
+ * memory for the rest of the session. \a bmain may be null when the caller has no database; the
+ * levels are then only released, and the database that owns them frees them with itself.
+ */
+void BKE_mesh_maps_curvature_levels_clear(Main *bmain, MaterialMeshMapSlot &slot);
+
+/**
+ * Free the levels a clear released while the generated graph still read them, now that the pass
+ * rebuilt that graph.
+ *
+ * The generated Image Texture nodes take a user of every level they read, so a ladder rebuilt
+ * before the graph is regenerated is still referenced at #BKE_mesh_maps_curvature_levels_clear
+ * time. Such levels wait here and are freed once their last user goes; a level another material
+ * still shares stays until that slot releases it. Call after a regeneration pass has rebuilt the
+ * material's tree.
+ */
+void BKE_mesh_maps_curvature_levels_purge(Main &bmain);
+
+/**
+ * The image of \a level, or null: zero is the atlas itself (#MaterialMeshMapSlot::image) and 1..7
+ * the levels. A level outside that range reads as null.
+ */
+Image *BKE_mesh_maps_curvature_level_image(const MaterialMeshMapSlot &slot, int level);
+
+/**
+ * Whether the ladder matches \a slot's atlas: all seven levels exist with the sizes the atlas
+ * resolution implies, are the internal Non-Color data maps with the atlas' tiling and tile set, and
+ * were built from the same atlas pixels. The atlas' session uid and #ImageRuntime::pixel_version
+ * are part of the check, so a re-bake or a replaced atlas invalidates the ladder rather than
+ * leaving copies of the old pixels that happen to measure right.
+ */
+bool BKE_mesh_maps_curvature_levels_valid(const MaterialMeshMapSlot &slot);
+
+/** Ensure the levels of every #MA_MESH_MAP_CURVATURE slot of \a ma that owns an atlas. */
+void BKE_mesh_maps_curvature_levels_ensure_material(Main &bmain, Material &ma);
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name Lifecycle helpers
  *
- * Called from `material.cc` / `object.cc`. The Image is an ID reference registered through
- * `foreach_id` with #IDWALK_CB_USER, so the generic copy/free machinery maintains its user count;
- * these only own the plain sub-data.
+ * Called from `material.cc` / `object.cc`. The Images -- an atlas and its curvature levels -- are
+ * ID references registered through `foreach_id` with #IDWALK_CB_USER, so the generic copy/free
+ * machinery maintains their user counts; these helpers only own the plain sub-data.
  * \{ */
 
 /** Free the slot records of \a ma. The Images are released by the generic free pass. */

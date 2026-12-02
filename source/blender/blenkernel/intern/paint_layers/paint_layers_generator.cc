@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <string>
 
 #include "MEM_guardedalloc.h"
@@ -21,8 +22,11 @@
 #include "BLI_utildefines.h"
 
 #include "BKE_colorband.hh"
+#include "BKE_global.hh"
 #include "BKE_idprop.hh"
 #include "BKE_lib_id.hh"
+#include "BKE_mesh_maps.hh"
+#include "BKE_mesh_maps_bake.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_edit.hh"
@@ -38,6 +42,132 @@
 #include "paint_layers_kind.hh"
 
 namespace blender {
+
+/* -------------------------------------------------------------------- */
+/** \name The baked atlases a generator reads
+ * \{ */
+
+/* The one table the describe fetches a payload's atlases by, the CPU composite reads its channel
+ * counts through and the GPU emissions name their image slots with. A new mesh-map generator is
+ * one row here, beside its schema in `paint_layers_kind_generators.cc` and the two functions the
+ * registry entry names. */
+static constexpr MeshMapGeneratorSpec mesh_map_generator_specs[] = {
+    /* The Curvature reads the world-space normals beside its baked curvature: the micro
+     * curvature takes the differences of the normal atlas, so the payload carries that atlas in
+     * its secondary slot. The normals are a vector map, which needs no flag of its own here: their
+     * type is a vector one to the bake's own classification (#paint_layer_mesh_map_is_scalar),
+     * which is what sizes the copy's three channels. */
+    {MA_PAINT_LAYER_GENERATOR_CURVATURE, MA_MESH_MAP_CURVATURE, MA_MESH_MAP_NORMAL_WORLD, false},
+};
+
+/* The table is keyed on the subtype: two rows of one kind would silently answer the find for
+ * both. */
+static_assert([]() {
+  for (size_t a = 0; a < std::size(mesh_map_generator_specs); a++) {
+    for (size_t b = 0; b < a; b++) {
+      if (mesh_map_generator_specs[a].kind == mesh_map_generator_specs[b].kind) {
+        return false;
+      }
+    }
+  }
+  return true;
+}(),
+            "Duplicate kind in the mesh-map generator spec table");
+
+Span<MeshMapGeneratorSpec> paint_layer_mesh_map_generator_specs()
+{
+  return Span<MeshMapGeneratorSpec>(mesh_map_generator_specs,
+                                    std::size(mesh_map_generator_specs));
+}
+
+const MeshMapGeneratorSpec *paint_layer_mesh_map_generator_spec_find(const int kind)
+{
+  for (const MeshMapGeneratorSpec &spec : mesh_map_generator_specs) {
+    if (spec.kind == kind) {
+      return &spec;
+    }
+  }
+  return nullptr;
+}
+
+bool paint_layer_mesh_map_is_scalar(const int8_t type)
+{
+  /* The table classifies the types the mesh-map generators read. A type only a MESH_MAP row reads
+   * -- the second normal, the material ID -- is answered by the bake's own classification, which
+   * the parity test holds to the table's. */
+  for (const MeshMapGeneratorSpec &spec : mesh_map_generator_specs) {
+    if (spec.primary_map == type) {
+      return !spec.vector_primary;
+    }
+  }
+  return BKE_mesh_maps_bake_type_scalar(type);
+}
+
+int8_t BKE_paint_layers_generator_map_type_get(const MaterialPaintLayer &row)
+{
+  const MeshMapGeneratorSpec *spec = paint_layer_mesh_map_generator_spec_find(
+      paint_layer_generator_kind_of(row));
+  return (spec != nullptr) ? spec->primary_map : int8_t(-1);
+}
+
+int8_t BKE_paint_layers_generator_map_type_secondary_get(const MaterialPaintLayer &row)
+{
+  const MeshMapGeneratorSpec *spec = paint_layer_mesh_map_generator_spec_find(
+      paint_layer_generator_kind_of(row));
+  return (spec != nullptr) ? spec->secondary_map : int8_t(-1);
+}
+
+bool BKE_paint_layers_generator_kind_reads_atlas(const int16_t kind)
+{
+  return paint_layer_mesh_map_generator_spec_find(kind) != nullptr;
+}
+
+Image *BKE_paint_layers_generator_map_image_get(const Material &ma,
+                                                const MaterialPaintLayer &row,
+                                                const bool secondary)
+{
+  const int8_t type = secondary ? BKE_paint_layers_generator_map_type_secondary_get(row) :
+                                  BKE_paint_layers_generator_map_type_get(row);
+  if (type < 0) {
+    return nullptr;
+  }
+  const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, type);
+  return (slot != nullptr) ? slot->image : nullptr;
+}
+
+void BKE_paint_layers_generator_map_image_set(Material &ma,
+                                              const MaterialPaintLayer &row,
+                                              const bool secondary,
+                                              Image *image)
+{
+  const int8_t type = secondary ? BKE_paint_layers_generator_map_type_secondary_get(row) :
+                                  BKE_paint_layers_generator_map_type_get(row);
+  if (type < 0) {
+    /* A kind that reads no atlas takes no image: the assignment would make a slot the describe and
+     * the graph never read. */
+    return;
+  }
+  Image *old_image = BKE_paint_layers_generator_map_image_get(ma, row, secondary);
+  BKE_mesh_maps_slot_image_set(ma, type, image);
+  /* A hand-assigned atlas is the generators' input before any bake or regeneration runs, so the
+   * curvature ladder is built here to give the CPU composite and the graph the same levels a bake
+   * leaves behind. The levels are Images of the main database, so a material assigned without one
+   * (a script's temporary material) simply skips the build. */
+  if (G_MAIN != nullptr) {
+    if (MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, type)) {
+      BKE_mesh_maps_curvature_levels_ensure(*G_MAIN, ma, *slot);
+    }
+  }
+  /* The atlas is the bake's product and the generators' input: the CPU's atlas copies key on the
+   * image's pixel version, and the generated graph hashes the slot's image presence and session
+   * uid, so a swap has to move both. Tagging here is what makes a map assigned by hand rebuild the
+   * graph like a bake does; the bake's own commit marks the pixels and bumps the version again. */
+  if (BKE_paint_layers_generator_map_image_get(ma, row, secondary) != old_image) {
+    BKE_paint_layers_tag_edited(ma);
+  }
+}
+
+/** \} */
 
 float3 paint_layer_generator_seed_offset(const int seed)
 {
@@ -439,6 +569,13 @@ bool BKE_paint_layers_generator_kind_set(Material &ma,
                                          Main *bmain)
 {
   if (!BKE_paint_layers_edit_guard(ma, nullptr)) {
+    return false;
+  }
+  /* The base mask owns no kind of its own: it is the Multiply item of the row's mask, a constant
+   * until a stroke gives it a map, and the graph builds it from the record without a generator's
+   * branch. A kind there would lay in the CPU composite alone, so the assignment is refused at the
+   * one entry the RNA and the operators share. */
+  if ((row.flag & MA_PAINT_LAYER_MASK_BASE) != 0) {
     return false;
   }
   if (!generator_row_owned(ma, row) || !BKE_paint_layers_generator_supported(row)) {

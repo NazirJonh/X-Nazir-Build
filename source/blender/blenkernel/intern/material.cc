@@ -932,9 +932,13 @@ static void material_foreach_id(ID *id, LibraryForeachIDData *data)
     BKE_LIB_FOREACHID_PROCESS_FUNCTION_CALL(data, material_paint_layer_foreach_id(&layer, data));
   }
   /* The mesh map atlases are ID references owned by the material; walking them keeps them alive
-   * across purge and remaps them on file read. */
+   * across purge and remaps them on file read. A Curvature slot's level ladder is owned the same
+   * way, one user per level, so it is walked beside the atlas. */
   for (MaterialMeshMapSlot &slot : material->mesh_map_slots) {
     BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, slot.image, IDWALK_CB_USER);
+    for (Image *&level : slot.curvature_levels) {
+      BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, level, IDWALK_CB_USER);
+    }
   }
   for (MaterialMeshMapIdColor &record : material->mesh_map_id_colors) {
     BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, record.object, IDWALK_CB_USER);

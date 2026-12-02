@@ -217,6 +217,7 @@ set(SRC
   intern/mesh_mapping.cc
   intern/mesh_maps/mesh_maps.cc
   intern/mesh_maps/mesh_maps_bake.cc
+  intern/mesh_maps/mesh_maps_curvature_levels.cc
   intern/mesh_merge_customdata.cc
   intern/mesh_mirror.cc
   intern/mesh_normals.cc
@@ -339,6 +340,7 @@ set(SRC
   intern/paint_layers/paint_layers_source_cache.cc
   intern/paint_layers/paint_layers_source_graph.cc
   intern/paint_layers/paint_layers_projection.cc
+  intern/paint_layers/paint_layers_runtime.cc
   intern/paint_layers/paint_layers_curve_patch_object.cc
   intern/paint_layers/paint_layers_source_hash.cc
   intern/paint_layers/paint_layers_shader_bake.cc
@@ -647,6 +649,7 @@ set(SRC
   BKE_paint_layers_import.hh
   BKE_paint_layers_node_group.hh
   BKE_paint_layers_object_mask.hh
+  BKE_paint_layers_runtime.hh
   BKE_paint_layers_shader_bake.hh
   BKE_paint_layers_slice.hh
   BKE_paint_layers_source_graph.hh
@@ -962,6 +965,7 @@ if(WITH_GTESTS)
     intern/main_namemap_test.cc
     intern/mesh_maps/tests/mesh_maps_test.cc
     intern/mesh_maps/tests/mesh_maps_bake_test.cc
+    intern/mesh_maps/tests/mesh_maps_curvature_levels_test.cc
     intern/multires_group_test.cc
     intern/nla_test.cc
     intern/node_socket_value_iter_test.cc
@@ -991,6 +995,7 @@ if(WITH_GTESTS)
     intern/paint_layers/tests/paint_layers_graph_eval_filters_test.cc
     intern/paint_layers/tests/paint_layers_graph_eval_formulas_test.cc
     intern/paint_layers/tests/paint_layers_graph_eval_generator_test.cc
+    intern/paint_layers/tests/paint_layers_curvature_levels_test.cc
     intern/paint_layers/tests/paint_layers_graph_eval_material_row_test.cc
     intern/paint_layers/tests/paint_layers_graph_eval_passthrough_test.cc
     intern/paint_layers/tests/paint_layers_graph_eval_test.cc

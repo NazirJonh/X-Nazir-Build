@@ -24,6 +24,7 @@
 #include "BLI_uuid.h"
 
 #include "BKE_lib_id.hh"
+#include "BKE_mesh_maps.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
@@ -49,6 +50,12 @@
 
 namespace blender {
 namespace bke::paint_layers {
+
+/** A Math node's own Value output, or the empty output the caller discards on. */
+static NodeOutput generator_math_out(bNode *node)
+{
+  return (node != nullptr) ? NodeOutput{node, socket_out(*node, "Value")} : NodeOutput{};
+}
 
 /* -------------------------------------------------------------------- */
 /** \name Generator dispatch
@@ -1000,6 +1007,657 @@ KindEmitResult paint_layer_generator_node_group_gpu_emit(PaintLayersTreeBuilder 
     return builder.generator_own_color_emit(ctx, pattern);
   }
   return builder.generator_ramp_emit(ctx, pattern);
+}
+
+/* -------------------------------------------------------------------- */
+/** \name The Curvature generator
+ *
+ * The pattern of the mesh: the material's baked #MA_MESH_MAP_CURVATURE atlas read at the placed
+ * UV, its red taken through the mode's arithmetic into the factor the ramp indexes. The arithmetic
+ * is the one #paint_layer_generator_curvature_cpu_factor spells, node by node: the blurred ladder
+ * and its bands (#generator_curvature_bands_ensure), the micro curvature the world-normal atlas
+ * adds, the side the mode asks for, the balance into a state (a clamped Add, as the CPU's clamp
+ * is), the contrast around the half (a clamped Add of the scaled distance), the inversion the row
+ * asks for, and the global balance's clamped Add at the very end. The mode and the inversion decide
+ * which nodes are built at all -- shape edits, read here at build time -- and every other parameter
+ * rides the row group's value inputs, so a slider edit is a value edit. \{ */
+
+NodeOutput PaintLayersTreeBuilder::generator_curvature_bands_ensure(
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    const NodeOutput levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM],
+    Vector<bNode *> &r_nodes_made)
+{
+  /* The row group's value input of \a index, or the schema's value as a constant when the group
+   * has no socket for it: the formula reads the same number either way. */
+  const auto param = [&](const int index) -> NodeOutput {
+    if (bNodeSocket *socket = this->generator_param_input(group, layer, index)) {
+      return {group.group_input, socket};
+    }
+    return value_node_add(tree, grid_, r_nodes_made, paint_layer_kind_param_get(layer, index));
+  };
+
+  const NodeOutput blur = param(PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR);
+  if (blur.socket == nullptr) {
+    return {};
+  }
+  /* shift = blur * #PAINT_LAYERS_CURVATURE_LEVELS_NUM: how far the ladder slides. */
+  const NodeOutput shift = generator_math_out(math_constant_node_add(
+      tree,
+      grid_,
+      r_nodes_made,
+      NODE_MATH_MULTIPLY,
+      blur,
+      float(PAINT_LAYERS_CURVATURE_LEVELS_NUM)));
+  if (shift.socket == nullptr) {
+    return {};
+  }
+  const NodeOutput one = value_node_add(tree, grid_, r_nodes_made, 1.0f);
+  if (one.socket == nullptr) {
+    return {};
+  }
+
+  /* The tent of a level \a offset steps from the shifted index:
+   * max(0, 1 - |offset - shift|), the CPU's #paint_layer_generator_curvature_level_weight. */
+  const auto tent = [&](const float offset) -> NodeOutput {
+    const NodeOutput distance = generator_math_out(
+        math_constant_node_add(tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, shift, offset));
+    if (distance.socket == nullptr) {
+      return {};
+    }
+    const NodeOutput magnitude = generator_math_out(
+        math_constant_node_add(tree, grid_, r_nodes_made, NODE_MATH_ABSOLUTE, distance, 0.0f));
+    if (magnitude.socket == nullptr) {
+      return {};
+    }
+    const NodeOutput falloff = math_node_add(
+        tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, one, magnitude);
+    if (falloff.socket == nullptr) {
+      return {};
+    }
+    return generator_math_out(
+        math_constant_node_add(tree, grid_, r_nodes_made, NODE_MATH_MAXIMUM, falloff, 0.0f));
+  };
+
+  /* The weight of \a level at the k-th rung of the ladder. The last level folds every virtual level
+   * past it into itself, exactly as #paint_layer_generator_curvature_level_weight does: the sums
+   * keep the coefficients summing to one for any blur, so a blur saturates at the smoothest level
+   * instead of fading the mask out. */
+  const auto weight = [&](const int level, const int k) -> NodeOutput {
+    if (level != PAINT_LAYERS_CURVATURE_LEVELS_NUM) {
+      return tent(float(level - k));
+    }
+    NodeOutput sum = tent(float(PAINT_LAYERS_CURVATURE_LEVELS_NUM - k));
+    for (int q = PAINT_LAYERS_CURVATURE_LEVELS_NUM + 1;
+         q <= PAINT_LAYERS_CURVATURE_LEVELS_NUM * 2;
+         q++)
+    {
+      const NodeOutput term = tent(float(q - k));
+      sum = math_node_add(tree, grid_, r_nodes_made, NODE_MATH_ADD, sum, term);
+      if (sum.socket == nullptr) {
+        return {};
+      }
+    }
+    return sum;
+  };
+
+  /* The ladder read at the k-th rung: the weighted sum of every level (#paint_layer_generator_
+   * curvature_shifted_level). */
+  const auto shifted_level = [&](const int k) -> NodeOutput {
+    NodeOutput value;
+    for (const int j : IndexRange(PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM)) {
+      if (levels[j].socket == nullptr) {
+        return {};
+      }
+      const NodeOutput w = weight(j, k);
+      if (w.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput term = math_node_add(
+          tree, grid_, r_nodes_made, NODE_MATH_MULTIPLY, w, levels[j]);
+      if (term.socket == nullptr) {
+        return {};
+      }
+      value = (j == 0) ? term :
+                        math_node_add(tree, grid_, r_nodes_made, NODE_MATH_ADD, value, term);
+      if (value.socket == nullptr) {
+        return {};
+      }
+    }
+    return value;
+  };
+
+  NodeOutput shifted[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM];
+  for (const int k : IndexRange(PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM)) {
+    shifted[k] = shifted_level(k);
+    if (shifted[k].socket == nullptr) {
+      return {};
+    }
+  }
+
+  /* The background is the smoothest rung; every band adds its telescope, the difference of two
+   * neighbouring rungs. With every band at one the telescopes add up to the unblurred index. */
+  NodeOutput value = shifted[PAINT_LAYERS_CURVATURE_LEVELS_NUM];
+  for (const int k : IndexRange(PAINT_LAYER_GEN_CURVATURE_BANDS_NUM)) {
+    const NodeOutput band = param(PAINT_LAYER_GEN_CURVATURE_SHARP + k);
+    if (band.socket == nullptr) {
+      return {};
+    }
+    const NodeOutput telescope = math_node_add(
+        tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, shifted[k], shifted[k + 1]);
+    if (telescope.socket == nullptr) {
+      return {};
+    }
+    const NodeOutput weighted = math_node_add(
+        tree, grid_, r_nodes_made, NODE_MATH_MULTIPLY, band, telescope);
+    if (weighted.socket == nullptr) {
+      return {};
+    }
+    value = math_node_add(tree, grid_, r_nodes_made, NODE_MATH_ADD, value, weighted);
+    if (value.socket == nullptr) {
+      return {};
+    }
+  }
+  return value;
+}
+
+GeneratorFactor PaintLayersTreeBuilder::generator_curvature_factor_ensure(
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+{
+  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+    return *cached;
+  }
+  Vector<bNode *> nodes_made;
+  const auto discard = [&]() -> GeneratorFactor {
+    this->nodes_discard(tree, nodes_made);
+    return {};
+  };
+
+  /* The bake the pattern reads, placed like every mesh-map factor's: the read itself is the one
+   * the plain mesh-map factors spell, the kind's own slot naming the atlas. */
+  bNode *map = nullptr;
+  NodeOutput placed;
+  if (!this->generator_mesh_map_read_ensure(tree, group, layer, nodes_made, map, placed)) {
+    return discard();
+  }
+  const NodeOutput red = this->generator_mesh_map_value_ensure(tree, *map, nodes_made);
+  if (red.socket == nullptr) {
+    return discard();
+  }
+
+  /* The ladder: level zero is the atlas itself, level i is copy i-1. A missing level falls back to
+   * the atlas, so a partly baked ladder still reads the row's own curvature -- the CPU factor's
+   * fallback exactly (#paint_layer_generator_curvature_cpu_factor). */
+  NodeOutput levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM];
+  levels[0] = red;
+  const MaterialMeshMapSlot *level_slot = BKE_mesh_maps_slot_find(this->ma_,
+                                                                  MA_MESH_MAP_CURVATURE);
+  for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
+    Image *level_image = (level_slot != nullptr) ?
+                             BKE_mesh_maps_curvature_level_image(*level_slot, i + 1) :
+                             nullptr;
+    if (level_image == nullptr) {
+      levels[i + 1] = red;
+      continue;
+    }
+    bNode *level_map = this->generator_image_texture_add(tree, *level_image, placed, nodes_made);
+    if (level_map == nullptr) {
+      return discard();
+    }
+    levels[i + 1] = this->generator_mesh_map_value_ensure(tree, *level_map, nodes_made);
+    if (levels[i + 1].socket == nullptr) {
+      return discard();
+    }
+  }
+
+  /* The blurred ladder and its bands: the raw curvature before the side is taken. */
+  NodeOutput curvature = this->generator_curvature_bands_ensure(tree, group, layer, levels, nodes_made);
+  if (curvature.socket == nullptr) {
+    return discard();
+  }
+
+  /* The micro curvature the world-normal atlas adds: four taps at the reported radius around the
+   * placed coordinate, their central differences decoded and blended in by the intensity. A
+   * missing secondary bake builds no branch, which is what the CPU factor reads. */
+  const int8_t secondary_type = paint_layer_generator_mesh_map_atlas_type_secondary(
+      paint_layer_generator_kind_of(layer));
+  const MaterialMeshMapSlot *secondary_slot = (secondary_type >= 0) ?
+                                                   BKE_mesh_maps_slot_find(this->ma_,
+                                                                           secondary_type) :
+                                                   nullptr;
+  if (secondary_slot != nullptr && secondary_slot->image != nullptr) {
+    const auto param = [&](const int index) -> NodeOutput {
+      if (bNodeSocket *socket = this->generator_param_input(group, layer, index)) {
+        return {group.group_input, socket};
+      }
+      return value_node_add(tree, grid_, nodes_made, paint_layer_kind_param_get(layer, index));
+    };
+    const NodeOutput radius = param(PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS);
+    const NodeOutput scale = param(PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE);
+    const NodeOutput intensity = param(PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY);
+    const NodeOutput blur = param(PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR);
+    const NodeOutput zero = value_node_add(tree, grid_, nodes_made, 0.0f);
+    if (radius.socket == nullptr || scale.socket == nullptr || intensity.socket == nullptr ||
+        blur.socket == nullptr || zero.socket == nullptr)
+    {
+      return discard();
+    }
+    /* r_eff = micro_radius * (1 + k * blur * levels): a full Global Blur widens the taps over the
+     * whole level span, exactly the CPU factor's growth. */
+    const NodeOutput growth = generator_math_out(math_constant_node_add(
+        tree,
+        grid_,
+        nodes_made,
+        NODE_MATH_MULTIPLY,
+        blur,
+        PAINT_LAYERS_CURVATURE_MICRO_BLUR_GROWTH * float(PAINT_LAYERS_CURVATURE_LEVELS_NUM)));
+    if (growth.socket == nullptr) {
+      return discard();
+    }
+    const NodeOutput growth_plus_one = generator_math_out(math_constant_node_add(
+        tree, grid_, nodes_made, NODE_MATH_ADD, growth, 1.0f));
+    if (growth_plus_one.socket == nullptr) {
+      return discard();
+    }
+    const NodeOutput effective_radius = math_node_add(
+        tree, grid_, nodes_made, NODE_MATH_MULTIPLY, radius, growth_plus_one);
+    if (effective_radius.socket == nullptr) {
+      return discard();
+    }
+    /* The two axis offsets (r_eff, 0, 0) and (0, r_eff, 0), as vectors the placed coordinate is
+     * moved by. */
+    const NodeOutput xyz_x[3] = {effective_radius, zero, zero};
+    const NodeOutput xyz_y[3] = {zero, effective_radius, zero};
+    const NodeOutput offset_x = combine_xyz_node_add(tree, grid_, nodes_made, xyz_x);
+    const NodeOutput offset_y = combine_xyz_node_add(tree, grid_, nodes_made, xyz_y);
+    if (offset_x.socket == nullptr || offset_y.socket == nullptr) {
+      return discard();
+    }
+    const auto tap_vector = [&](const int operation, const NodeOutput offset) -> NodeOutput {
+      bNode *node = vector_math_node_add(
+          tree, grid_, nodes_made, operation, placed, offset);
+      bNodeSocket *out = (node != nullptr) ? socket_out(*node, "Vector") : nullptr;
+      return (out != nullptr) ? NodeOutput{node, out} : NodeOutput{};
+    };
+    const NodeOutput taps[4] = {
+        tap_vector(NODE_VECTOR_MATH_ADD, offset_x),
+        tap_vector(NODE_VECTOR_MATH_SUBTRACT, offset_x),
+        tap_vector(NODE_VECTOR_MATH_ADD, offset_y),
+        tap_vector(NODE_VECTOR_MATH_SUBTRACT, offset_y)};
+    NodeOutput tap_xyz[4][3];
+    for (const int i : IndexRange(4)) {
+      if (taps[i].socket == nullptr) {
+        return discard();
+      }
+      bNode *tap_map = this->generator_image_texture_add(
+          tree, *secondary_slot->image, taps[i], nodes_made);
+      if (tap_map == nullptr) {
+        return discard();
+      }
+      bNodeSocket *color_out = socket_out(*tap_map, "Color");
+      if (color_out == nullptr ||
+          !separate_xyz_node_add(
+              tree, grid_, nodes_made, {tap_map, color_out}, tap_xyz[i]))
+      {
+        return discard();
+      }
+    }
+    /* du and dv are the raw central differences of the taps: the right/left red and the up/down
+     * green, exactly the channels the CPU's #paint_layer_generator_curvature_from_normals reads. */
+    const NodeOutput du = math_node_add(
+        tree, grid_, nodes_made, NODE_MATH_SUBTRACT, tap_xyz[0][0], tap_xyz[1][0]);
+    const NodeOutput dv = math_node_add(
+        tree, grid_, nodes_made, NODE_MATH_SUBTRACT, tap_xyz[2][1], tap_xyz[3][1]);
+    if (du.socket == nullptr || dv.socket == nullptr) {
+      return discard();
+    }
+    const NodeOutput difference = math_node_add(
+        tree, grid_, nodes_made, NODE_MATH_ADD, du, dv);
+    if (difference.socket == nullptr) {
+      return discard();
+    }
+    /* The 0..1 to -1..1 decode of both operands cancels into the factor two. */
+    const NodeOutput decoded = generator_math_out(
+        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MULTIPLY, difference, 2.0f));
+    if (decoded.socket == nullptr) {
+      return discard();
+    }
+    const NodeOutput scaled = math_node_add(
+        tree, grid_, nodes_made, NODE_MATH_MULTIPLY, decoded, scale);
+    if (scaled.socket == nullptr) {
+      return discard();
+    }
+    /* 0.5 + 0.5 * clamp(scaled, -1, 1): the micro curvature around the neutral half. */
+    const NodeOutput low = generator_math_out(
+        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MAXIMUM, scaled, -1.0f));
+    if (low.socket == nullptr) {
+      return discard();
+    }
+    const NodeOutput high = generator_math_out(
+        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MINIMUM, low, 1.0f));
+    if (high.socket == nullptr) {
+      return discard();
+    }
+    const NodeOutput halved = generator_math_out(
+        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MULTIPLY, high, 0.5f));
+    if (halved.socket == nullptr) {
+      return discard();
+    }
+    const NodeOutput micro = generator_math_out(
+        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_ADD, halved, 0.5f));
+    if (micro.socket == nullptr) {
+      return discard();
+    }
+    /* clamp(micro_intensity, 0, 1): the CPU's clamp of the blend weight. */
+    const NodeOutput intensity_low = generator_math_out(
+        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MAXIMUM, intensity, 0.0f));
+    if (intensity_low.socket == nullptr) {
+      return discard();
+    }
+    const NodeOutput blend = generator_math_out(
+        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MINIMUM, intensity_low, 1.0f));
+    if (blend.socket == nullptr) {
+      return discard();
+    }
+    /* c = c + (micro - c) * blend. */
+    const NodeOutput delta = math_node_add(
+        tree, grid_, nodes_made, NODE_MATH_SUBTRACT, micro, curvature);
+    if (delta.socket == nullptr) {
+      return discard();
+    }
+    const NodeOutput weighted = math_node_add(
+        tree, grid_, nodes_made, NODE_MATH_MULTIPLY, delta, blend);
+    if (weighted.socket == nullptr) {
+      return discard();
+    }
+    curvature = math_node_add(
+        tree, grid_, nodes_made, NODE_MATH_ADD, curvature, weighted);
+    if (curvature.socket == nullptr) {
+      return discard();
+    }
+  }
+
+  const int mode = int(paint_layer_kind_param_get(layer, PAINT_LAYER_GEN_CURVATURE_MODE));
+  const NodeOutput side = this->generator_curvature_side_ensure(tree, nodes_made, curvature, mode);
+  if (side.socket == nullptr) {
+    return discard();
+  }
+
+  /* The levels the curvature is reshaped by, the tail every mesh-map generator shares. */
+  NodeOutput factor = this->generator_levels_tail_ensure(tree,
+                                                         group,
+                                                         layer,
+                                                         side,
+                                                         PAINT_LAYER_GEN_CURVATURE_CONTRAST,
+                                                         PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS,
+                                                         PAINT_LAYER_GEN_CURVATURE_INVERT,
+                                                         nodes_made);
+  if (factor.socket == nullptr) {
+    return discard();
+  }
+
+  /* The global balance is the mask shifted and clamped, the CPU's own tail. The clamped Add reads
+   * the row group's Global Balance input, so a slider edit is a value edit. */
+  NodeOutput balance;
+  if (bNodeSocket *socket = this->generator_param_input(
+          group, layer, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE))
+  {
+    balance = {group.group_input, socket};
+  }
+  else {
+    balance = value_node_add(tree,
+                             grid_,
+                             nodes_made,
+                             paint_layer_kind_param_get(layer,
+                                                        PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE));
+  }
+  if (balance.socket == nullptr) {
+    return discard();
+  }
+  const NodeOutput balanced = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_ADD, factor, balance);
+  if (balanced.socket == nullptr) {
+    return discard();
+  }
+  balanced.node->custom2 = SHD_MATH_CLAMP;
+  factor = balanced;
+
+  GeneratorFactor out;
+  out.factor = factor;
+  generator_factors_.add(&layer, out);
+  return out;
+}
+
+/** The Curvature's emission is the factor over the ramp tail every pattern shares. */
+KindEmitResult paint_layer_generator_curvature_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                        const RowEmitContext &ctx)
+{
+  const GeneratorFactor pattern = builder.generator_curvature_factor_ensure(
+      ctx.tree, ctx.group, ctx.layer);
+  if (pattern.factor.socket == nullptr) {
+    return {};
+  }
+  return builder.generator_ramp_emit(ctx, pattern);
+}
+
+/** \} */
+
+bNodeSocket *PaintLayersTreeBuilder::generator_param_input(LayerGroup &group,
+                                                           const MaterialPaintLayer &layer,
+                                                           const int index)
+{
+  Map<int, bNodeTreeInterfaceSocket *> *by_param = generator_param_inputs_.lookup_ptr(&layer);
+  if (by_param == nullptr) {
+    return nullptr;
+  }
+  bNodeTreeInterfaceSocket *const *iface = by_param->lookup_ptr(index);
+  return (iface != nullptr && *iface != nullptr) ? this->group_input_socket(group, **iface) :
+                                                   nullptr;
+}
+
+NodeOutput PaintLayersTreeBuilder::generator_levels_tail_ensure(bNodeTree &tree,
+                                                                LayerGroup &group,
+                                                                const MaterialPaintLayer &layer,
+                                                                NodeOutput value,
+                                                                const int contrast_i,
+                                                                const int brightness_i,
+                                                                const int invert_i,
+                                                                Vector<bNode *> &r_nodes_made)
+{
+  /* The balance pushes the value into a state: clamp(x + brightness, 0, 1), the Math node's own
+   * Use Clamp. */
+  NodeOutput balanced = value;
+  if (bNodeSocket *brightness = this->generator_param_input(group, layer, brightness_i)) {
+    balanced = math_node_add(
+        tree, grid_, r_nodes_made, NODE_MATH_ADD, value, {group.group_input, brightness}, 0.0f);
+    if (balanced.socket != nullptr) {
+      balanced.node->custom2 = SHD_MATH_CLAMP;
+    }
+  }
+  if (balanced.socket == nullptr) {
+    return {};
+  }
+
+  /* The contrast reshapes what is left around the half:
+   * clamp((x - 0.5) * contrast + 0.5, 0, 1), the identity at the parameter's own default of one.
+   * The scale rides the row group's input. */
+  NodeOutput shaped = balanced;
+  if (bNodeSocket *contrast = this->generator_param_input(group, layer, contrast_i)) {
+    shaped = contrast_around_half_nodes_add(
+        tree, grid_, r_nodes_made, balanced, {group.group_input, contrast});
+  }
+  if (shaped.socket == nullptr) {
+    return {};
+  }
+
+  /* The inversion is the graph's shape: a subtract that is only built for it, read at build time
+   * the way the mode is. */
+  if (paint_layer_kind_param_get(layer, invert_i) == 0.0f) {
+    return shaped;
+  }
+  NodeOutput inverted = math_node_add(tree,
+                                      grid_,
+                                      r_nodes_made,
+                                      NODE_MATH_SUBTRACT,
+                                      value_node_add(tree, grid_, r_nodes_made, 1.0f),
+                                      shaped);
+  return inverted;
+}
+
+NodeOutput PaintLayersTreeBuilder::generator_curvature_side_ensure(bNodeTree &tree,
+                                                                   Vector<bNode *> &r_nodes,
+                                                                   const NodeOutput red,
+                                                                   const int mode)
+{
+  /* One arithmetic step of the mode's chain: a Math node of \a operation over \a input and the
+   * constant \a constant. A missing node reads as an empty output, which every later step and the
+   * caller's discard treat the same way, so the chains below read like their CPU counterparts
+   * (#paint_layer_generator_curvature_apply) instead of ternary chains. */
+  const auto apply = [&](const int operation, const NodeOutput input, const float constant) ->
+      NodeOutput {
+    return generator_math_out(
+        math_constant_node_add(tree, grid_, r_nodes, operation, input, constant));
+  };
+  switch (mode) {
+    case PAINT_LAYER_GEN_CURVATURE_MODE_EDGES: {
+      /* max((curvature - 0.5) * 2, 0). */
+      const NodeOutput sub = apply(NODE_MATH_SUBTRACT, red, 0.5f);
+      const NodeOutput scaled = apply(NODE_MATH_MULTIPLY, sub, 2.0f);
+      return apply(NODE_MATH_MAXIMUM, scaled, 0.0f);
+    }
+    case PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES: {
+      /* max((0.5 - curvature) * 2, 0): the constant is the minuend, so a Value node holds it. */
+      const NodeOutput sub = math_node_add(tree,
+                                           grid_,
+                                           r_nodes,
+                                           NODE_MATH_SUBTRACT,
+                                           value_node_add(tree, grid_, r_nodes, 0.5f),
+                                           red);
+      const NodeOutput scaled = apply(NODE_MATH_MULTIPLY, sub, 2.0f);
+      return apply(NODE_MATH_MAXIMUM, scaled, 0.0f);
+    }
+    case PAINT_LAYER_GEN_CURVATURE_MODE_DUAL: {
+      /* abs(curvature - 0.5) * 2: both sides at once, white over the flat valley. The Absolute's
+       * second input reads nothing. */
+      const NodeOutput sub = apply(NODE_MATH_SUBTRACT, red, 0.5f);
+      const NodeOutput folded = apply(NODE_MATH_ABSOLUTE, sub, 0.0f);
+      return apply(NODE_MATH_MULTIPLY, folded, 2.0f);
+    }
+    default:
+      /* Unprocessed: the baked value itself, no side taken, no nodes of its own. */
+      return red;
+  }
+}
+
+bNode *PaintLayersTreeBuilder::generator_image_texture_add(
+    bNodeTree &tree,
+    Image &image,
+    const NodeOutput placed,
+    Vector<bNode *> &r_nodes_made)
+{
+  if (placed.socket == nullptr) {
+    return nullptr;
+  }
+  bNode *map = this->image_map_node_add(tree, image);
+  if (map == nullptr) {
+    return nullptr;
+  }
+  /* The node joins the caller's cleanup list as soon as it exists: a failure past this point
+   * leaves it in the tree, and only an append here lets the caller's discard remove it. */
+  r_nodes_made.append(map);
+  if (NodeTexImage *storage = static_cast<NodeTexImage *>(map->storage)) {
+    storage->extension = SHD_IMAGE_EXTENSION_EXTEND;
+  }
+  grid_.place(*map, layout::Column::Source, 0);
+  bNodeSocket *vector_in = socket_in(*map, "Vector");
+  if (vector_in == nullptr) {
+    return nullptr;
+  }
+  bke::node_add_link(tree, *placed.node, *placed.socket, *map, *vector_in);
+  return map;
+}
+
+bool PaintLayersTreeBuilder::generator_mesh_map_read_ensure_for(
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    const int8_t atlas_type,
+    const NodeOutput placed,
+    Vector<bNode *> &r_nodes_made,
+    bNode *&r_map)
+{
+  r_map = nullptr;
+  const MaterialMeshMapSlot *slot = (atlas_type >= 0) ?
+                                        BKE_mesh_maps_slot_find(this->ma_, atlas_type) :
+                                        nullptr;
+  Image *atlas = (slot != nullptr) ? slot->image : nullptr;
+  if (atlas == nullptr) {
+    /* No bake laid yet: the CPU describe refuses such a row the same way, so both sides lay
+     * nothing rather than a wrong grey. */
+    return false;
+  }
+  NodeOutput coordinate = placed;
+  if (coordinate.socket == nullptr) {
+    const int space = paint_layer_generator_space_of(layer);
+    bNode *placed_node = this->generator_placed_coordinate_ensure(
+        tree, group, layer, space, r_nodes_made);
+    bNodeSocket *placed_socket = (placed_node != nullptr) ? socket_out(*placed_node, "Vector") :
+                                                            nullptr;
+    if (placed_socket == nullptr) {
+      return false;
+    }
+    coordinate = {placed_node, placed_socket};
+  }
+  r_map = this->generator_image_texture_add(tree, *atlas, coordinate, r_nodes_made);
+  return r_map != nullptr;
+}
+
+bool PaintLayersTreeBuilder::generator_mesh_map_read_ensure(
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    Vector<bNode *> &r_nodes_made,
+    bNode *&r_map,
+    NodeOutput &r_placed)
+{
+  r_map = nullptr;
+  r_placed = {};
+  const int kind = paint_layer_generator_kind_of(layer);
+  const int8_t atlas_type = paint_layer_generator_mesh_map_atlas_type(kind);
+  const MaterialMeshMapSlot *slot = (atlas_type >= 0) ?
+                                        BKE_mesh_maps_slot_find(this->ma_, atlas_type) :
+                                        nullptr;
+  if (slot == nullptr || slot->image == nullptr) {
+    return false;
+  }
+  const int space = paint_layer_generator_space_of(layer);
+  bNode *placed_node = this->generator_placed_coordinate_ensure(
+      tree, group, layer, space, r_nodes_made);
+  bNodeSocket *placed = (placed_node != nullptr) ? socket_out(*placed_node, "Vector") : nullptr;
+  if (placed == nullptr) {
+    return false;
+  }
+  r_placed = {placed_node, placed};
+  return this->generator_mesh_map_read_ensure_for(
+      tree, group, layer, atlas_type, r_placed, r_nodes_made, r_map);
+}
+
+NodeOutput PaintLayersTreeBuilder::generator_mesh_map_value_ensure(
+    bNodeTree &tree, bNode &map, Vector<bNode *> &r_nodes_made)
+{
+  bNodeSocket *color_out = socket_out(map, "Color");
+  if (color_out == nullptr) {
+    return {};
+  }
+  /* The value the levels reshape: the red of the atlas read. A scalar atlas carries its whole
+   * value there, so this is the bake's curved grey. A future vector generator (the Object Random,
+   * the Facing) reads its own channels here, on the same separated outputs. */
+  NodeOutput xyz[3];
+  if (!separate_xyz_node_add(tree, grid_, r_nodes_made, {&map, color_out}, xyz)) {
+    return {};
+  }
+  return xyz[0];
 }
 
 }  // namespace bke::paint_layers

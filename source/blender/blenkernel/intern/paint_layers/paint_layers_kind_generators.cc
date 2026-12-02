@@ -82,6 +82,16 @@ static const PaintLayerKindEnumItem generator_switch_items[] = {
 };
 static_assert(int(std::size(generator_switch_items)) - 1 == PAINT_LAYER_GEN_ON);
 
+/* The Curvature generator's modes: which side of the baked curvature the row reads. */
+static const PaintLayerKindEnumItem curvature_mode_items[] = {
+    {PAINT_LAYER_GEN_CURVATURE_MODE_EDGES, "EDGES", "Edges"},
+    {PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES, "CAVITIES", "Cavities"},
+    {PAINT_LAYER_GEN_CURVATURE_MODE_DUAL, "DUAL", "Dual"},
+    {PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED, "UNPROCESSED", "Unprocessed"},
+};
+static_assert(int(std::size(curvature_mode_items)) - 1 ==
+              PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED);
+
 /* The Noise node's own types, which the merged Musgrave node's types became. */
 static const PaintLayerKindEnumItem generator_noise_type_items[] = {
     {SHD_NOISE_MULTIFRACTAL, "MULTIFRACTAL", "Multifractal"},
@@ -349,6 +359,81 @@ static const PaintLayerKindParam grunge_generator_params[] = {
 };
 static_assert(std::size(grunge_generator_params) == PAINT_LAYER_GEN_GRUNGE_PARAM_NUM);
 
+/* The mesh-map generators (the Curvature, the Ambient Occlusion, the Edge, the Object Random
+ * and the Facing) read a baked atlas, which lives in the stack's UV space: an Object or
+ * Generated placement has nothing to read it with, so the space offers UV alone. */
+static const PaintLayerKindEnumItem generator_mesh_map_space_items[] = {
+    {MA_PAINT_LAYER_GRADIENT_SPACE_UV, "UV", "UV"},
+};
+
+/**
+ * The placement entries the atlas generators share, in the slots #eMaterialPaintLayerGeneratorParam
+ * lays out. A scale of one reads the atlas at the texel's own UV: the map sits where the mesh
+ * sits. Every other entry is the map-read's own shift and zoom, an artistic move rather than a
+ * pattern frequency.
+ */
+#define GENERATOR_ATLAS_PLACEMENT_PARAMS()                                                     \
+  {"space",                                                                                    \
+   "Space",                                                                                    \
+   float(MA_PAINT_LAYER_GRADIENT_SPACE_UV),                                                    \
+   float(MA_PAINT_LAYER_GRADIENT_SPACE_UV),                                                    \
+   float(MA_PAINT_LAYER_GRADIENT_SPACE_UV),                                                    \
+   PaintLayerKindParamType::Enum,                                                              \
+   generator_mesh_map_space_items,                                                             \
+   int(std::size(generator_mesh_map_space_items))},                                            \
+    {"scale", "Scale X", 1.0f, 0.01f, 1000.0f},                                                \
+    {"scale_y", "Scale Y", 1.0f, 0.01f, 1000.0f},                                              \
+    {"rotation", "Rotation", 0.0f, 0.0f, 360.0f},                                              \
+    {"offset_x", "Offset X", 0.0f, -1000.0f, 1000.0f},                                         \
+    {"offset_y", "Offset Y", 0.0f, -1000.0f, 1000.0f},                                         \
+    {"seed", "Seed", 0.0f, 0.0f, 10000.0f, PaintLayerKindParamType::Int},                      \
+    {"scale_lock", "Lock Scale", 1.0f, 0.0f, 1.0f, PaintLayerKindParamType::Bool},
+
+static const PaintLayerKindParam curvature_generator_params[] = {
+    GENERATOR_ATLAS_PLACEMENT_PARAMS()
+    /* Which side of the curvature the row reads. The mode is chosen when the graph is built, so
+     * an edit of it is a shape edit: the nodes of one mode are laid, the others are not. */
+    {"mode",
+     "Mode",
+     float(PAINT_LAYER_GEN_CURVATURE_MODE_EDGES),
+     0.0f,
+     float(PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED),
+     PaintLayerKindParamType::Enum,
+     curvature_mode_items,
+     int(std::size(curvature_mode_items))},
+    /* Value parameters: the levels tail rides the row group's inputs, so an edit is a value edit. */
+    {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
+    {"brightness", "Brightness", 0.0f, -1.0f, 1.0f},
+    /* The inversion is the graph's shape too, a subtract that is only built for it. */
+    {"invert",
+     "Invert",
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_ON),
+     PaintLayerKindParamType::Enum,
+     generator_switch_items,
+     int(std::size(generator_switch_items))},
+    /* The seven band weights of the level ladder: with every band at one the telescopes add up to
+     * the unblurred atlas, with every band at zero only the blurred background remains. */
+    {"sharp", "Sharp", 1.0f, 0.0f, 2.0f},
+    {"fine", "Fine", 1.0f, 0.0f, 2.0f},
+    {"soft", "Soft", 1.0f, 0.0f, 2.0f},
+    {"medium", "Medium", 1.0f, 0.0f, 2.0f},
+    {"large", "Large", 1.0f, 0.0f, 2.0f},
+    {"big", "Big", 1.0f, 0.0f, 2.0f},
+    {"huge", "Huge", 1.0f, 0.0f, 2.0f},
+    /* The global blur and balance sit ahead of the levels tail the row reads. */
+    {"global_blur", "Global Blur", 0.0f, 0.0f, 1.0f},
+    {"global_balance", "Global Balance", 0.0f, -1.0f, 1.0f},
+    /* The micro curvature the world normals add: off at an intensity of zero. */
+    {"micro_intensity", "Micro Intensity", 0.0f, 0.0f, 1.0f},
+    {"micro_radius", "Micro Radius", 0.005f, 0.0f, 0.1f},
+    {"micro_scale", "Micro Scale", 1.0f, 0.0f, 10.0f},
+    {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
+};
+static_assert(std::size(curvature_generator_params) == PAINT_LAYER_GEN_CURVATURE_PARAM_NUM);
+static_assert(PAINT_LAYER_GEN_CURVATURE_RAMP == int(std::size(curvature_generator_params)) - 1);
+
 /* -------------------------------------------------------------------- */
 /** \name Generator parameters and the nodes they drive
  *
@@ -505,6 +590,26 @@ static const GeneratorSocketParam grunge_generator_sockets[] = {
     {PAINT_LAYER_GEN_GRUNGE_SOFTEN, GRUNGE_GROUP_ID_SOFTEN},
 };
 
+/* The Curvature generator has no pattern node for its sockets to name: its emission builds the
+ * arithmetic itself, and the socket names here are only the flag that turns the parameters into
+ * value inputs of the row group. Every value parameter shares its label as the socket name. */
+static const GeneratorSocketParam curvature_generator_sockets[] = {
+    {PAINT_LAYER_GEN_CURVATURE_CONTRAST, "Contrast"},
+    {PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS, "Brightness"},
+    {PAINT_LAYER_GEN_CURVATURE_SHARP, "Sharp"},
+    {PAINT_LAYER_GEN_CURVATURE_FINE, "Fine"},
+    {PAINT_LAYER_GEN_CURVATURE_SOFT, "Soft"},
+    {PAINT_LAYER_GEN_CURVATURE_MEDIUM, "Medium"},
+    {PAINT_LAYER_GEN_CURVATURE_LARGE, "Large"},
+    {PAINT_LAYER_GEN_CURVATURE_BIG, "Big"},
+    {PAINT_LAYER_GEN_CURVATURE_HUGE, "Huge"},
+    {PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, "Global Blur"},
+    {PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, "Global Balance"},
+    {PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, "Micro Intensity"},
+    {PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS, "Micro Radius"},
+    {PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE, "Micro Scale"},
+};
+
 /** The sockets of the pattern's node that \a kind's parameters drive, and its conditional ones. */
 static void generator_socket_tables(const int kind,
                                     Span<const GeneratorSocketParam> &r_sockets,
@@ -547,13 +652,19 @@ static void generator_socket_tables(const int kind,
       r_sockets = Span<const GeneratorSocketParam>(
           grunge_generator_sockets, std::size(grunge_generator_sockets));
       return;
+    case MA_PAINT_LAYER_GENERATOR_CURVATURE:
+      /* Every value parameter of the curvature -- the Levels tail, the band weights, the global
+       * blur and balance, the micro curvature -- rides the row group's inputs. The mode and the
+       * inversion decide which nodes the build makes and stay out of this table. */
+      r_sockets = Span<const GeneratorSocketParam>(
+          curvature_generator_sockets, std::size(curvature_generator_sockets));
+      return;
     default:
       return;
   }
 }
 
 /** \} */
-
 
 /* One entry per #eMaterialPaintLayerGenerator subtype, keyed like the kind registry's own. A
  * generator without a schema here is invisible to every consumer: the kind lookup answers null and
@@ -666,6 +777,20 @@ static const PaintLayerKindInfo generator_kinds[] = {
      nullptr,
      0,
      uint32_t(PAINT_LAYER_KIND_GENERATES | PAINT_LAYER_KIND_DYNAMIC_SCHEMA),
+     false},
+    /* The Curvature: the baked mesh-map atlas read at the placed UV and remapped. A pattern of
+     * the mesh rather than of the coordinates -- the one generator whose data lives outside its
+     * parameters -- but the contract is the same: a factor into the ramp, every role, no map of
+     * its own. Its emission is its own (no single texture node answers it), and the row lays
+     * nothing until the Curvature mesh map is baked. */
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_CURVATURE,
+     "Curvature",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     curvature_generator_params,
+     int(std::size(curvature_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
      false},
 };
 

@@ -4671,6 +4671,21 @@ void BKE_paint_layers_row_result_job_free(PaintLayersRowResultJob &job);
  * \{ */
 
 /**
+ * How many smoothed copies of the Curvature atlas are kept beside it: L1..L7 beside the atlas,
+ * L0 is the atlas. The bands and the blur read them as one ladder, so the count is shared by the
+ * CPU composite, the generated graph and the generators' schema.
+ */
+inline constexpr int PAINT_LAYERS_CURVATURE_LEVELS_NUM = 7;
+
+/**
+ * How much a Global Blur of one widens the Micro Details sampling radius: with `b` the blur in
+ * 0..1 and `N` the level count, the radius the taps read is `micro_radius * (1 + k * b * N)`, so
+ * a full blur grows it by this factor over the level span. Design decision; calibrated so the
+ * micro detail softens with the bands it is blended into.
+ */
+inline constexpr float PAINT_LAYERS_CURVATURE_MICRO_BLUR_GROWTH = 1.0f;
+
+/**
  * Whether \a image carries #IMA_PAINT_LAYER_INTERNAL_MAP: the stack generated and owns it. The flag
  * is written where the map is created, and #BKE_paint_layers_internal_maps_mark adds it to files
  * saved before it existed.

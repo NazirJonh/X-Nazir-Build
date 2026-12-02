@@ -25,6 +25,7 @@
 #include "paint_layers_generate_intern.hh"
 #include "paint_layers_generate_layout.hh"
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -196,6 +197,18 @@ bNode *math_constant_node_add(bNodeTree &tree,
                               int operation,
                               NodeOutput a,
                               float b);
+
+/**
+ * The contrast step around the half: `clamp((value - 0.5) * contrast + 0.5, 0, 1)`, as the
+ * explicit Subtract, Multiply, Add, Maximum and Minimum nodes both the mask items' contrast and
+ * the mesh-map generators' levels tail read. \a contrast is the group input holding the
+ * multiplier. Empty, with nothing left in the tree, when a node cannot be made.
+ */
+NodeOutput contrast_around_half_nodes_add(bNodeTree &tree,
+                                          layout::LayoutGrid &grid,
+                                          Vector<bNode *> &r_nodes,
+                                          NodeOutput value,
+                                          NodeOutput contrast);
 
 /** A Vector Math node of \a operation whose first input is \a a and, when \a b carries a socket, its
  * second is \a b; null when it cannot be made. */
@@ -425,6 +438,112 @@ class PaintLayersTreeBuilder {
   GeneratorFactor generator_voronoi_factor_ensure(bNodeTree &tree,
                                                   LayerGroup &group,
                                                   const MaterialPaintLayer &layer);
+
+  /**
+   * The Curvature pattern's answer: the material's baked curvature atlas read at the placed UV
+   * through an Image Texture of its own (Extend, like the mesh-map rows read it), its red taken
+   * through the mode's arithmetic into the factor the ramp indexes. No single texture node
+   * answers it, so the pattern is a chain the emission builds -- the mode and the inversion are
+   * the graph's shape, the balance and the contrast are the row group's value inputs. Built once
+   * and shared by every channel of the row; empty when no atlas is baked. Defined in the
+   * generator build translation unit.
+   */
+  GeneratorFactor generator_curvature_factor_ensure(bNodeTree &tree,
+                                                    LayerGroup &group,
+                                                    const MaterialPaintLayer &layer);
+
+  /**
+   * The Curvature's level ladder read as the blurred background plus every band's telescope: the
+   * exact arithmetic of #paint_layer_generator_curvature_bands, node by node. \a levels holds the
+   * atlas (level zero) and its seven blurred copies; the band weights at #PAINT_LAYER_GEN_CURVATURE_SHARP
+   * and up and the blur at #PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR are the row group's value inputs.
+   * Empty when a node cannot be made. Defined in the generator build translation unit.
+   */
+  NodeOutput generator_curvature_bands_ensure(
+      bNodeTree &tree,
+      LayerGroup &group,
+      const MaterialPaintLayer &layer,
+      const NodeOutput levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM],
+      Vector<bNode *> &r_nodes_made);
+
+  /**
+   * The levels tail the mesh-map generators share: \a value pushed into a state by the balance
+   * (a clamped Add), reshaped around the half by the contrast (a clamped subtract-multiply-add),
+   * then read through the inversion -- a subtract that is only built for it, the shape parameter
+   * the build reads. The balance and the contrast ride the row group's value inputs at \a
+   * brightness_i and \a contrast_i in the kind's schema; an edit of either is a value edit.
+   * Defined in the generator build translation unit; empty when a node cannot be made.
+   */
+  NodeOutput generator_levels_tail_ensure(bNodeTree &tree,
+                                          LayerGroup &group,
+                                          const MaterialPaintLayer &layer,
+                                          NodeOutput value,
+                                          const int contrast_i,
+                                          const int brightness_i,
+                                          const int invert_i,
+                                          Vector<bNode *> &r_nodes_made);
+
+  /**
+   * The row group's value input of the schema parameter at \a index, or null: the socket the
+   * build links a pattern's arithmetic to, an edit of the parameter a value edit the sync writes
+   * in place. Defined in the generator build translation unit.
+   */
+  bNodeSocket *generator_param_input(LayerGroup &group,
+                                     const MaterialPaintLayer &layer,
+                                     const int index);
+
+  /**
+   * The side of the baked curvature the \a mode asks for -- the Curvature's and the Edge Wear's
+   * shared arithmetic, the nodes the schema's mode comment spells -- over \a red. Empty when a
+   * node cannot be made. Defined in the generator build translation unit.
+   */
+  NodeOutput generator_curvature_side_ensure(bNodeTree &tree,
+                                             Vector<bNode *> &r_nodes,
+                                             NodeOutput red,
+                                             int mode);
+
+  /**
+   * The bake the kind's atlas type names, placed into an Extend Image Texture at the row's
+   * coordinate: the read every mesh-map factor starts from, the plain and the Curvature's and the
+   * compounds' alike. \a r_map receives the image node (for a vector read) and \a r_placed the
+   * placed coordinate (for the pattern's noise). False when no bake of the map is laid -- the
+   * lay-nothing the CPU's describe answers -- or a node cannot be made, in which case the made
+   * nodes ride \a r_nodes_made and the caller's discard cleans them. Defined in the generator
+   * build translation unit.
+   */
+  bool generator_mesh_map_read_ensure(bNodeTree &tree,
+                                      LayerGroup &group,
+                                      const MaterialPaintLayer &layer,
+                                      Vector<bNode *> &r_nodes_made,
+                                      bNode *&r_map,
+                                      NodeOutput &r_placed);
+
+  /**
+   * The read of the atlas \a atlas_type at \a placed, the row's own placed coordinate: an Extend
+   * Image Texture linked to that vector, and nothing else. \a placed may be empty, in which case the
+   * row's coordinate chain is built for it first; a caller that already holds the primary read's
+   * coordinate passes it, so the secondary atlas (the Curvature's world normals) reads the same
+   * space without a second placement chain. \a r_map receives the image node. False when no bake of
+   * the map is laid or a node cannot be made, in which case the made nodes ride \a r_nodes_made and
+   * the caller's discard cleans them. Defined in the generator build translation unit.
+   */
+  bool generator_mesh_map_read_ensure_for(bNodeTree &tree,
+                                          LayerGroup &group,
+                                          const MaterialPaintLayer &layer,
+                                          int8_t atlas_type,
+                                          const NodeOutput placed,
+                                          Vector<bNode *> &r_nodes_made,
+                                          bNode *&r_map);
+
+  /**
+   * The value the atlas read gives a plain factor: the red of the atlas, which is the whole value
+   * of a scalar one. A future vector generator (the Object Random, the Facing) reads its own
+   * channels from the same separated outputs. Empty when a node cannot be made. Defined in the
+   * generator build translation unit.
+   */
+  NodeOutput generator_mesh_map_value_ensure(bNodeTree &tree,
+                                             bNode &map,
+                                             Vector<bNode *> &r_nodes_made);
 
   /**
    * The tail a generator emission shares: the ramp \a channel reads -- the row's colour band for a
@@ -744,6 +863,17 @@ class PaintLayersTreeBuilder {
    * is made the same way. Null when the node cannot be created; the caller places it.
    */
   bNode *image_map_node_add(bNodeTree &tree, Image &image);
+
+  /**
+   * An Extend Image Texture of \a tree reading \a image at \a placed: the atlas read the mesh-map
+   * factors start from, with the coordinate linked and the node appended to \a r_nodes_made so the
+   * caller's discard cleans it. Null when \a placed carries no socket or the node cannot be made,
+   * in which case nothing was added. Defined in the generator build translation unit.
+   */
+  bNode *generator_image_texture_add(bNodeTree &tree,
+                                     Image &image,
+                                     const NodeOutput placed,
+                                     Vector<bNode *> &r_nodes_made);
 
   /**
    * The UV coordinate of a tiled bake map: the object's tile index read through an Attribute node

@@ -40,6 +40,13 @@ float paint_layer_generator_weave_cpu_factor(const PaintMaterialCompositeGradien
                                              const float3 &coordinate);
 float paint_layer_generator_grunge_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                               const float3 &coordinate);
+/**
+ * The Curvature's CPU factor: the baked atlas' R at the placed UV, bilinearly read with Extend,
+ * then the mode's side of the half through the balance, the contrast and the inversion. The
+ * payload's #PaintMaterialCompositeGradient::mesh_map_atlas is the buffer it reads.
+ */
+float paint_layer_generator_curvature_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                 const float3 &coordinate);
 
 /**
  * The registry's #PaintLayerGeneratorInfo::own_color for the Voronoi: the cell colour the pattern
@@ -111,6 +118,15 @@ KindEmitResult paint_layer_generator_grunge_gpu_emit(PaintLayersTreeBuilder &bui
  */
 KindEmitResult paint_layer_generator_node_group_gpu_emit(PaintLayersTreeBuilder &builder,
                                                          const RowEmitContext &ctx);
+
+/**
+ * The GPU emission of the Curvature generator: the baked atlas' Image Texture (Extend) over the
+ * placed coordinate, the red of it taken through the mode's arithmetic -- the nodes the schema's
+ * mode comment spells -- into the ramp tail the emissions share. No single texture node answers
+ * it, so its entry names no #PaintLayerGeneratorInfo::shader_node_type.
+ */
+KindEmitResult paint_layer_generator_curvature_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                        const RowEmitContext &ctx);
 
 }  // namespace bke::paint_layers
 }  // namespace blender

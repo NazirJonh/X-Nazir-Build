@@ -29,6 +29,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "BKE_attribute.hh"
+#include "BKE_global.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_material.hh"
@@ -386,6 +387,9 @@ bool BKE_mesh_maps_slot_remove(Material &ma, MaterialMeshMapSlot *slot)
   if (slot->image != nullptr) {
     id_us_min(&slot->image->id);
   }
+  /* The level ladder hangs off the atlas, so it goes with it. #G_MAIN is the database the RNA and
+   * the operator paths that call this run on; a temporary #Main without it is freed as a whole. */
+  BKE_mesh_maps_curvature_levels_clear(G_MAIN, *slot);
   BLI_remlink(&ma.mesh_map_slots, slot);
   MEM_delete(slot);
   return true;
@@ -408,13 +412,17 @@ bool BKE_mesh_maps_slot_image_set_slot(MaterialMeshMapSlot &slot, Image *image)
   if (slot.image == image) {
     return true;
   }
+  /* Take the incoming image's user before the ladder is released, so assigning one of the old
+   * levels as the atlas cannot free the very data-block being mounted. */
+  if (image != nullptr) {
+    id_us_plus(&image->id);
+  }
+  /* The ladder describes the old atlas's pixels, so a new atlas invalidates it. */
+  BKE_mesh_maps_curvature_levels_clear(G_MAIN, slot);
   if (slot.image != nullptr) {
     id_us_min(&slot.image->id);
   }
   slot.image = image;
-  if (slot.image != nullptr) {
-    id_us_plus(&slot.image->id);
-  }
   return true;
 }
 
@@ -1084,8 +1092,9 @@ bool BKE_mesh_maps_id_color_remove(Material &ma, Object &ob)
 void BKE_mesh_maps_material_slots_free(Material &ma)
 {
   /* The slot records are plain sub-data with no ID references of their own, so they are freed
-   * outright, the way the Color ID colours are. The Images are released by the generic free
-   * pass. */
+   * outright, the way the Color ID colours are. The Images -- the atlas and its curvature level
+   * ladder -- are released by the generic free pass through `material_foreach_id`, before this
+   * runs, so clearing them here would release the same users twice. */
   ma.mesh_map_slots.free_no_destruct();
 }
 

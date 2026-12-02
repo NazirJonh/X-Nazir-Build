@@ -577,6 +577,8 @@ struct StackEffectMenuKind {
   bool is_filter2 = false;
   /** Listed under the "Generate Patterns" submenu; never together with #is_new. */
   bool is_pattern = false;
+  /** Listed under the "Generator Mask" submenu of the Add Mask menu: the mesh-map generators. */
+  bool is_generator_mask = false;
   /** Listed under the "Correction" submenu: the filters of the original list. */
   bool is_correction = false;
   /** Listed under the "Transform" submenu: the effects that move what the row reads. */

@@ -2027,6 +2027,41 @@ TEST_F(MeshMapBakeTest, atlas_ensure_creates_float_noncolor_and_reuses)
   EXPECT_EQ(BKE_mesh_maps_bake_atlas_ensure(*bmain, *ma, int8_t(-1), 16), nullptr);
 }
 
+/**
+ * The curvature end callback's two calls (see the editor's #mesh_map_bake_end): clear the pairs'
+ * ladders, then ensure the material's. The callback itself lives in the editor and is not reachable
+ * from here; this checks the sequence it relies on, including the rebake case where the atlas is
+ * reused and the old ladder still looks valid.
+ */
+TEST_F(MeshMapBakeTest, curvature_commit_sequence_refreshes_the_ladder)
+{
+  Material *ma = add_material("MapsMat");
+  Image *atlas = BKE_mesh_maps_bake_atlas_ensure(*bmain, *ma, MA_MESH_MAP_CURVATURE, 32);
+  ASSERT_NE(atlas, nullptr);
+  MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(*ma, MA_MESH_MAP_CURVATURE);
+  ASSERT_NE(slot, nullptr);
+  EXPECT_FALSE(BKE_mesh_maps_curvature_levels_valid(*slot));
+
+  BKE_mesh_maps_curvature_levels_ensure_material(*bmain, *ma);
+  ASSERT_TRUE(BKE_mesh_maps_curvature_levels_valid(*slot));
+  Image *first_level = BKE_mesh_maps_curvature_level_image(*slot, 1);
+  ASSERT_NE(first_level, nullptr);
+  const uint64_t first_level_uid = first_level->id.session_uid;
+
+  /* A rebake of the same resolution reuses the atlas, so the ladder's sizes still match while its
+   * pixels do not: the end callback's clear is what forces the ensure to rebuild from the new
+   * pixels. */
+  EXPECT_EQ(BKE_mesh_maps_bake_atlas_ensure(*bmain, *ma, MA_MESH_MAP_CURVATURE, 32), atlas);
+  EXPECT_TRUE(BKE_mesh_maps_curvature_levels_valid(*slot));
+
+  BKE_mesh_maps_curvature_levels_clear(bmain, *slot);
+  EXPECT_FALSE(BKE_mesh_maps_curvature_levels_valid(*slot));
+  BKE_mesh_maps_curvature_levels_ensure_material(*bmain, *ma);
+  EXPECT_TRUE(BKE_mesh_maps_curvature_levels_valid(*slot));
+  /* The clear freed the old level, so the rebuilt one is a different data-block. */
+  EXPECT_NE(BKE_mesh_maps_curvature_level_image(*slot, 1)->id.session_uid, first_level_uid);
+}
+
 TEST_F(MeshMapBakeTest, commit_is_current_compares_both_words)
 {
   const uint32_t start[2] = {0x11111111u, 0x22222222u};

@@ -78,17 +78,11 @@ struct bNodeSocket;
  * A scalar atlas (AO, Curvature, Edge, Thickness) contributes its R spread across the channel's
  * RGB; an RGB atlas (Normal, the two IDs, Bent Normal, Packing) contributes its stored RGB as-is.
  * The one classification the generator and the CPU composite share, so a scalar map cannot render
- * grey on one side and coloured on the other.
- *
- * Keep this list in step with `MESH_MAP_TYPE_SCALAR` in the bake's descriptor table
- * (BKE_mesh_maps_types.hh); it is spelled out here because this header must not pull the bake
- * contract into the paint-layer internals.
+ * grey on one side and coloured on the other. Answered from the mesh-map generators' spec table
+ * for the types the generators read (#paint_layer_mesh_map_generator_specs), and by the bake's own
+ * classification (#BKE_mesh_maps_bake_type_scalar) for the types only a MESH_MAP row reads.
  */
-inline bool paint_layer_mesh_map_is_scalar(const int8_t type)
-{
-  return ELEM(
-      type, MA_MESH_MAP_AO, MA_MESH_MAP_CURVATURE, MA_MESH_MAP_EDGE, MA_MESH_MAP_THICKNESS);
-}
+bool paint_layer_mesh_map_is_scalar(const int8_t type);
 
 /**
  * The atlas a MESH_MAP \a layer reads, when one is assigned, or null.
@@ -1574,6 +1568,37 @@ inline bool paint_layer_mask_item_lays(const MaterialPaintLayer &item)
 }
 
 /**
+ * Whether the generating \a row lays anything.
+ *
+ * A mesh-map generator (the Curvature and its kind) reads the material's baked atlas, so it lays
+ * only once that bake stands; every other generator (the Gradient and the patterns of the
+ * coordinates) builds its factor from nodes alone and lays always. The one place the rule is
+ * written: the graph's emission, the CPU describe, the mask walk and the topology hash all ask
+ * this, so a row without its bake cannot lay on one side and stay out on the other. A missing
+ * secondary atlas is not asked here: it weighs best-effort, it never refuses the row.
+ */
+inline bool paint_layer_generator_lays(const Material &ma, const MaterialPaintLayer &row)
+{
+  if (!paint_layer_kind_has_flag(row, PAINT_LAYER_KIND_GENERATES)) {
+    return false;
+  }
+  const int8_t atlas_type = paint_layer_generator_mesh_map_atlas_type(
+      paint_layer_generator_kind_of(row));
+  if (atlas_type < 0) {
+    return true;
+  }
+  /* An atlas lives in the stack's UV space: the kind's schema offers UV alone, so a row a file
+   * carries with another space is corrupted data. It refuses the same way on the CPU describe, the
+   * graph's emission and the mask walk, which all ask this rule, rather than sampling the atlas by
+   * an Object or Generated coordinate on both sides. */
+  if (paint_layer_generator_space_of(row) != MA_PAINT_LAYER_GRADIENT_SPACE_UV) {
+    return false;
+  }
+  const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, atlas_type);
+  return slot != nullptr && slot->image != nullptr;
+}
+
+/**
  * As above, asked of a material: an item that reads a material has no record, so what it lays is
  * decided from its source (#paint_layer_mask_reads_source). The generator, the CPU adapter and the
  * topology hash ask this one.
@@ -1597,6 +1622,12 @@ inline bool paint_layer_mask_item_lays(const Material &ma, const MaterialPaintLa
   }
   if (paint_layer_kind_has_flag(item, PAINT_LAYER_KIND_READS_SOURCE)) {
     return paint_layer_mask_reads_source(ma, item);
+  }
+  if (paint_layer_kind_has_flag(item, PAINT_LAYER_KIND_GENERATES)) {
+    /* A mesh-map generator in the mask lays only once its bake stands, exactly as it does as a row:
+     * answering the kind flag alone would build an item whose emission is empty, which used to
+     * discard the whole mask. */
+    return paint_layer_generator_lays(ma, item);
   }
   return paint_layer_mask_item_lays(item);
 }

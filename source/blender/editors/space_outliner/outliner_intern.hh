@@ -993,6 +993,11 @@ const EnumPropertyItem *stack_effect_pattern_type_itemf(bContext *C,
                                                         PointerRNA * /*ptr*/,
                                                         PropertyRNA * /*prop*/,
                                                         bool *r_free);
+/** The entries of the "Generator Mask" submenu: the generators that read a bake or the mesh. */
+const EnumPropertyItem *stack_effect_generator_mask_type_itemf(bContext *C,
+                                                               PointerRNA * /*ptr*/,
+                                                               PropertyRNA * /*prop*/,
+                                                               bool *r_free);
 /** The corrections of the "Correction" submenu: the filters of the original list. */
 const EnumPropertyItem *stack_effect_correction_type_itemf(bContext *C,
                                                            PointerRNA * /*ptr*/,
@@ -1220,6 +1225,7 @@ void OUTLINER_OT_stack_layer_effect_add(wmOperatorType *ot);
 void OUTLINER_OT_stack_layer_effect_add_new(wmOperatorType *ot);
 void OUTLINER_OT_stack_layer_effect_add_filter2(wmOperatorType *ot);
 void OUTLINER_OT_stack_layer_effect_add_pattern(wmOperatorType *ot);
+void OUTLINER_OT_stack_layer_effect_add_generator_mask(wmOperatorType *ot);
 void OUTLINER_OT_stack_layer_effect_add_correction(wmOperatorType *ot);
 void OUTLINER_OT_stack_layer_effect_add_transform(wmOperatorType *ot);
 void OUTLINER_OT_stack_layer_effect_add_anchor(wmOperatorType *ot);
@@ -1239,6 +1245,8 @@ inline constexpr const char *OUTLINER_MENU_STACK_ADD_EFFECT_FILTER2 =
     "OUTLINER_MT_stack_add_effect_filter2";
 inline constexpr const char *OUTLINER_MENU_STACK_ADD_EFFECT_PATTERN =
     "OUTLINER_MT_stack_add_effect_pattern";
+inline constexpr const char *OUTLINER_MENU_STACK_ADD_EFFECT_GENERATOR_MASK =
+    "OUTLINER_MT_stack_add_effect_generator_mask";
 inline constexpr const char *OUTLINER_MENU_STACK_ADD_EFFECT_ANCHOR =
     "OUTLINER_MT_stack_add_effect_anchor";
 /** The root Add menu the module's lists are inlined into. Defined by Python (space_outliner.py),

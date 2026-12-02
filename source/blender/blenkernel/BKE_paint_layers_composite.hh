@@ -125,6 +125,9 @@ struct PaintLayersHeightWonCache {
  * \param height_won_cache: where the Compare masks of this pass are shared with the pass's other
  *        channels (#PaintLayersHeightWonCache); null renders each mask this call needs and keeps
  *        it nowhere, which is what a single-channel caller wants.
+ * \param atlas_cache: where the mesh-map atlas copies of this pass are shared with the pass's
+ *        other channels (#PaintLayersMeshMapAtlasCache); null shares within the call alone, which
+ *        is what a single-channel caller wants, and a multi-channel pass passes its own.
  * \return false when the channel has no participating row at all.
  */
 bool BKE_paint_layers_composite_image_layers(
@@ -135,7 +138,8 @@ bool BKE_paint_layers_composite_image_layers(
     std::shared_ptr<const PaintMaterialCompositeSurface> surface = nullptr,
     PaintLayersHeightWonCache *height_won_cache = nullptr,
     int tile_number = PAINT_TILE_NUMBER_BASE,
-    PaintLayerSurfaceRef painted_object = nullptr);
+    PaintLayerSurfaceRef painted_object = nullptr,
+    PaintLayersMeshMapAtlasCache *atlas_cache = nullptr);
 
 /**
  * Drop every cached Anchor Point slice. The cache owns float canvases of its own (about 0.5 GiB per

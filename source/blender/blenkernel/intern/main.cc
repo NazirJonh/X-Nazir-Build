@@ -36,6 +36,7 @@
 #include "BKE_main.hh"
 #include "BKE_main_idmap.hh"
 #include "BKE_main_namemap.hh"
+#include "BKE_paint_layers_runtime.hh"
 #include "BKE_report.hh"
 
 #include "IMB_colormanagement.hh"
@@ -103,6 +104,10 @@ void BKE_main_clear(Main &bmain)
    * from it. */
   const int free_flag = (LIB_ID_FREE_NO_MAIN | LIB_ID_FREE_NO_UI_USER |
                          LIB_ID_FREE_NO_USER_REFCOUNT | LIB_ID_FREE_NO_DEG_TAG);
+
+  /* Before any ID goes: the Paint Layers runtime caches are keyed on the file's data-blocks, and
+   * this is also the reset a file load runs, so nothing may outlive the IDs it names. */
+  BKE_paint_layers_runtime_free(bmain);
 
   MEM_SAFE_DELETE(bmain.blen_thumb);
 

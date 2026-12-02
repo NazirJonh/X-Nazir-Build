@@ -47,6 +47,7 @@
 #include "BKE_image.hh"
 #include "BKE_idprop.hh"
 #include "BKE_main.hh"
+#include "BKE_mesh_maps.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_layers.hh"
 #include "BKE_paint_layers_generator.hh"
@@ -770,7 +771,9 @@ static bool composite_generator_describe(
     PaintMaterialCompositeGradient &out,
     const MaterialPaintLayer *projection_row,
     const int tile_number,
-    PaintLayerSurfaceRef painted_object = nullptr)
+    PaintLayersMeshMapAtlasCache *atlas_cache,
+    PaintLayerSurfaceRef painted_object = nullptr,
+    const bool describe_only = false)
 {
   const int kind = int(row.kind_subtype);
   const bool is_gradient = kind == MA_PAINT_LAYER_GENERATOR_GRADIENT;
@@ -808,6 +811,98 @@ static bool composite_generator_describe(
     if (const ColorBand *band = BKE_paint_layers_ramp_get(row); band != nullptr) {
       out.color_ramp = *band;
       out.color_ramp_valid = true;
+    }
+    if (const MeshMapGeneratorSpec *spec = paint_layer_mesh_map_generator_spec_find(kind);
+        spec != nullptr && spec->primary_map >= 0)
+    {
+      /* The mesh-map generators' pattern is their baked atlas: without a bake the row lays
+       * nothing, on the CPU and in the graph alike (#paint_layer_generator_lays is the one rule
+       * the graph's emission and the mask walk ask). The payload holds the copy of the tile this
+       * describe composites, so the factor reads pixels that outlive the describe, and the key
+       * beside it moves the caches when the atlas is re-baked. A description that is not evaluated
+       * -- the composite stack hash, a presence check -- carries the key alone: copying the whole
+       * atlas for it would cost a tile per channel per redraw, and nothing would read the pixels. */
+      if (!paint_layer_generator_lays(ma, row)) {
+        return false;
+      }
+      if (describe_only) {
+        const PaintLayersMeshMapAtlasKey key = BKE_paint_material_mesh_map_atlas_key_get(
+            ma, spec->primary_map, tile_number);
+        if (key.image == nullptr) {
+          return false;
+        }
+        out.mesh_map_atlas.key = key;
+        if (spec->primary_map == MA_MESH_MAP_CURVATURE) {
+          if (const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma,
+                                                                       spec->primary_map))
+          {
+            for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
+              const Image *level_image = BKE_mesh_maps_curvature_level_image(*slot, i + 1);
+              if (level_image != nullptr) {
+                out.mesh_map_levels[i].key = BKE_paint_material_mesh_map_atlas_image_key_get(
+                    *level_image, spec->primary_map, tile_number);
+              }
+            }
+          }
+        }
+        if (spec->secondary_map >= 0 &&
+            (spec->primary_map != MA_MESH_MAP_CURVATURE ||
+             paint_layer_kind_param_get(row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY) > 0.0f))
+        {
+          out.mesh_map_atlas_secondary.key = BKE_paint_material_mesh_map_atlas_key_get(
+              ma, spec->secondary_map, tile_number);
+          /* An atlas with no copy of this tile is the graph's missing tile, not an absent bake:
+           * the factor blends the neutral micro half either way (see the CPU factor). */
+          const MaterialMeshMapSlot *secondary_slot = BKE_mesh_maps_slot_find(ma,
+                                                                              spec->secondary_map);
+          out.mesh_map_atlas_secondary_missing_tile =
+              secondary_slot != nullptr && secondary_slot->image != nullptr &&
+              out.mesh_map_atlas_secondary.key.image == nullptr;
+        }
+      }
+      else {
+        out.mesh_map_atlas = BKE_paint_material_mesh_map_atlas_get(
+            ma, spec->primary_map, tile_number, atlas_cache);
+        if (out.mesh_map_atlas.atlas == nullptr) {
+          /* The copy lags the slot it was built from (a concurrent re-bake): refuse as well, so
+           * the row never reads an atlas the slot no longer holds. */
+          return false;
+        }
+        if (spec->primary_map == MA_MESH_MAP_CURVATURE) {
+          /* The blurred ladder the bands read. A level this describe cannot copy stays empty and
+           * the factor falls back to the atlas, so a partial bake never refuses the row. */
+          const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, spec->primary_map);
+          if (slot != nullptr) {
+            for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
+              const Image *level_image = BKE_mesh_maps_curvature_level_image(*slot, i + 1);
+              if (level_image != nullptr) {
+                out.mesh_map_levels[i] = BKE_paint_material_mesh_map_atlas_image_get(
+                    *level_image, spec->primary_map, tile_number, atlas_cache);
+              }
+            }
+          }
+        }
+        /* The atlas a factor reads beside its primary (the Curvature's world normals): best-effort,
+         * a missing bake reading as an absent input rather than a refused row. Its key rides the
+         * payload like the primary's. The Curvature copies it only when its micro detail is on:
+         * with the intensity at zero the factor never reads the normals, so the tile would be
+         * copied for nothing. */
+        if (spec->secondary_map >= 0 &&
+            (spec->primary_map != MA_MESH_MAP_CURVATURE ||
+             paint_layer_kind_param_get(row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY) > 0.0f))
+        {
+          out.mesh_map_atlas_secondary = BKE_paint_material_mesh_map_atlas_get(
+              ma, spec->secondary_map, tile_number, atlas_cache);
+          /* The atlas has an image but this tile could not be copied, so the graph's Image
+           * Texture reads its missing-tile colour. The factor still blends the neutral micro half,
+           * as the graph does; only a bake with no image at all skips the branch. */
+          const MaterialMeshMapSlot *secondary_slot = BKE_mesh_maps_slot_find(ma,
+                                                                              spec->secondary_map);
+          out.mesh_map_atlas_secondary_missing_tile =
+              secondary_slot != nullptr && secondary_slot->image != nullptr &&
+              out.mesh_map_atlas_secondary.atlas == nullptr;
+        }
+      }
     }
   }
   const int size = (ma.paint_layers_image_size > 0) ? int(ma.paint_layers_image_size) : 4096;
@@ -1006,6 +1101,7 @@ static bool composite_row_source_describe(const Material &ma,
                                           const std::shared_ptr<const PaintMaterialCompositeSurface>
                                               &context_surface,
                                           const int tile_number,
+                                          PaintLayersMeshMapAtlasCache *atlas_cache,
                                           PaintLayerSurfaceRef painted_object,
                                           PaintMaterialCompositeImageLayer &out,
                                           const bool describe_only = false)
@@ -1055,7 +1151,9 @@ static bool composite_row_source_describe(const Material &ma,
                                         out.gradient,
                                         &layer,
                                         tile_number,
-                                        painted_object);
+                                        atlas_cache,
+                                        painted_object,
+                                        describe_only);
   }
   if (paint_layer_kind_has_flag(layer, PAINT_LAYER_KIND_READS_SOURCE)) {
     /* The same decision the generator makes (#PaintLayersTreeBuilder::material_source_emit): the
@@ -1268,6 +1366,7 @@ struct MaskItemDescribeContext {
   const bool dimensions_only;
   const bool describe_only;
   const std::shared_ptr<const PaintMaterialCompositeSurface> &context_surface;
+  PaintLayersMeshMapAtlasCache *atlas_cache;
   PaintLayerSurfaceRef painted_object;
 };
 
@@ -1582,7 +1681,9 @@ static void composite_mask_item_generator(const MaskItemDescribeContext &context
                                     item.gradient,
                                     &context.layer,
                                     context.tile_number,
-                                    context.painted_object))
+                                    context.atlas_cache,
+                                    context.painted_object,
+                                    context.describe_only))
   {
     return;
   }
@@ -1721,7 +1822,8 @@ static void composite_mask_items_describe(
     const bool describe_only = false,
     const std::shared_ptr<const PaintMaterialCompositeSurface> &context_surface = nullptr,
     const bool hidden_with_base = true,
-    PaintLayerSurfaceRef painted_object = nullptr)
+    PaintLayerSurfaceRef painted_object = nullptr,
+    PaintLayersMeshMapAtlasCache *atlas_cache = nullptr)
 {
   const MaterialPaintLayer *base = BKE_paint_layers_mask_base(layer);
   if (base == nullptr) {
@@ -1737,6 +1839,7 @@ static void composite_mask_items_describe(
                                         dimensions_only,
                                         describe_only,
                                         context_surface,
+                                        atlas_cache,
                                         painted_object};
   for (const MaterialPaintLayer &mask : layer.mask_stack) {
     if (stop_before != nullptr && BLI_uuid_equal(mask.marker, *stop_before)) {
@@ -2661,7 +2764,8 @@ static void composite_effect_append(
     const int tile_number,
     const std::shared_ptr<const PaintMaterialCompositeSurface> &context_surface,
     PaintMaterialCompositeImageLayer &out,
-    PaintLayerSurfaceRef painted_object = nullptr)
+    PaintLayerSurfaceRef painted_object = nullptr,
+    PaintLayersMeshMapAtlasCache *atlas_cache = nullptr)
 {
   if (paint_layer_effect_is_chain(effect)) {
     /* The chain's members are the corrections: the definition's effect rows unfold into the
@@ -2786,7 +2890,9 @@ static void composite_effect_append(
                                                correction.gradient,
                                                /*projection_row=*/nullptr,
                                                tile_number,
-                                               painted_object);
+                                               atlas_cache,
+                                               painted_object,
+                                               describe_only);
     }
   }
   else if (paint_layer_kind_has_flag(effect, PAINT_LAYER_KIND_READS_SOURCE)) {
@@ -2820,7 +2926,8 @@ bool composite_image_layer_build(const Material &ma,
                                      &context_surface,
                                  PaintLayersHeightWonCache *height_won_cache,
                                  const PaintLayerBakeScope scope,
-                                 PaintLayerSurfaceRef painted_object)
+                                 PaintLayerSurfaceRef painted_object,
+                                 PaintLayersMeshMapAtlasCache *atlas_cache)
 {
   /* A reader lays the slice its point publishes, described as a substituted row: the slice's
    * colour, its coverage and its content alpha, with the reader's own blend. Its own mapping does
@@ -2973,7 +3080,8 @@ bool composite_image_layer_build(const Material &ma,
                                      dimensions_only,
                                      describe_only,
                                      height_won_cache,
-                                     painted_object);
+                                     painted_object,
+                                     atlas_cache);
       /* An emptied folder is left out, as the generator leaves it; one with a correction that lays
        * here is not: the correction brings the coverage in over nothing. */
       if (children.is_empty() && !paint_layer_effects_lay(ma, layer, channel)) {
@@ -2989,6 +3097,7 @@ bool composite_image_layer_build(const Material &ma,
                                             isolating,
                                             context_surface,
                                             tile_number,
+                                            atlas_cache,
                                             painted_object,
                                             out,
                                             describe_only))
@@ -3034,7 +3143,8 @@ bool composite_image_layer_build(const Material &ma,
                               tile_number,
                               context_surface,
                               out,
-                              painted_object);
+                              painted_object,
+                              atlas_cache);
     }
   }
   /* The mask is one for all channels of the row, so the same item reaches every channel's stack,
@@ -3052,7 +3162,8 @@ bool composite_image_layer_build(const Material &ma,
                                  describe_only,
                                  context_surface,
                                  true,
-                                 painted_object);
+                                 painted_object,
+                                 atlas_cache);
   }
   /* Mark the positions the GPU has to capture: a marker is a producer only while at least one
    * reader lays its slice. A content marker sits in the effects, a mask marker in the mask stack. */
@@ -3090,7 +3201,8 @@ void composite_image_layers_collect(const Material &ma,
                                            const bool dimensions_only,
                                     const bool describe_only,
                                     PaintLayersHeightWonCache *height_won_cache,
-                                    PaintLayerSurfaceRef painted_object)
+                                    PaintLayerSurfaceRef painted_object,
+                                    PaintLayersMeshMapAtlasCache *atlas_cache)
 {
   for (const MaterialPaintLayer &layer : list) {
     /* A Pass Through folder is flattened into this list, the way the generator expands it in the
@@ -3110,7 +3222,8 @@ void composite_image_layers_collect(const Material &ma,
                                      dimensions_only,
                                      describe_only,
                                      height_won_cache,
-                                     painted_object);
+                                     painted_object,
+                                     atlas_cache);
       if (&layer == list.last) {
         break;
       }
@@ -3132,7 +3245,8 @@ void composite_image_layers_collect(const Material &ma,
                                    context_surface,
                                    height_won_cache,
                                    PaintLayerBakeScope::WholeRow,
-                                   painted_object))
+                                   painted_object,
+                                   atlas_cache))
     {
       /* Where the row's Height record Compares, its win or loss gates every other channel of the
        * row; the mask is rendered once here, from the Height description of the rows below it in
@@ -3165,7 +3279,8 @@ bool BKE_paint_layers_composite_image_layers(
     std::shared_ptr<const PaintMaterialCompositeSurface> surface,
     PaintLayersHeightWonCache *height_won_cache,
     const int tile_number,
-    PaintLayerSurfaceRef painted_object)
+    PaintLayerSurfaceRef painted_object,
+    PaintLayersMeshMapAtlasCache *atlas_cache)
 {
   r_layers.clear();
   if (channel < 0 || channel >= PAINT_MATERIAL_CHANNEL_NUM) {
@@ -3189,6 +3304,10 @@ bool BKE_paint_layers_composite_image_layers(
         eMaterialPaintChannel(channel));
     r_layers.append(std::move(bottom));
   }
+  /* The pass's own atlas cache when the caller brought none: the rows and the mask items of this
+   * one stack description share their copies of the bake, and the payloads hold the strong
+   * references, so nothing outlives the stacks that need them. */
+  PaintLayersMeshMapAtlasCache pass_atlas_cache;
   composite_image_layers_collect(ma,
                                  ma.paint_layers,
                                  channel,
@@ -3201,7 +3320,8 @@ bool BKE_paint_layers_composite_image_layers(
                                  false,
                                  describe_only,
                                  height_won_cache,
-                                 painted_object);
+                                 painted_object,
+                                 (atlas_cache != nullptr) ? atlas_cache : &pass_atlas_cache);
   return !r_layers.is_empty();
 }
 

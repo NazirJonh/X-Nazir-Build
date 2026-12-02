@@ -1181,6 +1181,14 @@ enum eMaterialPaintLayerGenerator : int16_t {
    * the group's own inputs, read by the dynamic kind schema.
    */
   MA_PAINT_LAYER_GENERATOR_NODE_GROUP = 10,
+  /**
+   * Mesh curvature as the pattern: the baked Curvature mesh-map atlas
+   * (#MA_MESH_MAP_CURVATURE, the Pointiness bake) read at the placed UV and remapped -- the
+   * convex edges, the cavities or both, through a contrast and the row's ramp. The mask a worn
+   * edge or a cavity grime needs; what Substance's Curvature generator does over its baked
+   * Curvature map.
+   */
+  MA_PAINT_LAYER_GENERATOR_CURVATURE = 11,
 };
 
 /**
@@ -2522,9 +2530,32 @@ struct MaterialMeshMapSlot {
    * however their own atlases are filled. This holds on a Packing copy too: its own channel
    * choices compose, but each channel still reads the source type's primary atlas.
    *
-   * Sits in the slot's old `_pad3[3]`, so the record keeps its 120-byte size.
+   * Sits in the slot's old `_pad3[3]`, so the earlier members keep their sizes.
    */
   int8_t packing_sources[3] = {MA_MESH_MAP_AO, MA_MESH_MAP_CURVATURE, MA_MESH_MAP_THICKNESS};
+  /**
+   * The smoothed copies of a Curvature atlas beside it: L1..L7, each half the side of the previous
+   * one (floored at 4 texels), while L0 is #image itself. Only a #MA_MESH_MAP_CURVATURE slot holds
+   * them. The user count follows #image: the slot owns one of each, and
+   * #BKE_mesh_maps_curvature_levels_clear releases them with it.
+   *
+   * The seven is a literal because DNA cannot take the C++ constant
+   * (#PAINT_LAYERS_CURVATURE_LEVELS_NUM in `paint_layers_kind.hh`): changing the count is a
+   * file-format change, with versioning of older files and the `sizeof` pin in `mesh_maps_bake.cc`
+   * to update beside it.
+   *
+   * The record ends on an 8-byte boundary before this array, so no pad is needed here.
+   */
+  struct Image *curvature_levels[7] = {};
+  /**
+   * The identity of the atlas the ladder was built from: the atlas' #ID::session_uid and its
+   * #ImageRuntime::pixel_version at the time of the build. The levels are derived state: a load
+   * gives the atlas a new session uid and an in-place rebake moves the pixel version, so either
+   * mismatch rebuilds the ladder from the atlas instead of trusting the sizes. Zero means "not
+   * built yet".
+   */
+  uint64_t curvature_levels_source_uid = 0;
+  uint64_t curvature_levels_source_pixel_version = 0;
 };
 
 /**

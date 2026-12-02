@@ -433,6 +433,11 @@ static const EnumPropertyItem rna_enum_material_paint_layer_generator_items[] = 
      "Node Group",
      "A pattern from one of your node groups: Coordinate in, Fac out, ramped like every "
      "generator"},
+    {MA_PAINT_LAYER_GENERATOR_CURVATURE,
+     "CURVATURE",
+     0,
+     "Curvature",
+     "The baked mesh curvature: the convex edges, the cavities or both, as a mask"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -5914,6 +5919,122 @@ static bool rna_MaterialPaintLayer_generator_supported_get(PointerRNA *ptr)
   return layer != nullptr && layer->source == MA_PAINT_LAYER_SOURCE_GENERATOR;
 }
 
+/* The baked atlas slots a mesh-map generator reads: named by the spec table through BKE, so the
+ * panel draws and assigns them without a copy of the kinds' tables. */
+
+static int rna_MaterialPaintLayer_generator_map_type_get(PointerRNA *ptr)
+{
+  const MaterialPaintLayer *layer = static_cast<const MaterialPaintLayer *>(ptr->data);
+  return layer != nullptr ? int(BKE_paint_layers_generator_map_type_get(*layer)) : -1;
+}
+
+static int rna_MaterialPaintLayer_generator_map_type_secondary_get(PointerRNA *ptr)
+{
+  const MaterialPaintLayer *layer = static_cast<const MaterialPaintLayer *>(ptr->data);
+  return layer != nullptr ? int(BKE_paint_layers_generator_map_type_secondary_get(*layer)) : -1;
+}
+
+static const EnumPropertyItem rna_MaterialPaintLayer_generator_map_none_item[] = {
+    {-1, "NONE", 0, "None", "The row's generator reads no baked mesh map"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem *rna_MaterialPaintLayer_generator_map_type_itemf(
+    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, bool * /*r_free*/)
+{
+  /* No row (the type-level query the UI makes for the item names) lists every map, so the panel
+   * reads the labels off the property instead of keeping a table of its own. */
+  const MaterialPaintLayer *layer = (ptr != nullptr) ?
+                                        static_cast<const MaterialPaintLayer *>(ptr->data) :
+                                        nullptr;
+  if (layer != nullptr && BKE_paint_layers_generator_map_type_get(*layer) < 0) {
+    return rna_MaterialPaintLayer_generator_map_none_item;
+  }
+  return rna_enum_material_mesh_map_type_items;
+}
+
+static const EnumPropertyItem *rna_MaterialPaintLayer_generator_map_type_secondary_itemf(
+    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, bool * /*r_free*/)
+{
+  const MaterialPaintLayer *layer = (ptr != nullptr) ?
+                                        static_cast<const MaterialPaintLayer *>(ptr->data) :
+                                        nullptr;
+  if (layer != nullptr && BKE_paint_layers_generator_map_type_secondary_get(*layer) < 0) {
+    return rna_MaterialPaintLayer_generator_map_none_item;
+  }
+  return rna_enum_material_mesh_map_type_items;
+}
+
+static PointerRNA rna_MaterialPaintLayer_generator_map_image_get(PointerRNA *ptr)
+{
+  const MaterialPaintLayer *layer = static_cast<const MaterialPaintLayer *>(ptr->data);
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  if (layer == nullptr || ma == nullptr) {
+    return PointerRNA_NULL;
+  }
+  Image *image = BKE_paint_layers_generator_map_image_get(*ma, *layer, false);
+  return (image != nullptr) ? RNA_id_pointer_create(&image->id) : PointerRNA_NULL;
+}
+
+static PointerRNA rna_MaterialPaintLayer_generator_map_image_secondary_get(PointerRNA *ptr)
+{
+  const MaterialPaintLayer *layer = static_cast<const MaterialPaintLayer *>(ptr->data);
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  if (layer == nullptr || ma == nullptr) {
+    return PointerRNA_NULL;
+  }
+  Image *image = BKE_paint_layers_generator_map_image_get(*ma, *layer, true);
+  return (image != nullptr) ? RNA_id_pointer_create(&image->id) : PointerRNA_NULL;
+}
+
+static bool rna_paint_layer_map_color_encoding_user_find(Material &ma, const Image &image);
+
+static void rna_MaterialPaintLayer_generator_map_image_set(PointerRNA *ptr,
+                                                           PointerRNA value,
+                                                           ReportList * /*reports*/)
+{
+  MaterialPaintLayer *layer = static_cast<MaterialPaintLayer *>(ptr->data);
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  if (layer == nullptr || ma == nullptr) {
+    return;
+  }
+  Image *image = static_cast<Image *>(value.data);
+  BKE_paint_layers_generator_map_image_set(*ma, *layer, false, image);
+  /* The atlas is a data map: the CPU copy reads its texels raw, so an sRGB decode would make it
+   * disagree with the graph's Image Texture. The slot forces the data role the way the scalar
+   * channel maps do, unless this material reads the image as a colour map. A kind that reads no
+   * atlas takes no image (#BKE_paint_layers_generator_map_image_set refuses it), so the image is
+   * retagged only when the slot really took it. As #rna_MaterialPaintLayerChannel_image_set
+   * explains, a set function has no #Main; the editor's is the one this data lives in. */
+  if (image != nullptr && G_MAIN != nullptr &&
+      BKE_paint_layers_generator_map_image_get(*ma, *layer, false) == image &&
+      !rna_paint_layer_map_color_encoding_user_find(*ma, *image))
+  {
+    BKE_paint_layers_map_coverage_image_use_data(*G_MAIN, *image);
+  }
+}
+
+static void rna_MaterialPaintLayer_generator_map_image_secondary_set(PointerRNA *ptr,
+                                                                     PointerRNA value,
+                                                                     ReportList * /*reports*/)
+{
+  MaterialPaintLayer *layer = static_cast<MaterialPaintLayer *>(ptr->data);
+  Material *ma = id_cast<Material *>(ptr->owner_id);
+  if (layer == nullptr || ma == nullptr) {
+    return;
+  }
+  Image *image = static_cast<Image *>(value.data);
+  BKE_paint_layers_generator_map_image_set(*ma, *layer, true, image);
+  /* As #rna_MaterialPaintLayerChannel_image_set explains, a set function has no #Main; the
+   * editor's is the one this data lives in. */
+  if (image != nullptr && G_MAIN != nullptr &&
+      BKE_paint_layers_generator_map_image_get(*ma, *layer, true) == image &&
+      !rna_paint_layer_map_color_encoding_user_find(*ma, *image))
+  {
+    BKE_paint_layers_map_coverage_image_use_data(*G_MAIN, *image);
+  }
+}
+
 static bool rna_MaterialPaintLayer_ramp_supported_get(PointerRNA *ptr)
 {
   const MaterialPaintLayer *layer = static_cast<const MaterialPaintLayer *>(ptr->data);
@@ -9719,6 +9840,61 @@ static void rna_def_material_paint_layer(BlenderRNA *brna)
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(
       prop, "Generator Supported", "Whether the row is a procedural generator of any kind");
+
+  /* The baked atlas slots the row's mesh-map generator reads, addressed through the row so the
+   * panel draws and assigns them without a Python copy of the kinds' tables. A kind that reads no
+   * atlas answers None and takes no image. */
+  prop = RNA_def_property(srna, "generator_map_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_dummy_NULL_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_MaterialPaintLayer_generator_map_type_get",
+                              nullptr,
+                              "rna_MaterialPaintLayer_generator_map_type_itemf");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop,
+                           "Mesh Map",
+                           "The baked mesh map the row's generator reads as its primary atlas");
+
+  prop = RNA_def_property(srna, "generator_map_type_secondary", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_dummy_NULL_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_MaterialPaintLayer_generator_map_type_secondary_get",
+                              nullptr,
+                              "rna_MaterialPaintLayer_generator_map_type_secondary_itemf");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Secondary Mesh Map",
+      "The baked mesh map the row's generator reads beside its primary atlas, if any");
+
+  prop = RNA_def_property(srna, "generator_map_image", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Image");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_pointer_funcs(prop,
+                                 "rna_MaterialPaintLayer_generator_map_image_get",
+                                 "rna_MaterialPaintLayer_generator_map_image_set",
+                                 nullptr,
+                                 nullptr);
+  RNA_def_property_ui_text(prop,
+                           "Mesh Map Image",
+                           "The image the row's generator reads as its primary baked atlas: an "
+                           "assignment creates the slot and rebuilds the graph like a bake does");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_Material_update");
+
+  prop = RNA_def_property(srna, "generator_map_image_secondary", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Image");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_pointer_funcs(prop,
+                                 "rna_MaterialPaintLayer_generator_map_image_secondary_get",
+                                 "rna_MaterialPaintLayer_generator_map_image_secondary_set",
+                                 nullptr,
+                                 nullptr);
+  RNA_def_property_ui_text(
+      prop,
+      "Secondary Mesh Map Image",
+      "The image the row's generator weights by beside its primary atlas: an assignment creates "
+      "the slot and rebuilds the graph like a bake does");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_Material_update");
 
   prop = RNA_def_property(srna, "ramp_supported", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_funcs(prop, "rna_MaterialPaintLayer_ramp_supported_get", nullptr);

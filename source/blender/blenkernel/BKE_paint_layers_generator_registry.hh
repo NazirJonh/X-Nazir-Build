@@ -54,12 +54,12 @@ using PaintLayerGeneratorGpuEmit = KindEmitResult (*)(PaintLayersTreeBuilder &bu
 
 /**
  * The largest parameter schema a generator kind has: the longest of the `PAINT_LAYER_GEN_*_PARAM_NUM`
- * values the kind schemas lay out (`paint_layers_kind.hh` asserts each against it), and the length
- * of the composite's generator item (`BKE_paint_material_composite.hh` aliases it, the one array
- * that carries every kind's parameters). One constant, so a schema can never outgrow the storage
- * that carries it without both sides seeing it.
+ * values the kind schemas lay out (`paint_layers_kind.hh` asserts each against it), and therefore
+ * the length of the payload array that carries every kind's parameters
+ * (`PaintMaterialCompositeGradient::params`, aliased in `BKE_paint_material_composite.hh`). One
+ * constant, so a schema can never outgrow the storage that carries it without both sides seeing it.
  */
-inline constexpr int PAINT_LAYER_GENERATOR_PARAM_MAX = 20;
+inline constexpr int PAINT_LAYER_GENERATOR_PARAM_MAX = 25;
 
 /** Bits of #PaintLayerGeneratorInfo::flags. */
 enum PaintLayerGeneratorFlag : uint16_t {

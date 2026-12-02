@@ -56,6 +56,7 @@
 #include "BKE_paint_layers_edit.hh"
 #include "BKE_paint_layers_gradient.hh"
 #include "BKE_paint_layers_gradient_surface.hh"
+#include "BKE_paint_layers_generator.hh"
 #include "BKE_paint_layers_generator_registry.hh"
 #include "BKE_paint_layers_object_mask.hh"
 #include "BKE_paint_layers_target.hh"
@@ -2879,8 +2880,15 @@ class PaintLayersStackSource final : public StackSource,
       /* The filters of the original list fold into one submenu; the newer ones keep their own. */
       menu.is_correction = !menu.is_new && !menu.is_filter2 && !menu.is_transform && is_filter;
       menu.is_anchor = entry.kind == PaintLayerAddKind::AnchorPoint;
-      menu.is_pattern = entry.kind == PaintLayerAddKind::GradientCorrection &&
-                        !ELEM(entry.generator, MA_PAINT_LAYER_GENERATOR_GRADIENT);
+      /* The generators that read a bake or the mesh (Curvature onward) have a submenu of their own,
+       * in the Add Mask menu; the older patterns stay under "Generate Patterns". */
+      const bool is_generator_kind = entry.kind == PaintLayerAddKind::GradientCorrection &&
+                                     !ELEM(entry.generator, MA_PAINT_LAYER_GENERATOR_GRADIENT);
+      /* What the row needs decides the submenu: the kinds the spec table classifies as atlas
+       * readers go to the mask submenu, the patterns that read only a coordinate stay below it. */
+      menu.is_generator_mask = is_generator_kind &&
+                               BKE_paint_layers_generator_kind_reads_atlas(entry.generator);
+      menu.is_pattern = is_generator_kind && !menu.is_generator_mask;
       menu.info = entry.info;
       if (entry.menu_name != nullptr) {
         /* Untranslated, like every name in the table: the itemf translates it. */

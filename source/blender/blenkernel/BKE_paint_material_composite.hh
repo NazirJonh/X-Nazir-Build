@@ -37,7 +37,9 @@
 
 #include "BLI_array.hh"
 #include "BLI_function_ref.hh"
+#include "BLI_hash.hh"
 #include "BLI_index_range.hh"
+#include "BLI_map.hh"
 #include "BLI_math_matrix_types.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
@@ -400,6 +402,104 @@ inline constexpr int PAINT_MATERIAL_COMPOSITE_GENERATOR_PARAM_MAX =
     PAINT_LAYER_GENERATOR_PARAM_MAX;
 
 /**
+ * A baked mesh-map atlas of a material, copied to an owned buffer a mesh-map generator's factor
+ * reads: the Curvature, the Ambient Occlusion and the Edge read the scalar atlas' R (one channel);
+ * the Object Random and the Facing read the RGB of their atlases (three channels). The copy is at
+ * the atlas' own size, and the factor bilinearly reads it with Extend clamping, exactly what the
+ * graph's Image Texture (also Extend) gives; the copy exists so a described payload can outlive
+ * the image acquisition it was built from, the way a #PaintMaterialSurfaceMap outlives the mesh
+ * it was rasterized from. Prepared by #BKE_paint_material_mesh_map_atlas_get.
+ */
+struct PaintMaterialMeshMapAtlas {
+  /**
+   * The atlas' channels, row-major, \a channels_num floats per atlas texel: the R of a scalar
+   * atlas (#MA_MESH_MAP_AO, #MA_MESH_MAP_CURVATURE, #MA_MESH_MAP_EDGE), or the RGB of a vector
+   * one (#MA_MESH_MAP_ID_OBJECT, #MA_MESH_MAP_NORMAL_WORLD), the alpha never copied.
+   */
+  Array<float> channels;
+  /** 1 for a scalar atlas, 3 for a vector one. */
+  int channels_num = 1;
+  int width = 0;
+  int height = 0;
+  /**
+   * The UDIM tile this copy read, the tile the describe named. A tile the atlas image has (the
+   * bake writes one raster per tile) is copied on its own, and a UV row's coordinate is that
+   * tile's own UV -- the composite works per tile, and the graph's Image Texture picks the same
+   * tile by the UV's integer part -- so the factor samples the copy directly.
+   */
+  int tile_number = 0;
+};
+
+/**
+ * The identity a mesh-map atlas copy is cached and hashed under: the image and its session uid,
+ * the atlas type and UDIM tile, the image's pixel version, the size and the colorspace tag.
+ * Compared field by field -- the caches key on this struct, not on a folded hash -- so a hash
+ * collision can never serve a foreign atlas. #pixel_version is the version
+ * #ImageRuntime::pixel_version keeps for caches of data derived from pixels: the bake commit and
+ * every marked edit move it, so a re-bake or a hand-edited atlas is read again without probing
+ * the texels.
+ */
+struct PaintLayersMeshMapAtlasKey {
+  const Image *image = nullptr;
+  uint64_t session_uid = 0;
+  int16_t type = 0;
+  int tile_number = 0;
+  uint64_t pixel_version = 0;
+  int width = 0;
+  int height = 0;
+  uint64_t colorspace_hash = 0;
+
+  uint64_t hash() const
+  {
+    uint64_t h = get_default_hash(image, session_uid, uint64_t(type));
+    h = get_default_hash(h, uint64_t(tile_number), pixel_version, uint64_t(width));
+    return get_default_hash(h, uint64_t(height), colorspace_hash);
+  }
+
+  bool operator==(const PaintLayersMeshMapAtlasKey &other) const
+  {
+    return image == other.image && session_uid == other.session_uid && type == other.type &&
+           tile_number == other.tile_number && pixel_version == other.pixel_version &&
+           width == other.width && height == other.height &&
+           colorspace_hash == other.colorspace_hash;
+  }
+};
+
+/**
+ * The mesh-map atlas copy a generator payload reads, beside the key the describe hashed it under:
+ * the two travel together, so a describe and the hash it feeds cannot disagree about which buffer
+ * was read. The key is the identity the caches and the stack hash read, so it is kept even after
+ * the strong reference is dropped -- a payload that released its atlas still hashes as one that
+ * read it, and the hash keeps moving when a re-bake does. The stack hash reads the key's folded
+ * `hash()`, the caches the full key.
+ */
+struct PaintMaterialMeshMapAtlasRef {
+  std::shared_ptr<const PaintMaterialMeshMapAtlas> atlas;
+  /** The copy's key, kept when #atlas is dropped; moves the stack hash. */
+  PaintLayersMeshMapAtlasKey key;
+};
+
+/**
+ * The mesh-map atlas copies one composite pass shares, keyed by the atlas key the describe
+ * hashes: the channels and the rows of one evaluation read a bake once, not once per described
+ * payload. A caller that describes a single stack has nothing to share and passes none -- the
+ * describe then copies fresh, exactly what a cache miss does. The described payload holds its
+ * copy's strong reference, so nothing here outlives the stacks that need it, and a re-bake (the
+ * pixel version moved) simply stops matching: the stale entries die with the payloads that were
+ * made of them.
+ */
+struct PaintLayersMeshMapAtlasCache {
+  Map<PaintLayersMeshMapAtlasKey, std::shared_ptr<const PaintMaterialMeshMapAtlas>> copies;
+  /**
+   * The #Main whose session-wide copy cache this pass shares
+   * (#BKE_paint_layers_mesh_map_atlas_session_cache_ensure), or null for a pass that shares within
+   * itself alone. The pass is the fast layer: its own map is read without a lock, and the
+   * session's only answers a miss here.
+   */
+  Main *main_owner = nullptr;
+};
+
+/**
  * A procedural generator's payload, as the CPU evaluator reads it.
  *
  * The row has no map: its colour comes from a ramp at the factor the kind's pattern gives at the
@@ -441,6 +541,34 @@ struct PaintMaterialCompositeGradient {
   std::shared_ptr<const PaintMaterialCompositeSurface> surface;
   /** #surface's key, also carried when the pointer has already been dropped; moves the stack hash. */
   uint64_t surface_key = 0;
+  /**
+   * The material's baked mesh-map atlas, for a mesh-map row's factor (the Curvature, the Ambient
+   * Occlusion, the Edge, the Object Random and the Facing): the copy #mesh_map_atlas.key names,
+   * null when no atlas is baked (the row lays nothing, like a MESH_MAP row without an image).
+   * Which map the payload carries follows the row's subtype, so one field serves every atlas
+   * generator. The shared pointer lets a payload outlive a cache replacement.
+   */
+  PaintMaterialMeshMapAtlasRef mesh_map_atlas;
+  /**
+   * The secondary atlas a compound factor weights by -- the Edge Wear's Ambient Occlusion beside
+   * its Curvature -- null when no such bake exists (the weight reads as none, not a refused row).
+   * The same copy-and-cache the primary carries;
+   * #paint_layer_generator_mesh_map_atlas_type_secondary names the map a kind reads here.
+   */
+  PaintMaterialMeshMapAtlasRef mesh_map_atlas_secondary;
+  /**
+   * Whether the secondary atlas holds an image but no copy of the describe's tile: the tile is not
+   * baked. The graph's Image Texture reads such a tile as its missing-tile colour, whose central
+   * differences are zero, so the factor blends the neutral half; this flag keeps the CPU at that
+   * same answer instead of skipping the micro detail.
+   */
+  bool mesh_map_atlas_secondary_missing_tile = false;
+  /**
+   * The curvature level ladder beside the atlas: `[0]` is level 1 and `[6]` level 7, the blurred
+   * copies the bake writes. An entry with no copy makes the factor fall back to the atlas, so a
+   * ladder that is only partly baked still reads a curvature. Other kinds leave these empty.
+   */
+  std::array<PaintMaterialMeshMapAtlasRef, PAINT_LAYERS_CURVATURE_LEVELS_NUM> mesh_map_levels;
   /** True when the coordinate is the UV texel itself rather than a surface sample. */
   bool approximate = true;
   /**
@@ -480,6 +608,10 @@ struct PaintMaterialCompositeGradient {
         subtype(other.subtype),
         surface(other.surface),
         surface_key(other.surface_key),
+        mesh_map_atlas(other.mesh_map_atlas),
+        mesh_map_atlas_secondary(other.mesh_map_atlas_secondary),
+        mesh_map_atlas_secondary_missing_tile(other.mesh_map_atlas_secondary_missing_tile),
+        mesh_map_levels(other.mesh_map_levels),
         approximate(other.approximate),
         space(other.space),
         params(other.params),
@@ -502,6 +634,10 @@ struct PaintMaterialCompositeGradient {
         subtype(other.subtype),
         surface(std::move(other.surface)),
         surface_key(other.surface_key),
+        mesh_map_atlas(std::move(other.mesh_map_atlas)),
+        mesh_map_atlas_secondary(std::move(other.mesh_map_atlas_secondary)),
+        mesh_map_atlas_secondary_missing_tile(other.mesh_map_atlas_secondary_missing_tile),
+        mesh_map_levels(std::move(other.mesh_map_levels)),
         approximate(other.approximate),
         space(other.space),
         params(other.params),
@@ -526,6 +662,10 @@ struct PaintMaterialCompositeGradient {
       subtype = other.subtype;
       surface = other.surface;
       surface_key = other.surface_key;
+      mesh_map_atlas = other.mesh_map_atlas;
+      mesh_map_atlas_secondary = other.mesh_map_atlas_secondary;
+      mesh_map_atlas_secondary_missing_tile = other.mesh_map_atlas_secondary_missing_tile;
+      mesh_map_levels = other.mesh_map_levels;
       approximate = other.approximate;
       space = other.space;
       params = other.params;
@@ -551,6 +691,10 @@ struct PaintMaterialCompositeGradient {
       subtype = other.subtype;
       surface = std::move(other.surface);
       surface_key = other.surface_key;
+      mesh_map_atlas = std::move(other.mesh_map_atlas);
+      mesh_map_atlas_secondary = std::move(other.mesh_map_atlas_secondary);
+      mesh_map_atlas_secondary_missing_tile = other.mesh_map_atlas_secondary_missing_tile;
+      mesh_map_levels = std::move(other.mesh_map_levels);
       approximate = other.approximate;
       space = other.space;
       params = other.params;
@@ -602,6 +746,52 @@ bool BKE_paint_material_generator_sample(const PaintMaterialCompositeGradient &g
 bool BKE_paint_material_generator_sample_coordinate(const PaintMaterialCompositeGradient &generator,
                                                     const float3 &coordinate,
                                                     float r_rgba[4]);
+
+/**
+ * The baked mesh-map atlas of \a ma's \a type slot at the UDIM tile \a tile_number, copied to an
+ * owned buffer and cached, or a null reference when the slot holds no image. The returned key --
+ * the image, the tile, its size, the image's pixel version and the colorspace tag, so a re-bake
+ * or a re-tag moves it -- is the identity the caller folds into its own cache hashes; the payload
+ * carries the same key beside the pointer, so a describe and the hash it feeds cannot disagree
+ * about which buffer was read. \a cache is the pass the describe belongs to: its copies are
+ * shared across the pass's channels and rows, and a pass naming a #Main looks the copy up in the
+ * session's cross-pass cache before copying fresh.
+ */
+PaintMaterialMeshMapAtlasRef BKE_paint_material_mesh_map_atlas_get(const Material &ma,
+                                                                   int8_t type,
+                                                                   int tile_number,
+                                                                   PaintLayersMeshMapAtlasCache *cache);
+
+/**
+ * The identity of \a ma's \a type atlas copy at \a tile_number, without reading its pixels: the
+ * image, its session uid, the tile, the image's #ImageRuntime::pixel_version, the size and the
+ * colorspace tag, or a null image when the slot holds no image (or no buffer it can read). A
+ * description that only needs the identity -- the composite stack hash, a presence check -- asks
+ * this rather than #BKE_paint_material_mesh_map_atlas_get, which copies the whole atlas.
+ */
+PaintLayersMeshMapAtlasKey BKE_paint_material_mesh_map_atlas_key_get(const Material &ma,
+                                                                     int8_t type,
+                                                                     int tile_number);
+
+/**
+ * The copy of \a image's atlas at \a tile_number, for a caller that already resolved the image --
+ * a curvature level, which has no slot of its own. Behaves exactly like
+ * #BKE_paint_material_mesh_map_atlas_get after its slot lookup, including the pass and session
+ * caches.
+ */
+PaintMaterialMeshMapAtlasRef BKE_paint_material_mesh_map_atlas_image_get(
+    const Image &image,
+    int16_t type,
+    int tile_number,
+    PaintLayersMeshMapAtlasCache *cache);
+
+/**
+ * The identity of \a image's atlas copy at \a tile_number without reading its pixels, the
+ * image-taking twin of #BKE_paint_material_mesh_map_atlas_key_get.
+ */
+PaintLayersMeshMapAtlasKey BKE_paint_material_mesh_map_atlas_image_key_get(const Image &image,
+                                                                           int16_t type,
+                                                                           int tile_number);
 
 /** The Gradient-only name this sampler had before the other generators: kept so a caller written
  * against it still builds. */

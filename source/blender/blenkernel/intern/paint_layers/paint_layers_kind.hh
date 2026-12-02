@@ -664,6 +664,240 @@ enum PaintLayerGeneratorGrungeParam : int {
 };
 static_assert(PAINT_LAYER_GEN_GRUNGE_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
 
+/** The positions of the Curvature generator's parameters in its schema; the ramp is last. */
+enum PaintLayerGeneratorCurvatureParam : int {
+  /** Which side of the curvature the pattern reads, a #PaintLayerGeneratorCurvatureMode code. */
+  PAINT_LAYER_GEN_CURVATURE_MODE = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  /** The contrast around the half: 1.0 reads the curvature as it is. */
+  PAINT_LAYER_GEN_CURVATURE_CONTRAST,
+  /** The balance the mask is pushed by, before the contrast. */
+  PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS,
+  /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
+  PAINT_LAYER_GEN_CURVATURE_INVERT,
+  /** The band weights of the level ladder: how much of each band's telescope is read. */
+  PAINT_LAYER_GEN_CURVATURE_SHARP,
+  PAINT_LAYER_GEN_CURVATURE_FINE,
+  PAINT_LAYER_GEN_CURVATURE_SOFT,
+  PAINT_LAYER_GEN_CURVATURE_MEDIUM,
+  PAINT_LAYER_GEN_CURVATURE_LARGE,
+  PAINT_LAYER_GEN_CURVATURE_BIG,
+  PAINT_LAYER_GEN_CURVATURE_HUGE,
+  /** The blur along the level ladder, 0 reading the atlas as it is. */
+  PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR,
+  /** The global balance the blurred mask is shifted by, -1..1. */
+  PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE,
+  /** The weight of the micro curvature the surface normals add. */
+  PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY,
+  /** The radius of the normal difference read, in UV units. */
+  PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS,
+  /** The scale the normal differences are multiplied by. */
+  PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE,
+  /** The colour ramp of a colour channel, in #MaterialPaintLayer::ramp. */
+  PAINT_LAYER_GEN_CURVATURE_RAMP,
+  PAINT_LAYER_GEN_CURVATURE_PARAM_NUM,
+};
+static_assert(PAINT_LAYER_GEN_CURVATURE_RAMP == PAINT_LAYER_GEN_CURVATURE_PARAM_NUM - 1);
+static_assert(PAINT_LAYER_GEN_CURVATURE_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
+
+/** What the Curvature generator reads out of the baked curvature: which side of the half. */
+enum PaintLayerGeneratorCurvatureMode : int {
+  /** The convex: what sticks out, the side a worn edge shows. */
+  PAINT_LAYER_GEN_CURVATURE_MODE_EDGES = 0,
+  /** The concave: the cavities a grime settles in. */
+  PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES = 1,
+  /** Both at once: the convex and the concave white over a flat valley. */
+  PAINT_LAYER_GEN_CURVATURE_MODE_DUAL = 2,
+  /** The baked value itself, no side taken. */
+  PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED = 3,
+};
+
+/**
+ * The levels tail every mesh-map and position generator shares: the pattern's value pushed into
+ * a state by the balance, reshaped around the half by the contrast, then read through the
+ * inversion. The one formula the CPU composite and the tests read; the generated graph builds
+ * the same arithmetic node by node -- a clamped Add, a subtract-multiply-add of clamped Math
+ * nodes, and the inversion's subtract.
+ */
+inline float paint_layer_generator_levels_apply(const float value,
+                                                const float brightness,
+                                                const float contrast,
+                                                const bool invert)
+{
+  float shaped = std::clamp(value + brightness, 0.0f, 1.0f);
+  shaped = std::clamp((shaped - 0.5f) * contrast + 0.5f, 0.0f, 1.0f);
+  return invert ? 1.0f - shaped : shaped;
+}
+
+/**
+ * The side of the baked curvature the \a mode asks for, before the levels tail: the one formula
+ * the Curvature and the Edge Wear generators both read, and the graph builds node by node (the
+ * #PAINT_LAYER_GEN_CURVATURE_MODE schema comment spells them). A curvature of the half -- what a
+ * flat texel bakes -- is the neutral grey of every side.
+ */
+inline float paint_layer_generator_curvature_side(const float curvature, const int mode)
+{
+  switch (mode) {
+    case PAINT_LAYER_GEN_CURVATURE_MODE_EDGES:
+      return std::max((curvature - 0.5f) * 2.0f, 0.0f);
+    case PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES:
+      return std::max((0.5f - curvature) * 2.0f, 0.0f);
+    case PAINT_LAYER_GEN_CURVATURE_MODE_DUAL:
+      return std::abs(curvature - 0.5f) * 2.0f;
+    default:
+      /* Unprocessed: the baked value itself, no side taken. */
+      return curvature;
+  }
+}
+
+/**
+ * One texel of the Curvature generator: the side of the baked curvature the \a mode asks for,
+ * then the levels tail every generator shares. The one formula the CPU composite and the tests
+ * read; the generated graph builds the same arithmetic node by node.
+ */
+inline float paint_layer_generator_curvature_apply(const float curvature,
+                                                   const int mode,
+                                                   const float brightness,
+                                                   const float contrast,
+                                                   const bool invert)
+{
+  return paint_layer_generator_levels_apply(
+      paint_layer_generator_curvature_side(curvature, mode), brightness, contrast, invert);
+}
+
+/** The band count: the telescopes between the atlas and the smoothest level. */
+constexpr int PAINT_LAYER_GEN_CURVATURE_BANDS_NUM = PAINT_LAYERS_CURVATURE_LEVELS_NUM;
+/** The level count the bands read: the atlas and its #PAINT_LAYERS_CURVATURE_LEVELS_NUM copies. */
+constexpr int PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM = PAINT_LAYERS_CURVATURE_LEVELS_NUM + 1;
+static_assert(PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM == PAINT_LAYER_GEN_CURVATURE_BANDS_NUM + 1);
+
+/**
+ * The tent weight of the level \a level at the fractional position \a index of the ladder.
+ *
+ * A level past the last one is not a level of its own: its weight folds into the last, so the
+ * weights always sum to one and a blur saturates at the smoothest level rather than fading the
+ * mask out. That is what keeps the coefficients of every level summing to one for any blur.
+ */
+inline float paint_layer_generator_curvature_level_weight(const int level, const float index)
+{
+  if (level != PAINT_LAYERS_CURVATURE_LEVELS_NUM) {
+    return std::max(0.0f, 1.0f - std::abs(float(level) - index));
+  }
+  /* The last level also carries the virtual ones past it, folded into it. */
+  const int last_virtual = PAINT_LAYERS_CURVATURE_LEVELS_NUM * 2;
+  float weight = 0.0f;
+  for (int j = PAINT_LAYERS_CURVATURE_LEVELS_NUM; j <= last_virtual; j++) {
+    weight += std::max(0.0f, 1.0f - std::abs(float(j) - index));
+  }
+  return weight;
+}
+
+/**
+ * The ladder read at the fractional \a index: a tent interpolation of the two levels around it,
+ * with the clamp of #paint_layer_generator_curvature_level_weight past the last level.
+ */
+inline float paint_layer_generator_curvature_shifted_level(
+    const float levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM], const float index)
+{
+  float value = 0.0f;
+  for (int j = 0; j < PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM; j++) {
+    value += paint_layer_generator_curvature_level_weight(j, index) * levels[j];
+  }
+  return value;
+}
+
+/**
+ * The raw curvature a Curvature row reads before its side: the wide background at the blurred
+ * index plus every band's telescope, \a bands[k] weighting the k-th. With every band at one the
+ * telescopes add up to the unblurred index, so a row written before the bands existed reads the
+ * baked atlas; with every band at zero the background alone remains.
+ */
+inline float paint_layer_generator_curvature_bands(
+    const float levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM],
+    const float bands[PAINT_LAYER_GEN_CURVATURE_BANDS_NUM],
+    const float blur)
+{
+  const float shift = blur * float(PAINT_LAYERS_CURVATURE_LEVELS_NUM);
+  float value = paint_layer_generator_curvature_shifted_level(
+      levels, float(PAINT_LAYERS_CURVATURE_LEVELS_NUM) + shift);
+  for (int k = 0; k < PAINT_LAYER_GEN_CURVATURE_BANDS_NUM; k++) {
+    const float lower = paint_layer_generator_curvature_shifted_level(levels, float(k) + shift);
+    const float upper = paint_layer_generator_curvature_shifted_level(levels,
+                                                                      float(k + 1) + shift);
+    value += bands[k] * (lower - upper);
+  }
+  return value;
+}
+
+/** The global balance: the mask shifted by \a balance and clamped, so it never leaves 0..1. */
+inline float paint_layer_generator_curvature_balance(const float value, const float balance)
+{
+  return std::clamp(value + balance, 0.0f, 1.0f);
+}
+
+/**
+ * The micro curvature a texel reads from its world normals: the central differences of the stored
+ * -1..1 samples along the tangent frame, scaled and mapped to 0..1 around the neutral half. A flat
+ * patch has no difference and reads the half, whatever its normal.
+ */
+inline float paint_layer_generator_curvature_from_normals(const float right[3],
+                                                          const float left[3],
+                                                          const float up[3],
+                                                          const float down[3],
+                                                          const float scale)
+{
+  /* The maps store normals as 0..1: decode them back to -1..1 first. */
+  const float du = (right[0] * 2.0f - 1.0f) - (left[0] * 2.0f - 1.0f);
+  const float dv = (up[1] * 2.0f - 1.0f) - (down[1] * 2.0f - 1.0f);
+  return 0.5f + 0.5f * std::clamp((du + dv) * scale, -1.0f, 1.0f);
+}
+
+/**
+ * One mesh-map generator's atlas contract: the baked maps its factor reads, and whether the
+ * primary one is a vector. The one table the describe fetches a payload's atlases by, the CPU
+ * composite reads its channel counts through and the GPU emissions name their image slots with,
+ * so a kind and its maps cannot drift apart -- a new mesh-map generator is one row here, beside
+ * its schema and its two functions.
+ */
+struct MeshMapGeneratorSpec {
+  /** The #eMaterialPaintLayerGenerator subtype the row describes. */
+  int kind;
+  /** The #eMaterialMeshMapType the factor's primary atlas is baked to, or -1 for none. */
+  int8_t primary_map;
+  /** The atlas the factor reads \a beside its primary, or -1 for none. */
+  int8_t secondary_map;
+  /** The primary atlas is a vector one: three channels rather than one. */
+  bool vector_primary;
+};
+
+/** Every mesh-map generator's spec, in subtype order. */
+Span<MeshMapGeneratorSpec> paint_layer_mesh_map_generator_specs();
+
+/** The spec of \a kind, or null when the kind reads no atlas (the patterns of the coordinates). */
+const MeshMapGeneratorSpec *paint_layer_mesh_map_generator_spec_find(int kind);
+
+/**
+ * The baked mesh-map atlas a generator's factor reads, or -1 for the kinds that read no atlas
+ * (the patterns of the coordinates). The one mapping the describe fetches the payload's atlas by
+ * and the CPU factors read through, so a kind and its map cannot drift apart.
+ */
+inline int8_t paint_layer_generator_mesh_map_atlas_type(const int kind)
+{
+  const MeshMapGeneratorSpec *spec = paint_layer_mesh_map_generator_spec_find(kind);
+  return (spec != nullptr) ? spec->primary_map : int8_t(-1);
+}
+
+/**
+ * The baked mesh-map atlas a generator's factor reads \a beside its primary, or -1 for the kinds
+ * that read one map: the Edge Wear weights its edges by the Ambient Occlusion, whose atlas lives
+ * beside the Curvature's in the payload. A missing secondary bake is a missing weight, not a
+ * refused row -- the describe fetches it best-effort.
+ */
+inline int8_t paint_layer_generator_mesh_map_atlas_type_secondary(const int kind)
+{
+  const MeshMapGeneratorSpec *spec = paint_layer_mesh_map_generator_spec_find(kind);
+  return (spec != nullptr) ? spec->secondary_map : int8_t(-1);
+}
+
 /* -------------------------------------------------------------------- */
 /** \name Generator parameters and the nodes they drive
  *

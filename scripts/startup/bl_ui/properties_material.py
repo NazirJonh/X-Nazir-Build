@@ -731,6 +731,59 @@ def draw_material_gradient_layer(layout, context, owner, layer, draw_channels=Tr
         sub.prop(layer, "gradient_gizmo_display", expand=True)
 
 
+def draw_generator_mesh_map_slots(layout, layer):
+    """The baked mesh maps the row's generator reads: one image slot per atlas, a bake button
+    beside an empty one.
+
+    The slots come from the row's RNA view of the C++ spec table (`generator_map_type` and its
+    secondary), so this draws no table of its own: a kind that reads no atlas draws nothing, and
+    the labels are the mesh map enum's own item names. An empty slot carries the "Bake needed"
+    note and the bake button for its one map; assigning an image creates the slot through the RNA
+    proxy and rebuilds the graph like a bake does. A map that is not a data (Non-Color) image is
+    warned about rather than read as bytes that mean something else.
+    """
+    primary = layer.generator_map_type
+    if primary == 'NONE':
+        return
+    names = {
+        item.identifier: item.name
+        for item in layer.bl_rna.properties["generator_map_type"].enum_items
+    }
+    col = layout.column(align=True)
+    col.label(text="Mesh Maps")
+    for map_type, image_attr in (
+            (primary, "generator_map_image"),
+            (layer.generator_map_type_secondary, "generator_map_image_secondary"),
+    ):
+        if map_type == 'NONE':
+            continue
+        image = getattr(layer, image_attr)
+        label = names.get(map_type, map_type)
+        row = col.row(align=True)
+        # The same "Drop image" slot the layer channels take: clicking opens the Image Browser,
+        # dropping an image (Asset Browser, Outliner, file system) assigns it. The map's name is
+        # the empty slot's label, so the row reads as the map it fills rather than a bare ID field.
+        row.template_ID_browser(
+            layer,
+            image_attr,
+            open="image.open",
+            text="Drop image: {:s}".format(label),
+            image_filter='PAINT_SOURCE',
+            use_unlink=True,
+            use_users=False,
+        )
+        if image is None:
+            row.label(text="Bake needed", icon='ERROR')
+            bake_row = col.row(align=True)
+            bake_row.operator_context = 'INVOKE_DEFAULT'
+            bake = bake_row.operator("object.mesh_map_bake", text="Bake", icon='RENDER_STILL')
+            bake.type = map_type
+            bake.material_index = 0
+        elif image.colorspace_settings.name != 'Non-Color':
+            row.label(text="Not Non-Color", icon='ERROR')
+            col.label(text="A mesh map must be a data image", icon='BLANK1')
+
+
 def draw_material_generator_layer(layout, context, owner, layer, draw_channels=True,
                                   draw_channel_buttons=True):
     """The Pattern panel of a generator row: its kind, the placement and the pattern's parameters.
@@ -748,6 +801,10 @@ def draw_material_generator_layer(layout, context, owner, layer, draw_channels=T
     # button opens it, the way a node-group filter's tree is edited.
     if layer.generator == 'NODE_GROUP':
         draw_material_node_group_slot(layout, layer)
+
+    # The baked maps the kind reads, before the placement: an empty slot waits for its bake, and
+    # the row lays nothing until the primary one stands.
+    draw_generator_mesh_map_slots(layout, layer)
 
     layout.separator()
     header, panel = layout.panel("material_generator_placement", default_closed=False)

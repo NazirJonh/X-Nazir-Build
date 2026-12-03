@@ -1225,6 +1225,14 @@ enum eMaterialPaintLayerGenerator : int16_t {
    * a chip on thin walls or a subsurface-like shading needs.
    */
   MA_PAINT_LAYER_GENERATOR_THICKNESS = 17,
+  /**
+   * The distance to the UV border as the pattern: the baked UV Border mesh-map atlas
+   * (#MA_MESH_MAP_UV_BORDER) read at the placed UV. The row reads the atlas as a border mask by
+   * default -- white at the seam, fading inward, the polarity of the reference UV Border Distance
+   * generator -- and its Invert reads the raw distance instead. The mask a seam-side grime or a
+   * keep-away-from-the-seam paint needs.
+   */
+  MA_PAINT_LAYER_GENERATOR_UV_BORDER = 18,
 };
 
 /**
@@ -1619,7 +1627,13 @@ enum eMaterialMeshMapType : int8_t {
   MA_MESH_MAP_BENT_NORMAL = 10,
   /** An RGB composed of up to three scalar atlases, chosen on the slot; CPU composition. */
   MA_MESH_MAP_PACKING = 11,
-  MA_MESH_MAP_TYPE_NUM = 12,
+  /**
+   * The distance in the stack's UV from a texel to the border of its own island: zero at the
+   * seam, growing inward, normalized by half the atlas width so a full-tile island spans 0..1.
+   * A CPU bake over the atlas grid, no render asks for it.
+   */
+  MA_MESH_MAP_UV_BORDER = 12,
+  MA_MESH_MAP_TYPE_NUM = 13,
 };
 
 /** A Packing slot channel reads no source (#MaterialMeshMapSlot::packing_sources). */

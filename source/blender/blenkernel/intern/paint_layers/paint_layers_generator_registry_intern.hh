@@ -80,6 +80,13 @@ float paint_layer_generator_position_cpu_factor(const PaintMaterialCompositeGrad
  */
 float paint_layer_generator_thickness_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                                  const float3 &coordinate);
+/**
+ * The UV Border's CPU factor: the plain mesh-map read over the baked island distance. The row's
+ * Invert (on by default) turns the distance into the border mask, so the default polarity matches
+ * the reference UV Border Distance generator.
+ */
+float paint_layer_generator_uv_border_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                 const float3 &coordinate);
 
 /**
  * The registry's #PaintLayerGeneratorInfo::own_color for the Voronoi: the cell colour the pattern
@@ -187,6 +194,13 @@ KindEmitResult paint_layer_generator_position_gpu_emit(PaintLayersTreeBuilder &b
  * Occlusion and the Edge, over the baked Thickness atlas.
  */
 KindEmitResult paint_layer_generator_thickness_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                        const RowEmitContext &ctx);
+
+/**
+ * The GPU emission of the UV Border generator: the same plain mesh-map shape as the Thickness,
+ * over the baked UV Border atlas; the row's Invert carries the border-mask polarity.
+ */
+KindEmitResult paint_layer_generator_uv_border_gpu_emit(PaintLayersTreeBuilder &builder,
                                                         const RowEmitContext &ctx);
 
 }  // namespace bke::paint_layers

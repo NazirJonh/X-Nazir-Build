@@ -135,7 +135,8 @@ enum MeshMapTypeInfoFlag : uint32_t {
   MESH_MAP_TYPE_RENDERED = (1u << 0),
   /** A scalar atlas: its R carries the whole value, and the commit spreads it over G and B. */
   MESH_MAP_TYPE_SCALAR = (1u << 1),
-  /** Filled on the CPU, without an engine (the ID maps, Thickness, Bent Normal and Packing). */
+  /** Filled on the CPU, without an engine (the ID maps, Thickness, Bent Normal, Packing and the
+   * UV Border). */
   MESH_MAP_TYPE_CPU_FILL = (1u << 2),
   /** The CPU fill casts rays through other surfaces (Thickness, Bent Normal). The ID maps are not
    * flagged: their base fill reads the low-poly alone, and casting onto a high-poly source is a
@@ -323,6 +324,15 @@ inline constexpr MeshMapTypeInfo MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_TYPE_NUM] 
      "Packing",
      "Three scalar maps composed to one RGB atlas",
      MESH_MAP_TYPE_CPU_FILL | MESH_MAP_TYPE_NEEDS_OTHER_ATLAS,
+     eScenePassType(0),
+     eBakeSpace(0),
+     nullptr},
+    /* MA_MESH_MAP_UV_BORDER. */
+    {MA_MESH_MAP_UV_BORDER,
+     "UV_BORDER",
+     "UV Border",
+     "Distance in the UV to the border of the texel's own island",
+     MESH_MAP_TYPE_SCALAR | MESH_MAP_TYPE_CPU_FILL,
      eScenePassType(0),
      eBakeSpace(0),
      nullptr},

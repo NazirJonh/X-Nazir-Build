@@ -974,9 +974,9 @@ void mesh_map_bake_fill_thickness_or_bent(MeshMapBakeWorld &world,
 /**
  * Fill the pair's private result on the CPU, dispatching on the pair's type: Packing composes the
  * primary scalar atlases its slot names, Curvature (Normal Filter) reads the primary Tangent
- * Normal atlas, Thickness and Bent Normal ray-march the high-poly sources, and the ID maps read the
- * object or material colours. A render pair reaches only the high-poly cast: its result is filled
- * by the worker instead.
+ * Normal atlas, Thickness and Bent Normal ray-march the high-poly sources, the UV Border
+ * distance-transforms each tile's grid, and the ID maps read the object or material colours. A
+ * render pair reaches only the high-poly cast: its result is filled by the worker instead.
  *
  * The per-type fill entry points keep their own signatures (documented in
  * #BKE_mesh_maps_bake.hh), so the dispatch is the local switch below rather than a forced
@@ -1087,6 +1087,20 @@ bool mesh_map_bake_fill_cpu_map(MeshMapBakeWorld &world,
         thickness_sources.append({world.source_meshes[i], source_eval->object_to_world()});
       }
       mesh_map_bake_fill_thickness_or_bent(world, pixels_total, ma, thickness_sources, pair.type);
+      break;
+    }
+    case MA_MESH_MAP_UV_BORDER: {
+      /* The distance transform runs per tile over the raster's own texel grid. The CPU paths
+       * work at the atlas resolution (the supersampling is 1 for them), so the tile's block is
+       * the slice the fill addresses by `i % width`, `i / width`. */
+      for (const int tile : IndexRange(world.tiles_num)) {
+        const BakeImage &image = world.images[tile];
+        BKE_mesh_maps_bake_fill_uv_border_pixels(world.pixels + image.offset,
+                                                 world.pixels_num,
+                                                 image.width,
+                                                 image.height,
+                                                 world.result + size_t(image.offset) * 4);
+      }
       break;
     }
     default: {
@@ -2310,6 +2324,7 @@ constexpr EnumPropertyItem mesh_map_bake_type_flag_items_array[] = {
     mesh_map_bake_type_flag_item(MA_MESH_MAP_EDGE),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_POSITION),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_THICKNESS),
+    mesh_map_bake_type_flag_item(MA_MESH_MAP_UV_BORDER),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_BENT_NORMAL),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_PACKING),
     mesh_map_bake_type_flag_item(MA_MESH_MAP_NORMAL_WORLD),

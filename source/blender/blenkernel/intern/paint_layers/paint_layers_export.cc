@@ -115,6 +115,7 @@ int mesh_map_from_label(const std::string &source)
       {MA_MESH_MAP_ID_MATERIAL, {"Material ID"}},
       {MA_MESH_MAP_EDGE, {"Edge", "Edge/Bevel"}},
       {MA_MESH_MAP_THICKNESS, {"Thickness"}},
+      {MA_MESH_MAP_UV_BORDER, {"UV Border", "UV Border Distance"}},
       {MA_MESH_MAP_POSITION, {"Position"}},
       {MA_MESH_MAP_NORMAL_TANGENT, {"Normal (Tangent)", "Tangent Space Normal", "Normal"}},
       {MA_MESH_MAP_BENT_NORMAL, {"Bent Normal", "Normal (Bent)"}},

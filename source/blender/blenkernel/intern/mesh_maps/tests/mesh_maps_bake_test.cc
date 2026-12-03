@@ -368,6 +368,49 @@ class MeshMapBakeTest : public bke::BlenderGTestBase {
     return mesh;
   }
 
+  /** A unit quad with one `UVMap` layer at the four given corners, the island\'s own placement. */
+  Mesh *add_quad_with_uv(const char *name, const float2 uvs[4])
+  {
+    Mesh *mesh = BKE_mesh_add(bmain, name);
+    mesh->verts_num = 4;
+    mesh->edges_num = 4;
+    mesh->faces_num = 1;
+    mesh->corners_num = 4;
+    BKE_mesh_face_offsets_ensure_alloc(mesh);
+    bke::mesh_ensure_required_data_layers(*mesh);
+
+    const float3 co[4] = {
+        {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+    mesh->vert_positions_for_write().copy_from(Span<float3>(co, 4));
+    MutableSpan<int> offsets = mesh->face_offsets_for_write();
+    offsets[0] = 0;
+    offsets[1] = 4;
+    MutableSpan<int> corner_verts = mesh->corner_verts_for_write();
+    MutableSpan<int> corner_edges = mesh->corner_edges_for_write();
+    for (int i = 0; i < 4; i++) {
+      corner_verts[i] = i;
+      corner_edges[i] = i;
+    }
+    MutableSpan<int2> edges = mesh->edges_for_write();
+    edges[0] = {0, 1};
+    edges[1] = {1, 2};
+    edges[2] = {2, 3};
+    edges[3] = {3, 0};
+
+    bke::MutableAttributeAccessor attributes = mesh->attributes_for_write();
+    bke::SpanAttributeWriter<float2> uv = attributes.lookup_or_add_for_write_span<float2>(
+        "UVMap", bke::AttrDomain::Corner);
+    for (int i = 0; i < 4; i++) {
+      uv.span[i] = uvs[i];
+    }
+    uv.finish();
+    mesh->uv_maps_active_set("UVMap");
+
+    mesh->tag_topology_changed();
+    mesh->tag_positions_changed();
+    return mesh;
+  }
+
   /** Two quads a unit apart: the top face at z = 1, the bottom at z = 0, both wound CCW from
    * +Z, so their world normals point out of the slab. */
   Mesh *add_slab_mesh(const char *name)
@@ -494,6 +537,11 @@ TEST_F(MeshMapBakeTest, plan_renders_cpu_and_scalar_per_type)
   EXPECT_FALSE(BKE_mesh_maps_bake_type_renders(MA_MESH_MAP_THICKNESS));
   EXPECT_FALSE(BKE_mesh_maps_bake_type_cpu_simple(MA_MESH_MAP_THICKNESS));
   EXPECT_TRUE(BKE_mesh_maps_bake_type_cpu_rays_scalar(MA_MESH_MAP_THICKNESS));
+  /* The UV Border is CPU-only and reads the low-poly alone: a scalar fill, no ray cast. */
+  EXPECT_TRUE(BKE_mesh_maps_bake_type_scalar(MA_MESH_MAP_UV_BORDER));
+  EXPECT_FALSE(BKE_mesh_maps_bake_type_renders(MA_MESH_MAP_UV_BORDER));
+  EXPECT_TRUE(BKE_mesh_maps_bake_type_cpu_simple(MA_MESH_MAP_UV_BORDER));
+  EXPECT_FALSE(BKE_mesh_maps_bake_type_cpu_rays_scalar(MA_MESH_MAP_UV_BORDER));
 }
 
 /** The two families are strictly disjoint: nothing is both rendered and CPU-filled. */
@@ -883,6 +931,131 @@ TEST_F(MeshMapBakeTest, fill_bent_normals_encodes_the_escaping_direction)
   for (int i = 4; i < 8; i++) {
     EXPECT_FLOAT_EQ(result[i], 0.0f);
   }
+}
+
+/**
+ * The UV border's distance grows from the seam inward, over the texel grid: the `Chosen` island
+ * spans 0..0.5, so its covered texels are the columns 0..3 of the rows 0..3. The texels are
+ * addressed by their grid index -- the pixel's uv carries barycentric weights, which is no atlas
+ * position at all -- and the space past the tile edge counts as a border one step away.
+ */
+TEST_F(MeshMapBakeTest, uv_border_falls_from_the_seam)
+{
+  constexpr int resolution = 8;
+  Mesh *mesh = add_quad_two_uv("Quad");
+
+  Array<BakePixel> pixels(resolution * resolution);
+  populate_geometry_pixels(*mesh, pixels, resolution, "Chosen", 1001);
+
+  Array<float> result(size_t(resolution) * resolution * 4, 0.0f);
+  BKE_mesh_maps_bake_fill_uv_border_pixels(
+      pixels.data(), size_t(pixels.size()), resolution, resolution, result.data());
+
+  const auto value_at = [&](const int x, const int y) {
+    return result[(int64_t(y) * resolution + x) * 4];
+  };
+  /* The island's corner texel is one texel from the tile's rim; the interior grows one texel per
+   * step until it reaches the uncovered run past the column and row 3. The value is the distance
+   * over half the atlas width, so two texels read two quarters. */
+  EXPECT_NEAR(value_at(0, 0), 1.0f / 4.0f, 1e-5f);
+  EXPECT_NEAR(value_at(1, 1), 2.0f / 4.0f, 1e-5f);
+  EXPECT_NEAR(value_at(2, 2), 2.0f / 4.0f, 1e-5f);
+
+  float deepest = -1.0f;
+  int covered = 0;
+  for (const int64_t i : IndexRange(int64_t(pixels.size()))) {
+    if (pixels[i].primitive_id >= 0) {
+      const float value = result[i * 4];
+      EXPECT_NEAR(result[i * 4 + 1], value, 1e-6f);
+      EXPECT_NEAR(result[i * 4 + 2], value, 1e-6f);
+      EXPECT_NEAR(result[i * 4 + 3], 1.0f, 1e-6f);
+      EXPECT_GE(value, 0.0f);
+      EXPECT_LE(value, 1.0f);
+      covered++;
+      deepest = std::max(deepest, value);
+    }
+    else {
+      /* An uncovered texel is left alone: it reads the zero it was seeded with. */
+      EXPECT_EQ(result[i * 4], 0.0f);
+      EXPECT_EQ(result[i * 4 + 3], 0.0f);
+    }
+  }
+  EXPECT_EQ(covered, 16);
+  EXPECT_NEAR(deepest, 2.0f / 4.0f, 1e-5f);
+}
+
+/**
+ * An island away from the tile origin sits where only the texel grid can place it: the covered
+ * texels are the columns 4..7 of the rows 4..7, the lower-left quadrant stays untouched, and the
+ * deepest read is the quadrant's own centre.
+ */
+TEST_F(MeshMapBakeTest, uv_border_uses_the_texel_grid)
+{
+  constexpr int resolution = 8;
+  const float2 uvs[4] = {{0.5f, 0.5f}, {1.0f, 0.5f}, {1.0f, 1.0f}, {0.5f, 1.0f}};
+  Mesh *mesh = add_quad_with_uv("High Island", uvs);
+
+  Array<BakePixel> pixels(resolution * resolution);
+  populate_geometry_pixels(*mesh, pixels, resolution, "UVMap", 1001);
+
+  Array<float> result(size_t(resolution) * resolution * 4, 0.0f);
+  BKE_mesh_maps_bake_fill_uv_border_pixels(
+      pixels.data(), size_t(pixels.size()), resolution, resolution, result.data());
+
+  int covered = 0;
+  for (const int64_t i : IndexRange(int64_t(pixels.size()))) {
+    const int x = int(i % resolution);
+    const int y = int(i / resolution);
+    if (pixels[i].primitive_id >= 0) {
+      covered++;
+      /* A covered texel is one the island covers: none outside the quadrant. */
+      EXPECT_GE(x, 4) << "texel " << i;
+      EXPECT_GE(y, 4) << "texel " << i;
+    }
+    else {
+      /* An uncovered texel is left alone. */
+      EXPECT_EQ(result[i * 4], 0.0f);
+    }
+  }
+  /* The island spans the quadrant whole: sixteen texels, and none outside it. */
+  EXPECT_EQ(covered, 16);
+  /* The quadrant's centre texel: two texels from the uncovered row and column 4. */
+  EXPECT_NEAR(result[(int64_t(6) * resolution + 6) * 4], 2.0f / 4.0f, 1e-5f);
+}
+
+/**
+ * A unit quad whose `UVMap` spans u 1..2, the second UDIM tile's own range: the populate fills
+ * the tile 1002's slice, and the border reads off that slice's grid.
+ */
+TEST_F(MeshMapBakeTest, uv_border_udim_tile)
+{
+  constexpr int resolution = 8;
+  const float2 uvs[4] = {{1.0f, 0.0f}, {2.0f, 0.0f}, {2.0f, 1.0f}, {1.0f, 1.0f}};
+  Mesh *mesh = add_quad_with_uv("UDIM Quad", uvs);
+
+  Array<BakePixel> pixels(resolution * resolution);
+  populate_geometry_pixels(*mesh, pixels, resolution, "UVMap", 1002);
+
+  Array<float> result(size_t(resolution) * resolution * 4, 0.0f);
+  BKE_mesh_maps_bake_fill_uv_border_pixels(
+      pixels.data(), size_t(pixels.size()), resolution, resolution, result.data());
+
+  int covered = 0;
+  float deepest = -1.0f;
+  for (const int64_t i : IndexRange(int64_t(pixels.size()))) {
+    if (pixels[i].primitive_id < 0) {
+      continue;
+    }
+    covered++;
+    deepest = std::max(deepest, result[i * 4]);
+  }
+  EXPECT_EQ(covered, resolution * resolution);
+  /* The tile's corner texel is one texel from the rim: a quarter of the half width. */
+  EXPECT_NEAR(result[0], 1.0f / 4.0f, 1e-5f);
+  /* The island's centre: four texels from the tile edges, so the whole half width, the depth a
+   * full-island read tops at. */
+  EXPECT_NEAR(result[(int64_t(3) * resolution + 3) * 4], 1.0f, 1e-5f);
+  EXPECT_NEAR(deepest, 1.0f, 1e-5f);
 }
 
 /** A fully occluded texel has no unoccluded direction: black, but still opaque. */
@@ -2549,7 +2722,7 @@ TEST_F(MeshMapBakeTest, plan_pairs_active_and_all_scopes)
   Vector<MeshMapBakePair> active;
   BKE_mesh_maps_bake_plan_pairs(
       *bmain, a, *ma, MA_MESH_MAP_BAKE_ACTIVE_OBJECT, MESH_MAP_BAKE_TYPE_MASK_SUPPORTED, active);
-  ASSERT_EQ(active.size(), 12u);
+  ASSERT_EQ(active.size(), 13u);
   for (const MeshMapBakePair &pair : active) {
     EXPECT_EQ(pair.object, a);
     EXPECT_EQ(pair.material, ma);
@@ -2570,8 +2743,8 @@ TEST_F(MeshMapBakeTest, plan_pairs_active_and_all_scopes)
   Vector<MeshMapBakePair> all;
   BKE_mesh_maps_bake_plan_pairs(
       *bmain, nullptr, *ma, MA_MESH_MAP_BAKE_ALL_OBJECTS, MESH_MAP_BAKE_TYPE_MASK_SUPPORTED, all);
-  /* A and B use `ma`; each contributes the twelve supported types. */
-  ASSERT_EQ(all.size(), 24u);
+  /* A and B use `ma`; each contributes the thirteen supported types. */
+  ASSERT_EQ(all.size(), 26u);
   bool saw_a = false;
   bool saw_b = false;
   bool saw_c = false;
@@ -2911,7 +3084,7 @@ TEST_F(MeshMapBakeTest, source_objects_are_not_foreign_or_baked)
   Vector<MeshMapBakePair> pairs;
   BKE_mesh_maps_bake_plan_pairs(
       *bmain, nullptr, *ma, MA_MESH_MAP_BAKE_ALL_OBJECTS, MESH_MAP_BAKE_TYPE_MASK_SUPPORTED, pairs);
-  ASSERT_EQ(pairs.size(), 12u);
+  ASSERT_EQ(pairs.size(), 13u);
   for (const MeshMapBakePair &pair : pairs) {
     EXPECT_EQ(pair.object, low);
   }

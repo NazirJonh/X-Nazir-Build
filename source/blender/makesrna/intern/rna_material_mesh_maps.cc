@@ -60,6 +60,7 @@ const EnumPropertyItem rna_enum_material_mesh_map_type_items[] = {
     rna_material_mesh_map_type_item(MA_MESH_MAP_ID_MATERIAL),
     rna_material_mesh_map_type_item(MA_MESH_MAP_EDGE),
     rna_material_mesh_map_type_item(MA_MESH_MAP_THICKNESS),
+    rna_material_mesh_map_type_item(MA_MESH_MAP_UV_BORDER),
     rna_material_mesh_map_type_item(MA_MESH_MAP_POSITION),
     rna_material_mesh_map_type_item(MA_MESH_MAP_BENT_NORMAL),
     rna_material_mesh_map_type_item(MA_MESH_MAP_PACKING),
@@ -313,6 +314,7 @@ static const EnumPropertyItem rna_material_mesh_map_packing_source_items[] = {
     {MA_MESH_MAP_CURVATURE, "CURVATURE", 0, "Curvature", "The curvature map's value"},
     {MA_MESH_MAP_EDGE, "EDGE", 0, "Edge", "The edge map's value"},
     {MA_MESH_MAP_THICKNESS, "THICKNESS", 0, "Thickness", "The thickness map's value"},
+    {MA_MESH_MAP_UV_BORDER, "UV_BORDER", 0, "UV Border", "The UV border distance map's value"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 

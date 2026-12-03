@@ -468,6 +468,11 @@ static const EnumPropertyItem rna_enum_material_paint_layer_generator_items[] = 
      0,
      "Thickness",
      "The baked mesh thickness: a chip on thin walls or a subsurface-like shading"},
+    {MA_PAINT_LAYER_GENERATOR_UV_BORDER,
+     "UV_BORDER",
+     0,
+     "UV Border",
+     "The baked distance to the UV border: seam-side grime or a keep-away paint"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 

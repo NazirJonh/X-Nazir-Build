@@ -540,6 +540,15 @@ float paint_layer_generator_thickness_cpu_factor(const PaintMaterialCompositeGra
   return generator_mesh_map_factor(gradient, coordinate, false);
 }
 
+float paint_layer_generator_uv_border_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                 const float3 &coordinate)
+{
+  /* The map stores the distance (zero at the seam); the schema's Invert defaults to on for this
+   * kind, so the plain read through the levels lands the border mask the reference generator
+   * lays -- white at the seam, fading inward -- and Invert off reads the distance itself. */
+  return generator_mesh_map_factor(gradient, coordinate, false);
+}
+
 float paint_layer_generator_facing_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                               const float3 &coordinate)
 {

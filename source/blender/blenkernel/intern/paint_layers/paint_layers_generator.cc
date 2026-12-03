@@ -67,6 +67,8 @@ static constexpr MeshMapGeneratorSpec mesh_map_generator_specs[] = {
     {MA_PAINT_LAYER_GENERATOR_FACING, MA_MESH_MAP_NORMAL_WORLD, -1, true},
     /* The Thickness reads its own CPU-baked scalar atlas. */
     {MA_PAINT_LAYER_GENERATOR_THICKNESS, MA_MESH_MAP_THICKNESS, -1, false},
+    /* The UV Border reads its own CPU-baked scalar distance atlas. */
+    {MA_PAINT_LAYER_GENERATOR_UV_BORDER, MA_MESH_MAP_UV_BORDER, -1, false},
 };
 
 /* The table is keyed on the subtype: two rows of one kind would silently answer the find for

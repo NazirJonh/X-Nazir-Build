@@ -237,6 +237,18 @@ static constexpr PaintLayerGeneratorInfo generators[] = {
      .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
      .cpu_factor = &paint_layer_generator_thickness_cpu_factor,
      .gpu_emit = &bke::paint_layers::paint_layer_generator_thickness_gpu_emit},
+    /* The UV Border: the baked island distance read at the placed UV. The map stores the raw
+     * distance (zero at the seam); the row's Invert is on by default, so the pattern is the
+     * border mask the reference UV Border Distance generator lays -- white at the seam, fading
+     * inward -- while Invert off reads the distance itself. */
+    {.subtype = MA_PAINT_LAYER_GENERATOR_UV_BORDER,
+     .name = "UV Border",
+     .identifier = "UV_BORDER",
+     .menu_name = N_("UV Border Layer"),
+     .description = N_("The baked distance to the UV border: seam-side grime or a keep-away paint"),
+     .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
+     .cpu_factor = &paint_layer_generator_uv_border_cpu_factor,
+     .gpu_emit = &bke::paint_layers::paint_layer_generator_uv_border_gpu_emit},
 };
 
 const PaintLayerGeneratorInfo *BKE_paint_layers_generator_find(const int16_t subtype)

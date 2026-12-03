@@ -1739,6 +1739,15 @@ TEST_F(PaintLayersGraphEvalTest, thickness_parity_over_the_levels)
                          MA_MESH_MAP_THICKNESS);
 }
 
+TEST_F(PaintLayersGraphEvalTest, uv_border_parity_over_the_levels)
+{
+  expect_mesh_map_parity(*this,
+                         "UV Border",
+                         MA_PAINT_LAYER_GENERATOR_UV_BORDER,
+                         add_curvature_atlas(*this->bmain),
+                         MA_MESH_MAP_UV_BORDER);
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -2140,6 +2149,7 @@ TEST(generator_registry, matches_the_kind_schemas_and_the_rna_enum)
       {MA_PAINT_LAYER_GENERATOR_FACING, "FACING", "Facing"},
       {MA_PAINT_LAYER_GENERATOR_POSITION, "POSITION", "Position"},
       {MA_PAINT_LAYER_GENERATOR_THICKNESS, "THICKNESS", "Thickness"},
+      {MA_PAINT_LAYER_GENERATOR_UV_BORDER, "UV_BORDER", "UV Border"},
   };
 
   const Span<const PaintLayerGeneratorInfo> generators = BKE_paint_layers_generator_all();

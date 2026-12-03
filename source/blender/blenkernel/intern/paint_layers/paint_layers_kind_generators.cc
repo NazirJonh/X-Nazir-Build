@@ -465,6 +465,27 @@ static const PaintLayerKindParam mesh_map_generator_params[] = {
 static_assert(std::size(mesh_map_generator_params) == PAINT_LAYER_GEN_MESH_MAP_PARAM_NUM);
 static_assert(PAINT_LAYER_GEN_MESH_MAP_RAMP == int(std::size(mesh_map_generator_params)) - 1);
 
+/* The UV Border's schema is the mesh-map one with one deliberate default: its map stores the raw
+ * distance (zero at the seam), so Invert starts on and the row lays the border mask first -- white
+ * at the seam, fading inward, the polarity of the reference UV Border Distance generator. Turning
+ * it off reads the distance itself, the "keep away from the seam" reading. */
+static const PaintLayerKindParam uv_border_generator_params[] = {
+    GENERATOR_ATLAS_PLACEMENT_PARAMS()
+    {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
+    {"brightness", "Brightness", 0.0f, -1.0f, 1.0f},
+    {"invert",
+     "Invert",
+     float(PAINT_LAYER_GEN_ON),
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_ON),
+     PaintLayerKindParamType::Enum,
+     generator_switch_items,
+     int(std::size(generator_switch_items))},
+    {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
+};
+static_assert(std::size(uv_border_generator_params) == PAINT_LAYER_GEN_MESH_MAP_PARAM_NUM);
+static_assert(PAINT_LAYER_GEN_MESH_MAP_RAMP == int(std::size(uv_border_generator_params)) - 1);
+
 /* The Facing's own parameters: the direction the baked world normals are dotted with (three value
  * inputs), the alignment's falloff, then the levels. */
 static const PaintLayerKindParam facing_generator_params[] = {
@@ -733,6 +754,8 @@ static const GeneratorSocketParam object_random_generator_sockets[] = {
     GENERATOR_MESH_MAP_SOCKETS()};
 static const GeneratorSocketParam thickness_generator_sockets[] = {
     GENERATOR_MESH_MAP_SOCKETS()};
+static const GeneratorSocketParam uv_border_generator_sockets[] = {
+    GENERATOR_MESH_MAP_SOCKETS()};
 #undef GENERATOR_MESH_MAP_SOCKETS
 
 static const GeneratorSocketParam facing_generator_sockets[] = {
@@ -827,6 +850,10 @@ static void generator_socket_tables(const int kind,
     case MA_PAINT_LAYER_GENERATOR_THICKNESS:
       r_sockets = Span<const GeneratorSocketParam>(
           thickness_generator_sockets, std::size(thickness_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_UV_BORDER:
+      r_sockets = Span<const GeneratorSocketParam>(
+          uv_border_generator_sockets, std::size(uv_border_generator_sockets));
       return;
     default:
       return;
@@ -1024,6 +1051,17 @@ static const PaintLayerKindInfo generator_kinds[] = {
      paint_layer_all_roles,
      mesh_map_generator_params,
      int(std::size(mesh_map_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    /* The UV Border: the plain mesh-map shape over the CPU-baked island distance. Its schema is
+     * the same shape with Invert on by default, so the row lays the seam mask first. */
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_UV_BORDER,
+     "UV Border",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     uv_border_generator_params,
+     int(std::size(uv_border_generator_params)),
      PAINT_LAYER_KIND_GENERATES,
      false},
 };

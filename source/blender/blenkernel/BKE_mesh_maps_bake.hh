@@ -28,7 +28,9 @@
  *   to the EMIT pass) and the three normals (the native NORMAL pass, always in world space,
  *   rotated into the claimed space on the CPU); this file turns a type into a pass/space/emission
  *   graph, but never calls the engine itself;
- * - CPU maps: the two ID maps, filled per covered texel from the mesh's `material_index`;
+ * - CPU maps: the two ID maps, filled per covered texel from the mesh's `material_index`, the
+ *   ray-marched Thickness and Bent Normal, the composed Packing, and the UV Border's distance
+ *   transform over the atlas grid;
  * - an atlas shared by every object that uses the material (only the covered texels are written).
  */
 
@@ -77,8 +79,8 @@ constexpr float MESH_MAP_BAKE_EDGE_RANGE = 0.3f;
 bool BKE_mesh_maps_bake_type_renders(int8_t type);
 
 /**
- * Whether \a type is a simple CPU fill (the two ID maps): filled with no engine, and neither
- * casting through other surfaces nor composing other atlases.
+ * Whether \a type is a simple CPU fill (the two ID maps and the UV Border): filled with no engine,
+ * and neither casting through other surfaces nor composing other atlases.
  */
 bool BKE_mesh_maps_bake_type_cpu_simple(int8_t type);
 
@@ -283,6 +285,21 @@ void BKE_mesh_maps_bake_fill_thickness(const BakePixel *pixels,
                                        Span<MeshMapBakeThicknessSource> sources,
                                        int rays,
                                        float *result);
+
+/**
+ * Fill the RGBA result of the CPU UV Border map: the distance transform over the texels \a pixels
+ * cover. A tile's own linear grid is the layout #RE_bake_pixels_populate writes, so the texel
+ * \a i is the column `i % width` of the row `i / width`; the pixel's uv carries barycentric
+ * weights and is no atlas position. A covered texel reads its distance, in atlas pixels normalized
+ * by half the atlas width, to the nearest texel no triangle covers or to the space past the tile's
+ * edge (one texel step off the rim). Near zero at the seam, growing inward, and a full-tile island
+ * spans the whole 0..1 range. Uncovered texels are left alone (the margin pass fills their edge).
+ */
+void BKE_mesh_maps_bake_fill_uv_border_pixels(const BakePixel *pixels,
+                                              size_t pixels_num,
+                                              int width,
+                                              int height,
+                                              float *result);
 
 /**
  * Whether a custom \a cage can be cast through for a low-poly \a low: the cage must have the same

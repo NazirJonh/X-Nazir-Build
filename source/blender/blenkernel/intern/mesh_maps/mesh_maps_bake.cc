@@ -91,6 +91,10 @@ BLI_STATIC_ASSERT((MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_PACKING].flags &
                   "Packing composes other atlases");
 BLI_STATIC_ASSERT((MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_PACKING].flags & MESH_MAP_TYPE_SCALAR) == 0,
                   "Packing carries three values, it is not a scalar atlas");
+BLI_STATIC_ASSERT((MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_UV_BORDER].flags &
+                   (MESH_MAP_TYPE_SCALAR | MESH_MAP_TYPE_CPU_FILL)) ==
+                      (MESH_MAP_TYPE_SCALAR | MESH_MAP_TYPE_CPU_FILL),
+                  "The UV Border is a scalar distance field the CPU fills");
 BLI_STATIC_ASSERT(MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_NORMAL_WORLD].pass == SCE_PASS_NORMAL,
                   "The normals bake through the native normal pass");
 BLI_STATIC_ASSERT(MESH_MAP_BAKE_TYPE_INFOS[MA_MESH_MAP_POSITION].emit_tree_builder != nullptr,
@@ -963,6 +967,87 @@ void BKE_mesh_maps_bake_fill_thickness(const BakePixel *pixels,
       }
     }
   });
+}
+
+void BKE_mesh_maps_bake_fill_uv_border_pixels(const BakePixel *pixels,
+                                              const size_t pixels_num,
+                                              const int width,
+                                              const int height,
+                                              float *result)
+{
+  if (pixels == nullptr || result == nullptr || width <= 0 || height <= 0) {
+    return;
+  }
+  const int64_t grid_num = int64_t(width) * int64_t(height);
+  /* The slice is the tile's own linear grid, the layout the pixel populate wrote:
+   * #RE_bake_pixels_populate lays a tile's texels at pixel_array[offset + y * width + x], so the
+   * texel i of the slice is the column i % width of the row i / width. The covered mask reads
+   * that grid -- the pixel's uv carries barycentric weights, which is no position on the atlas
+   * at all -- and a texel a triangle covers is one the distance grows from the border of.
+   * Everything else seeds the transform at zero -- the border the mask reads. */
+  const int64_t texels_num = std::min<int64_t>(int64_t(pixels_num), grid_num);
+  Array<uint8_t> covered(grid_num, 0);
+  for (const int64_t i : IndexRange(texels_num)) {
+    covered[i] = (pixels[i].primitive_id >= 0) ? 1 : 0;
+  }
+
+  /* The chamfer distance to the nearest uncovered texel, the two-pass 3-4 approximation of the
+   * exact transform: three times the weight is the texel distance. The space past the tile's
+   * edge counts as uncovered one step away, so a tile covered whole still has a border at its
+   * rim rather than a zero-distance seam inside its own edge. */
+  constexpr uint32_t CHAMFER_UNSET = 0xFFFFFFFFu;
+  Array<uint32_t> chamfer(grid_num, CHAMFER_UNSET);
+  for (const int64_t i : IndexRange(grid_num)) {
+    if (!covered[i]) {
+      chamfer[i] = 0;
+    }
+  }
+  const auto sample = [&](const int x, const int y, const int weight) -> uint32_t {
+    if (x < 0 || x >= width || y < 0 || y >= height) {
+      /* The padding ring around the tile: a source one step from the texel reading it. */
+      return uint32_t(weight);
+    }
+    const uint32_t neighbour = chamfer[int64_t(y) * width + x];
+    return (neighbour == CHAMFER_UNSET) ? CHAMFER_UNSET : neighbour + uint32_t(weight);
+  };
+  for (const int y : IndexRange(height)) {
+    for (const int x : IndexRange(width)) {
+      uint32_t &cell = chamfer[int64_t(y) * width + x];
+      cell = std::min({cell,
+                       sample(x - 1, y, 3),
+                       sample(x, y - 1, 3),
+                       sample(x - 1, y - 1, 4),
+                       sample(x + 1, y - 1, 4)});
+    }
+  }
+  for (int y = height - 1; y >= 0; y--) {
+    for (int x = width - 1; x >= 0; x--) {
+      uint32_t &cell = chamfer[int64_t(y) * width + x];
+      cell = std::min({cell,
+                       sample(x + 1, y, 3),
+                       sample(x, y + 1, 3),
+                       sample(x + 1, y + 1, 4),
+                       sample(x - 1, y + 1, 4)});
+    }
+  }
+
+  /* Normalize by half the atlas width, not the whole one: the deepest point of a tile covered
+   * whole reads one, so the levels and the ramp see the full range instead of topping at a half.
+   * The value is the distance in UV units, independent of the atlas resolution. */
+  const float half_width = float(width) * 0.5f;
+  for (const int64_t i : IndexRange(texels_num)) {
+    if (pixels[i].primitive_id < 0) {
+      continue;
+    }
+    const uint32_t cell = chamfer[i];
+    const float distance_px = (cell == CHAMFER_UNSET) ? half_width : float(cell) / 3.0f;
+    const float value = std::min(distance_px / half_width, 1.0f);
+    float *destination = result + i * 4;
+    destination[0] = value;
+    destination[1] = value;
+    destination[2] = value;
+    destination[3] = 1.0f;
+  }
 }
 
 /* The vector half of the ray-marched fills (see #BKE_mesh_maps_bake_fill_thickness): the same

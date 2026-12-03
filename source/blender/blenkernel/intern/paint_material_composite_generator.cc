@@ -374,8 +374,12 @@ float paint_layer_generator_grunge_cpu_factor(const PaintMaterialCompositeGradie
       coordinate, gradient.params, generator_dimension_2d(gradient.space));
 }
 
-float paint_layer_generator_curvature_cpu_factor(const PaintMaterialCompositeGradient &gradient,
-                                                 const float3 &coordinate)
+/** The Curvature factor at one placed UV, before the global blur and the global range remap:
+ * the sizes accumulated, the micro detail the world-space normals add to the finest response,
+ * read through the mode, then the local brightness/contrast/inversion tail. The one per-tap
+ * formula the 9-tap blur averages and the graph spells node by node. */
+static float curvature_factor_at(const PaintMaterialCompositeGradient &gradient,
+                                 const float3 &coordinate)
 {
   const PaintMaterialMeshMapAtlas *atlas = gradient.mesh_map_atlas.atlas.get();
   if (atlas == nullptr || atlas->channels.is_empty() || atlas->width <= 0 || atlas->height <= 0) {
@@ -388,16 +392,45 @@ float paint_layer_generator_curvature_cpu_factor(const PaintMaterialCompositeGra
     }
     return mesh_map_atlas_sample(map, coordinate.x, coordinate.y, 0);
   };
-  const float blur = gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR];
-  /* The ladder: level zero is the atlas itself, level i is copy i-1. A missing level falls back
-   * to the atlas, so a partly baked ladder still reads the row's own curvature. */
-  float levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM];
-  levels[0] = sample_red(*atlas);
+  /* The sizes: the atlas itself and the six blurred levels. A level this payload does not carry
+   * -- no ladder, or one the describe refused as invalid -- answers the atlas's own response, so
+   * the whole accumulation reads the bake rather than a black or neutral placeholder. */
+  float level_reds[PAINT_LAYERS_CURVATURE_LEVELS_NUM];
+  bool level_present[PAINT_LAYERS_CURVATURE_LEVELS_NUM];
   for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
     const PaintMaterialMeshMapAtlas *level = gradient.mesh_map_levels[i].atlas.get();
-    levels[i + 1] = (level != nullptr) ? sample_red(*level) : levels[0];
+    level_present[i] = level != nullptr;
+    level_reds[i] = (level != nullptr) ? sample_red(*level) : 0.0f;
   }
-  const float bands[PAINT_LAYER_GEN_CURVATURE_BANDS_NUM] = {
+  float responses[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM];
+  paint_layer_generator_curvature_responses(
+      sample_red(*atlas), level_reds, level_present, responses);
+
+  /* The micro detail: the world-space normals beside the bake, sampled at four taps around the
+   * placed UV. A missing secondary atlas or a zero intensity leaves the finest response alone --
+   * the describe copies the normals only when the detail is on, and the graph builds no branch
+   * without the atlas. */
+  const float micro_intensity = gradient.params[PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY];
+  const PaintMaterialMeshMapAtlas *secondary = gradient.mesh_map_atlas_secondary.atlas.get();
+  if (micro_intensity > 0.0f && secondary != nullptr && secondary->channels_num >= 2 &&
+      secondary->width > 0 && secondary->height > 0)
+  {
+    const float radius = gradient.params[PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS];
+    const float scale = gradient.params[PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE];
+    const auto sample_normal = [&](const float u, const float v, const int channel) {
+      return mesh_map_atlas_sample(*secondary, u, v, channel) * 2.0f - 1.0f;
+    };
+    const float right_x = sample_normal(coordinate.x + radius, coordinate.y, 0);
+    const float left_x = sample_normal(coordinate.x - radius, coordinate.y, 0);
+    const float up_y = sample_normal(coordinate.x, coordinate.y + radius, 1);
+    const float down_y = sample_normal(coordinate.x, coordinate.y - radius, 1);
+    const float divergence = paint_layer_generator_curvature_micro_divergence(
+        right_x, left_x, up_y, down_y, scale);
+    responses[0] = paint_layer_generator_curvature_response_finest(
+        responses[0], divergence, micro_intensity);
+  }
+
+  const float weights[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM] = {
       gradient.params[PAINT_LAYER_GEN_CURVATURE_SHARP],
       gradient.params[PAINT_LAYER_GEN_CURVATURE_FINE],
       gradient.params[PAINT_LAYER_GEN_CURVATURE_SOFT],
@@ -405,54 +438,49 @@ float paint_layer_generator_curvature_cpu_factor(const PaintMaterialCompositeGra
       gradient.params[PAINT_LAYER_GEN_CURVATURE_LARGE],
       gradient.params[PAINT_LAYER_GEN_CURVATURE_BIG],
       gradient.params[PAINT_LAYER_GEN_CURVATURE_HUGE]};
-  float curvature = paint_layer_generator_curvature_bands(levels, bands, blur);
+  const float curvature = paint_layer_generator_curvature_factor(
+      responses, weights, int(gradient.params[PAINT_LAYER_GEN_CURVATURE_MODE]));
 
-  /* The micro curvature the secondary normal atlas adds: four neighbours at the reported radius,
-   * blended in by the intensity. A bake with no image at all reads as no micro detail; a tile the
-   * atlas does not hold blends the neutral half, the answer the graph's missing-tile colour gives,
-   * so a partly baked UDIM keeps the two sides in step. */
-  const float micro_intensity = gradient.params[PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY];
-  if (micro_intensity > 0.0f) {
-    const PaintMaterialMeshMapAtlas *secondary = gradient.mesh_map_atlas_secondary.atlas.get();
-    const bool has_tile = secondary != nullptr && secondary->channels_num >= 3 &&
-                          !secondary->channels.is_empty() && secondary->width > 0 &&
-                          secondary->height > 0;
-    if (has_tile || gradient.mesh_map_atlas_secondary_missing_tile) {
-      float micro = 0.5f;
-      if (has_tile) {
-        /* A full Global Blur widens the taps over the whole level span, the design's r_eff. */
-        const float radius =
-            gradient.params[PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS] *
-            (1.0f + PAINT_LAYERS_CURVATURE_MICRO_BLUR_GROWTH * blur *
-                        float(PAINT_LAYERS_CURVATURE_LEVELS_NUM));
-        const float u = coordinate.x;
-        const float v = coordinate.y;
-        float right[3];
-        float left[3];
-        float up[3];
-        float down[3];
-        for (const int c : IndexRange(3)) {
-          right[c] = mesh_map_atlas_sample(*secondary, u + radius, v, c);
-          left[c] = mesh_map_atlas_sample(*secondary, u - radius, v, c);
-          up[c] = mesh_map_atlas_sample(*secondary, u, v + radius, c);
-          down[c] = mesh_map_atlas_sample(*secondary, u, v - radius, c);
-        }
-        micro = paint_layer_generator_curvature_from_normals(
-            right, left, up, down, gradient.params[PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE]);
-      }
-      curvature += (micro - curvature) * clamp_f(micro_intensity, 0.0f, 1.0f);
-    }
-  }
-
-  curvature = paint_layer_generator_curvature_side(
-      curvature, int(gradient.params[PAINT_LAYER_GEN_CURVATURE_MODE]));
-  curvature = paint_layer_generator_levels_apply(
+  /* The local tail the row shares with every generator: brightness, contrast, inversion. The
+   * micro detail already sits in the finest response above; the global blur is the 9-tap
+   * post-pass. */
+  return paint_layer_generator_levels_apply(
       curvature,
       gradient.params[PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS],
       gradient.params[PAINT_LAYER_GEN_CURVATURE_CONTRAST],
       gradient.params[PAINT_LAYER_GEN_CURVATURE_INVERT] != 0.0f);
-  return paint_layer_generator_curvature_balance(
-      curvature, gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE]);
+}
+
+float paint_layer_generator_curvature_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                 const float3 &coordinate)
+{
+  const PaintMaterialMeshMapAtlas *atlas = gradient.mesh_map_atlas.atlas.get();
+  if (atlas == nullptr || atlas->channels.is_empty() || atlas->width <= 0 || atlas->height <= 0) {
+    return 0.0f;
+  }
+  /* The global blur: a 3x3 box of taps over the finished factor, one radius/2 apart. At zero the
+   * taps collapse onto the centre and the factor is read once; at any radius above zero all nine
+   * taps are averaged, the shape the graph builds. */
+  const float blur = std::clamp(gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR], 0.0f, 1.0f);
+  float curvature;
+  if (blur > 0.0f) {
+    const float step = paint_layer_generator_curvature_blur_radius(blur) * 0.5f;
+    float sum = 0.0f;
+    for (const int dy : {-1, 0, 1}) {
+      for (const int dx : {-1, 0, 1}) {
+        sum += curvature_factor_at(
+            gradient, coordinate + float3(float(dx) * step, float(dy) * step, 0.0f));
+      }
+    }
+    curvature = sum / 9.0f;
+  }
+  else {
+    curvature = curvature_factor_at(gradient, coordinate);
+  }
+  return paint_layer_generator_curvature_range_remap(
+      curvature,
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST]);
 }
 
 /** \} */

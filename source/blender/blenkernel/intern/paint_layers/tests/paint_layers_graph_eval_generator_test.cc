@@ -24,6 +24,8 @@
 #include "BKE_paint_layers_generator.hh"
 #include "BKE_paint_layers_generator_registry.hh"
 
+#include <cmath>
+
 #include "BLI_index_range.hh"
 #include "BLI_math_vector.h"
 #include "BLI_utildefines.h"
@@ -95,8 +97,9 @@ static bool sample_cpu_factor(PaintLayersGraphEvalTest &fixture,
   return BKE_paint_material_generator_sample(layers[0].gradient, x, y, 4, 4, rgba);
 }
 
-/** The value an atlas (or one of its levels) holds at a reference texel, read the way the
- * generator samples it: the Extend bilinear of the texel's own UV. */
+/** The atlas value at the \a x, \a y texel of the 4x4 reference grid, the coordinate the CPU
+ * sample and the graph's Texture Coordinate both read. It is not the atlas's own texel \a x, \a y
+ * when the atlas is larger than the grid. */
 static float atlas_texel_value(Image *image, const int x, const int y)
 {
   GraphInterpreter interpreter;
@@ -106,6 +109,34 @@ static float atlas_texel_value(Image *image, const int x, const int y)
                               (float(y) + 0.5f) / GraphInterpreter::kGridSize,
                               "Color")
       .r;
+}
+
+/** The value of the atlas's own texel (x, y), independent of the 4x4 reference grid. */
+static float atlas_pixel_value(Image *image, const int x, const int y)
+{
+  int width = 0;
+  int height = 0;
+  BKE_image_get_size(image, nullptr, &width, &height);
+  if (width <= 0 || height <= 0) {
+    return 0.0f;
+  }
+  GraphInterpreter interpreter;
+  return interpreter
+      .sample_image_extend_at(
+          image, (float(x) + 0.5f) / float(width), (float(y) + 0.5f) / float(height), "Color")
+      .r;
+}
+
+/**
+ * The atlas still holds the pixels the fixture wrote. A generated image whose buffer was
+ * regenerated from its blank colour reads as zero everywhere; the parity tests would then compare
+ * the CPU and the graph on an empty atlas and pass whatever the formula did.
+ */
+static void expect_atlas_kept(Image *image, const int x, const int y, const float expected)
+{
+  ASSERT_NE(image, nullptr);
+  EXPECT_NEAR(atlas_pixel_value(image, x, y), expected, 2.0f / 255.0f)
+      << "the atlas at " << x << "," << y << " no longer holds the written value";
 }
 
 /* -------------------------------------------------------------------- */
@@ -586,44 +617,12 @@ static Image *add_curvature_atlas(Main &bmain)
  * around a texel, so a constant colour reads as flat whatever the radius; a gradient moves the
  * value as the Global Blur widens the radius.
  */
-static Image *add_normal_gradient_atlas(Main &bmain, const int size)
-{
-  const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-  Image *image = BKE_image_add_generated(
-      &bmain, size, size, "WorldNormals", 32, false, IMA_GENTYPE_BLANK, black, false, true, false);
-  if (image == nullptr) {
-    return nullptr;
-  }
-  PaintLayersGraphEvalTest::make_image_data(image);
-  image->alpha_mode = IMA_ALPHA_STRAIGHT;
-  void *lock = nullptr;
-  ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
-  if (ibuf != nullptr) {
-    uchar *pixels = ibuf->byte_data_for_write();
-    if (pixels != nullptr) {
-      const int span = (size > 1) ? size - 1 : 1;
-      for (const int y : IndexRange(size)) {
-        for (const int x : IndexRange(size)) {
-          uchar *p = pixels + (int64_t(y) * size + x) * 4;
-          p[0] = uchar((float(x) / float(span)) * 255.0f);
-          p[1] = uchar((float(y) / float(span)) * 255.0f);
-          p[2] = 255;
-          p[3] = 255;
-        }
-      }
-    }
-    BKE_image_mark_dirty(image, ibuf);
-    BKE_image_release_ibuf(image, ibuf, lock);
-  }
-  return image;
-}
-
 /** A 4x4 Non-Color float atlas of distinct per-texel values; defined below the Curvature tests. */
 static Image *add_float_atlas(Main &bmain, const char *name, const float fill[4]);
 
 /**
  * A \a size-square Non-Color byte atlas whose red is a smooth diagonal ramp. Unlike the 4x4 atlas
- * the smaller tests read, this one really shrinks level from level, so the bands and the blur read
+ * the smaller tests read, this one really shrinks level from level, so the level responses read
  * values the atlas alone does not hold.
  */
 static Image *add_curvature_gradient_atlas(Main &bmain, const int size)
@@ -648,6 +647,111 @@ static Image *add_curvature_gradient_atlas(Main &bmain, const int size)
           p[0] = red;
           p[1] = red;
           p[2] = red;
+          p[3] = 255;
+        }
+      }
+      BKE_image_release_ibuf(image, ibuf, lock);
+    }
+  }
+  return image;
+}
+
+/**
+ * A 16x8 Non-Color byte atlas of the same diagonal ramp. It is deliberately not square, so the
+ * level ladder is refused and both sides keep reading the atlas -- the shape the fallback tests
+ * need: a regeneration cannot grow levels under the CPU's feet.
+ */
+static Image *add_nonsquare_curvature_atlas(Main &bmain)
+{
+  constexpr int width = 16;
+  constexpr int height = 8;
+  const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(&bmain,
+                                         width,
+                                         height,
+                                         "CurvatureNonSquare",
+                                         32,
+                                         false,
+                                         IMA_GENTYPE_BLANK,
+                                         black,
+                                         false,
+                                         true,
+                                         false);
+  if (image != nullptr) {
+    PaintLayersGraphEvalTest::make_image_data(image);
+    image->alpha_mode = IMA_ALPHA_STRAIGHT;
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+    if (ibuf != nullptr) {
+      uchar *pixels = ibuf->byte_data_for_write();
+      for (const int y : IndexRange(height)) {
+        for (const int x : IndexRange(width)) {
+          uchar *p = pixels + (int64_t(y) * width + x) * 4;
+          const float ramp = clamp_f(float(x + y) / (2.0f * float(width - 1)), 0.0f, 1.0f);
+          p[0] = uchar(ramp * 255.0f);
+          p[1] = uchar(ramp * 255.0f);
+          p[2] = uchar(ramp * 255.0f);
+          p[3] = 255;
+        }
+      }
+      BKE_image_release_ibuf(image, ibuf, lock);
+    }
+  }
+  return image;
+}
+
+/** A \a size-square Non-Color byte atlas of one grey everywhere, the neutral base the micro tests
+ * read so the term they check is not masked by the bake's own curvature. */
+static Image *add_solid_byte_atlas(Main &bmain, const char *name, const int size, const float grey)
+{
+  const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      &bmain, size, size, name, 32, false, IMA_GENTYPE_BLANK, black, false, true, false);
+  if (image != nullptr) {
+    PaintLayersGraphEvalTest::make_image_data(image);
+    image->alpha_mode = IMA_ALPHA_STRAIGHT;
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+    if (ibuf != nullptr) {
+      uchar *pixels = ibuf->byte_data_for_write();
+      const uchar value = uchar(clamp_f(grey, 0.0f, 1.0f) * 255.0f);
+      for (const int64_t i : IndexRange(int64_t(size) * size)) {
+        pixels[i * 4 + 0] = value;
+        pixels[i * 4 + 1] = value;
+        pixels[i * 4 + 2] = value;
+        pixels[i * 4 + 3] = 255;
+      }
+      BKE_image_release_ibuf(image, ibuf, lock);
+    }
+  }
+  return image;
+}
+
+/**
+ * A \a size-square Non-Color byte world-normal atlas: R grows with x and G with y, the two
+ * components the micro detail's central differences read; B and A stay full. A flat atlas reads
+ * as a zero divergence whatever the radius, so the gradient is what makes the term visible.
+ */
+static Image *add_normal_gradient_atlas(Main &bmain, const int size)
+{
+  const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      &bmain, size, size, "NormalGradient", 32, false, IMA_GENTYPE_BLANK, black, false, true,
+      false);
+  if (image != nullptr) {
+    PaintLayersGraphEvalTest::make_image_data(image);
+    image->alpha_mode = IMA_ALPHA_STRAIGHT;
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+    if (ibuf != nullptr) {
+      uchar *pixels = ibuf->byte_data_for_write();
+      const int span = (size > 1) ? size - 1 : 1;
+      for (const int y : IndexRange(size)) {
+        for (const int x : IndexRange(size)) {
+          uchar *p = pixels + (int64_t(y) * size + x) * 4;
+          p[0] = uchar(clamp_f(float(x) / float(span), 0.0f, 1.0f) * 255.0f);
+          p[1] = uchar(clamp_f(float(y) / float(span), 0.0f, 1.0f) * 255.0f);
+          p[2] = 255;
           p[3] = 255;
         }
       }
@@ -729,73 +833,42 @@ static Image *add_two_tile_curvature_atlas(Main &bmain, const int size)
   return image;
 }
 
-/** A \a size-square Non-Color float normal atlas holding only the base UDIM tile: the partly baked
- * UDIM the missing-tile rule is about. */
-static Image *add_single_tile_normal_atlas(Main &bmain, const int size)
+TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_the_modes_and_the_tail)
 {
-  const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-  Image *image = BKE_image_add_generated(&bmain,
-                                         size,
-                                         size,
-                                         "SingleTileNormals",
-                                         32,
-                                         true,
-                                         IMA_GENTYPE_BLANK,
-                                         black,
-                                         false,
-                                         true,
-                                         true);
-  if (image == nullptr) {
-    return nullptr;
-  }
-  PaintLayersGraphEvalTest::make_image_data(image);
-  image->alpha_mode = IMA_ALPHA_STRAIGHT;
-  ImageUser iuser;
-  BKE_imageuser_default(&iuser);
-  iuser.tile = PAINT_TILE_NUMBER_BASE;
-  void *lock = nullptr;
-  ImBuf *ibuf = BKE_image_acquire_ibuf(image, &iuser, &lock);
-  if (ibuf != nullptr) {
-    float *pixels = ibuf->float_data_for_write();
-    if (pixels != nullptr) {
-      for (const int64_t i : IndexRange(int64_t(size) * size)) {
-        pixels[i * 4 + 0] = 0.6f;
-        pixels[i * 4 + 1] = 0.4f;
-        pixels[i * 4 + 2] = 1.0f;
-        pixels[i * 4 + 3] = 1.0f;
-      }
-    }
-    BKE_image_release_ibuf(image, ibuf, lock);
-  }
-  return image;
-}
+  /* The row first: adding it is what mounts the kind's atlas slot and creates the row's bake maps,
+   * and a generated byte image written before that setup is regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
 
-TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_the_modes_and_the_levels)
-{
   Image *atlas = add_curvature_atlas(*this->bmain);
   ASSERT_NE(atlas, nullptr);
   ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
+  /* The ladder in place too: the modes and the local tail must agree whether the sizes read the
+   * atlas or their blurred levels. */
+  MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(*this->ma, MA_MESH_MAP_CURVATURE);
+  ASSERT_NE(slot, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_curvature_levels_ensure(*this->bmain, *this->ma, *slot));
 
-  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
-  ASSERT_NE(row, nullptr);
+  /* A blank atlas would make every comparison below pass over nothing. */
+  expect_atlas_kept(atlas, 1, 1, 9.0f / 25.0f);
   /* The bilinear taps and their sums are the one place the sides may drift: the graph filters the
    * image's own bytes, the CPU the copy of them, so a texel of rounding is the tolerance. */
   const float tolerance = 1e-5f;
 
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  /* The first graph build and composite pass must not have regenerated it either. */
+  expect_atlas_kept(atlas, 1, 1, 9.0f / 25.0f);
   const struct {
     const char *what;
     int param;
     float value;
   } vectors[] = {
+      {"edges", PAINT_LAYER_GEN_CURVATURE_MODE, float(PAINT_LAYER_GEN_CURVATURE_MODE_EDGES)},
       {"cavities", PAINT_LAYER_GEN_CURVATURE_MODE, float(PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES)},
       {"dual", PAINT_LAYER_GEN_CURVATURE_MODE, float(PAINT_LAYER_GEN_CURVATURE_MODE_DUAL)},
       {"unprocessed",
        PAINT_LAYER_GEN_CURVATURE_MODE,
        float(PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED)},
-      {"edges again",
-       PAINT_LAYER_GEN_CURVATURE_MODE,
-       float(PAINT_LAYER_GEN_CURVATURE_MODE_EDGES)},
       {"brightness full", PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS, 1.0f},
       {"brightness low", PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS, -1.0f},
       {"contrast flat", PAINT_LAYER_GEN_CURVATURE_CONTRAST, 0.0f},
@@ -822,75 +895,17 @@ TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_the_modes_and_the_levels)
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
   set_param_int(*row, PAINT_LAYER_GEN_CURVATURE_INVERT, 0);
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
-
-  /* The new sliders are read on their own: the placement and the levels tail go back to their
-   * defaults first, so the clamped tail cannot hide a disagreement. */
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS, 0.0f);
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_CONTRAST, 1.0f);
-  set_param(*row, PAINT_LAYER_GEN_SCALE, 1.0f);
-  set_param(*row, PAINT_LAYER_GEN_OFFSET_X, 0.0f);
-
-  /* Micro reads the world normals beside the curvature: the vector atlas is in place before the
-   * loop, the radius wide enough that the central differences move the value. */
-  const float normals_fill[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-  Image *normals = add_float_atlas(*this->bmain, "WorldNormals", normals_fill);
-  ASSERT_NE(normals, nullptr);
-  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_NORMAL_WORLD, normals));
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS, 0.25f);
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE, 1.0f);
-
-  /* Every new slider, one at a time over the defaults: each band weight at zero and at twice its
-   * default, the blur and the balance half way, and the micro details on. */
-  const auto reset_new_params = [&]() {
-    for (const int index : {PAINT_LAYER_GEN_CURVATURE_SHARP,
-                            PAINT_LAYER_GEN_CURVATURE_FINE,
-                            PAINT_LAYER_GEN_CURVATURE_SOFT,
-                            PAINT_LAYER_GEN_CURVATURE_MEDIUM,
-                            PAINT_LAYER_GEN_CURVATURE_LARGE,
-                            PAINT_LAYER_GEN_CURVATURE_BIG,
-                            PAINT_LAYER_GEN_CURVATURE_HUGE}) {
-      set_param(*row, index, 1.0f);
-    }
-    set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 0.0f);
-    set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.0f);
-    set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, 0.0f);
-  };
-  const struct {
-    const char *what;
-    int param;
-    float value;
-  } new_vectors[] = {
-      {"sharp 0", PAINT_LAYER_GEN_CURVATURE_SHARP, 0.0f},
-      {"sharp 2", PAINT_LAYER_GEN_CURVATURE_SHARP, 2.0f},
-      {"fine 0", PAINT_LAYER_GEN_CURVATURE_FINE, 0.0f},
-      {"fine 2", PAINT_LAYER_GEN_CURVATURE_FINE, 2.0f},
-      {"soft 0", PAINT_LAYER_GEN_CURVATURE_SOFT, 0.0f},
-      {"soft 2", PAINT_LAYER_GEN_CURVATURE_SOFT, 2.0f},
-      {"medium 0", PAINT_LAYER_GEN_CURVATURE_MEDIUM, 0.0f},
-      {"medium 2", PAINT_LAYER_GEN_CURVATURE_MEDIUM, 2.0f},
-      {"large 0", PAINT_LAYER_GEN_CURVATURE_LARGE, 0.0f},
-      {"large 2", PAINT_LAYER_GEN_CURVATURE_LARGE, 2.0f},
-      {"big 0", PAINT_LAYER_GEN_CURVATURE_BIG, 0.0f},
-      {"big 2", PAINT_LAYER_GEN_CURVATURE_BIG, 2.0f},
-      {"huge 0", PAINT_LAYER_GEN_CURVATURE_HUGE, 0.0f},
-      {"huge 2", PAINT_LAYER_GEN_CURVATURE_HUGE, 2.0f},
-      {"blur half", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 0.5f},
-      {"balance up", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.5f},
-      {"balance down", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, -0.5f},
-      {"micro half", PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, 0.5f},
-  };
-  for (const auto &vector : new_vectors) {
-    SCOPED_TRACE(vector.what);
-    reset_new_params();
-    set_param(*row, vector.param, vector.value);
-    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
-  }
 }
 
-TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_the_bands_and_global_blur)
+TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_the_weights_and_the_levels)
 {
+  /* The row first: its Add creates the bake maps, and a generated byte atlas written before that
+   * setup is regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+
   /* A ladder that really shrinks: the 16x16 atlas makes every level a wider blur than the one
-   * before it, so a band weight and the global blur both move the value. */
+   * before it, so a weight reads a response the atlas alone does not hold. */
   Image *atlas = add_curvature_gradient_atlas(*this->bmain, 16);
   ASSERT_NE(atlas, nullptr);
   ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
@@ -898,122 +913,308 @@ TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_the_bands_and_global_blur
   ASSERT_NE(slot, nullptr);
   ASSERT_TRUE(BKE_mesh_maps_curvature_levels_ensure(*this->bmain, *this->ma, *slot));
 
-  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
-  ASSERT_NE(row, nullptr);
+  /* The gradient the levels and the weights are held against must survive the setup. */
+  expect_atlas_kept(atlas, 1, 1, 2.0f / 30.0f);
   const float tolerance = 1e-5f;
-  const int bands[] = {PAINT_LAYER_GEN_CURVATURE_SHARP,
-                       PAINT_LAYER_GEN_CURVATURE_FINE,
-                       PAINT_LAYER_GEN_CURVATURE_SOFT,
-                       PAINT_LAYER_GEN_CURVATURE_MEDIUM,
-                       PAINT_LAYER_GEN_CURVATURE_LARGE,
-                       PAINT_LAYER_GEN_CURVATURE_BIG,
-                       PAINT_LAYER_GEN_CURVATURE_HUGE};
-  const float blurs[] = {0.0f, 0.5f, 1.0f};
+  const int weights[] = {PAINT_LAYER_GEN_CURVATURE_SHARP,
+                         PAINT_LAYER_GEN_CURVATURE_FINE,
+                         PAINT_LAYER_GEN_CURVATURE_SOFT,
+                         PAINT_LAYER_GEN_CURVATURE_MEDIUM,
+                         PAINT_LAYER_GEN_CURVATURE_LARGE,
+                         PAINT_LAYER_GEN_CURVATURE_BIG,
+                         PAINT_LAYER_GEN_CURVATURE_HUGE};
+  const auto reset_weights = [&]() {
+    for (const int i : IndexRange(PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM)) {
+      set_param(*row, weights[i], PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[i]);
+    }
+  };
 
-  /* Every band at one: the telescopes cancel, so the row reads the blurred background alone --
-   * L_(blur * levels), the atlas only while the blur is zero. */
-  for (const float blur : blurs) {
-    SCOPED_TRACE(blur);
-    set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, blur);
-    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
-  }
-
-  /* Every band at zero: the blurred background alone remains. */
-  for (const int index : bands) {
+  /* Every weight at zero: both accumulators stay empty, so Edges is black. */
+  for (const int index : weights) {
     set_param(*row, index, 0.0f);
   }
-  for (const float blur : blurs) {
-    SCOPED_TRACE(blur);
-    set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, blur);
-    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
-  }
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  expect_atlas_kept(atlas, 1, 1, 2.0f / 30.0f);
+  float rgba[4];
+  ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 2, rgba));
+  EXPECT_NEAR(rgba[0], 0.0f, 1e-5f);
 
-  /* One band read twice, the others at one: its telescope is doubled. */
-  for (const int index : bands) {
+  /* Every weight at one: the full ladder accumulates. */
+  for (const int index : weights) {
     set_param(*row, index, 1.0f);
   }
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_SHARP, 2.0f);
-  for (const float blur : blurs) {
-    SCOPED_TRACE(blur);
-    set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, blur);
-    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+
+  /* Each weight at the extremes and at the half, the others at their defaults. */
+  for (const int index : weights) {
+    for (const float value : {0.0f, 0.5f, 1.0f}) {
+      SCOPED_TRACE(::testing::Message() << "weight " << index << " = " << value);
+      reset_weights();
+      set_param(*row, index, value);
+      expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+    }
   }
+
+  /* The default falloff reads a mask the all-zero weights do not: the sizes matter. */
+  reset_weights();
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  float default_rgba[4];
+  ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 2, default_rgba));
+  EXPECT_GT(fabsf(default_rgba[0] - rgba[0]), 1e-4f);
 }
 
-TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_the_global_balance)
-{
-  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(
-      *this->ma, MA_MESH_MAP_CURVATURE, add_curvature_atlas(*this->bmain)));
-  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
-  ASSERT_NE(row, nullptr);
-  const float tolerance = 1e-5f;
-  for (const float balance : {0.5f, -0.5f}) {
-    SCOPED_TRACE(balance);
-    set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, balance);
-    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
-  }
-}
-
+/**
+ * The micro detail: the world-space normals read at four taps around the placed UV, decoded to
+ * -1..1, their central differences scaled into the signed term the finest response adds before the
+ * accumulation. The radius is a value input like the intensity, and the intensity at zero must read
+ * neutral; a gradient normal atlas makes a flat read impossible.
+ */
 TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_the_micro_details)
 {
-  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(
-      *this->ma, MA_MESH_MAP_CURVATURE, add_curvature_atlas(*this->bmain)));
-  /* The world normals are a vector map with a real gradient over both axes, so the central
-   * differences of the four taps are non-zero and move as the Global Blur widens the radius. */
+  /* The row first: adding it is what mounts the kind's atlas slot, and a generated image written
+   * before that mount can be regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+  Image *atlas = add_solid_byte_atlas(*this->bmain, "CurvatureFlat", 16, 0.5f);
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
+  MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(*this->ma, MA_MESH_MAP_CURVATURE);
+  ASSERT_NE(slot, nullptr);
   Image *normals = add_normal_gradient_atlas(*this->bmain, 16);
   ASSERT_NE(normals, nullptr);
   ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_NORMAL_WORLD, normals));
+  expect_atlas_kept(atlas, 1, 1, 0.5f);
 
-  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
-  ASSERT_NE(row, nullptr);
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, 0.5f);
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS, 0.25f);
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS, 0.05f);
   set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE, 1.0f);
-  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 1e-5f);
+  const float tolerance = 1e-5f;
 
-  /* Global Blur widens the taps (`r_eff`), so the CPU and the graph have to grow the radius by the
-   * same factor, and the intensity still gates the whole branch at both ends. With every band at
-   * zero and no ladder built here, the bands read the atlas at any blur, so whatever moves below is
-   * the micro term alone. */
-  for (const int index : {PAINT_LAYER_GEN_CURVATURE_SHARP,
-                          PAINT_LAYER_GEN_CURVATURE_FINE,
+  const auto intensity_sweep = [&]() {
+    for (const float intensity : {0.0f, 0.5f, 1.0f}) {
+      SCOPED_TRACE(testing::Message() << "intensity " << intensity);
+      set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, intensity);
+      expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+    }
+  };
+
+  /* Without a ladder every size reads the atlas; with one, the six blurred levels join the
+   * finest response the micro term rides. Both shapes read the same taps. */
+  ASSERT_FALSE(BKE_mesh_maps_curvature_levels_valid(*slot));
+  intensity_sweep();
+  ASSERT_TRUE(BKE_mesh_maps_curvature_levels_ensure(*this->bmain, *this->ma, *slot));
+  intensity_sweep();
+  /* Neither the level build nor the graph pass may have regenerated the atlas. */
+  expect_atlas_kept(atlas, 1, 1, 0.5f);
+
+  /* The term is not a no-op: at the sharpest size alone, with the other weights at zero so the
+   * screen union cannot saturate, the same texel reads a different mask at the two ends. */
+  for (const int index : {PAINT_LAYER_GEN_CURVATURE_FINE,
                           PAINT_LAYER_GEN_CURVATURE_SOFT,
                           PAINT_LAYER_GEN_CURVATURE_MEDIUM,
                           PAINT_LAYER_GEN_CURVATURE_LARGE,
                           PAINT_LAYER_GEN_CURVATURE_BIG,
-                          PAINT_LAYER_GEN_CURVATURE_HUGE}) {
+                          PAINT_LAYER_GEN_CURVATURE_HUGE})
+  {
     set_param(*row, index, 0.0f);
   }
-  const float narrow_radius = 0.05f;
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS, narrow_radius);
-  float narrow = 0.0f;
-  for (const float blur : {0.0f, 1.0f}) {
-    for (const float intensity : {0.0f, 1.0f}) {
-      SCOPED_TRACE(::testing::Message() << "blur " << blur << " intensity " << intensity);
-      set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, blur);
-      set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, intensity);
-      expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 1e-5f);
-      if (intensity == 1.0f) {
-        float rgba[4];
-        ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 2, rgba));
-        if (blur == 0.0f) {
-          narrow = rgba[0];
-        }
-        else {
-          /* A full blur multiplies the radius by 1 + levels, so the micro term must move. */
-          EXPECT_GT(fabsf(rgba[0] - narrow), 1e-4f);
-        }
-      }
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_SHARP, 1.0f);
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, 0.0f);
+  float plain[4];
+  ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 3, plain));
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, 1.0f);
+  float detailed[4];
+  ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 3, detailed));
+  EXPECT_GT(fabsf(detailed[0] - plain[0]), 1e-4f)
+      << "plain " << plain[0] << " detailed " << detailed[0];
+}
+
+/** A missing normal atlas is not an error: the micro branch is absent on both sides, so the
+ * intensity cannot move the factor. */
+TEST_F(PaintLayersGraphEvalTest, curvature_without_normals_leaves_the_micro_off)
+{
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+  Image *atlas = add_solid_byte_atlas(*this->bmain, "CurvatureFlat", 16, 0.5f);
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
+
+  expect_atlas_kept(atlas, 1, 1, 0.5f);
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS, 0.05f);
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE, 1.0f);
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, 0.0f);
+
+  float plain[4];
+  ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 3, plain));
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, 1.0f);
+  float detailed[4];
+  ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 3, detailed));
+  EXPECT_NEAR(detailed[0], plain[0], 1e-6f);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 1e-5f);
+  expect_atlas_kept(atlas, 1, 1, 0.5f);
+}
+
+TEST_F(PaintLayersGraphEvalTest, curvature_parity_without_levels_falls_back_to_the_atlas)
+{
+  /* The row first: its Add creates the bake maps, and a generated byte atlas written before that
+   * setup is regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+
+  /* A gradient atlas with no ladder built: every size must answer the atlas's own response on
+   * both sides, not a black or neutral level. The atlas is not square, so the ladder stays
+   * refused even across the graph's regeneration. */
+  Image *atlas = add_nonsquare_curvature_atlas(*this->bmain);
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
+  MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(*this->ma, MA_MESH_MAP_CURVATURE);
+  ASSERT_NE(slot, nullptr);
+  ASSERT_FALSE(BKE_mesh_maps_curvature_levels_valid(*slot));
+
+  expect_atlas_kept(atlas, 1, 1, 2.0f / 30.0f);
+  const float tolerance = 1e-5f;
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  expect_atlas_kept(atlas, 1, 1, 2.0f / 30.0f);
+  for (const int mode : {PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES,
+                         PAINT_LAYER_GEN_CURVATURE_MODE_DUAL,
+                         PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED}) {
+    SCOPED_TRACE(mode);
+    set_param_int(*row, PAINT_LAYER_GEN_CURVATURE_MODE, mode);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  /* The global blur and range remap fall back the same way: every tap reads the atlas when no
+   * ladder exists. */
+  for (const float blur : {0.5f, 1.0f}) {
+    SCOPED_TRACE(testing::Message() << "blur " << blur);
+    set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, blur);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  for (const float balance : {0.5f, -0.5f, 1.0f, -1.0f}) {
+    SCOPED_TRACE(testing::Message() << "balance " << balance);
+    set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, balance);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.0f);
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST, 1.0f);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
+/**
+ * The parity must read the atlas's pixels, not merely agree on whatever the atlas happens to hold:
+ * repainting the generated atlas with a different ramp has to move both the CPU factor and the
+ * graph, or the parity tests above would pass over a blank regenerated image.
+ */
+TEST_F(PaintLayersGraphEvalTest, curvature_parity_follows_the_atlas_pixels)
+{
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+  /* Not square, so the ladder stays refused and both sides read the atlas whose pixels the test
+   * repaints. */
+  Image *atlas = add_nonsquare_curvature_atlas(*this->bmain);
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
+  expect_atlas_kept(atlas, 2, 2, 4.0f / 30.0f);
+
+  const float tolerance = 1e-5f;
+  float before[4];
+  ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 2, before));
+  const RGBA graph_before = graph_pixel(PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 2);
+  EXPECT_NEAR(graph_before.r, before[0], tolerance);
+
+  /* Repaint the very same generated image with the inverted ramp, then mark it the way a bake's
+   * commit does: the atlas copy keys on the pixel version, so without the mark the CPU would keep
+   * the old raster and the check would pass on a stale copy. */
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(atlas, nullptr, &lock);
+  ASSERT_NE(ibuf, nullptr);
+  uchar *pixels = ibuf->byte_data_for_write();
+  ASSERT_NE(pixels, nullptr);
+  const int span = 15;
+  for (const int y : IndexRange(8)) {
+    for (const int x : IndexRange(16)) {
+      const float ramp = 1.0f - clamp_f((float(x) + float(y)) / (float(span) * 2.0f), 0.0f, 1.0f);
+      uchar *p = pixels + (int64_t(y) * 16 + x) * 4;
+      p[0] = uchar(ramp * 255.0f);
+      p[1] = uchar(ramp * 255.0f);
+      p[2] = uchar(ramp * 255.0f);
+      p[3] = 255;
     }
   }
+  BKE_image_mark_dirty(atlas, ibuf);
+  BKE_image_release_ibuf(atlas, ibuf, lock);
+  BKE_image_partial_update_mark_full_update(atlas);
+
+  expect_atlas_kept(atlas, 2, 2, 26.0f / 30.0f);
+  float after[4];
+  ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 2, after));
+  const RGBA graph_after = graph_pixel(PAINT_MATERIAL_CHANNEL_BASE_COLOR, 2, 2);
+  EXPECT_GT(fabsf(after[0] - before[0]), 1e-3f)
+      << "the CPU factor did not follow the repainted atlas: " << before[0] << " -> " << after[0];
+  EXPECT_GT(fabsf(graph_after.r - graph_before.r), 1e-3f)
+      << "the graph did not follow the repainted atlas: " << graph_before.r << " -> "
+      << graph_after.r;
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
+TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_the_global_blur_balance_and_contrast)
+{
+  /* The row first: its Add creates the bake maps, and a generated byte atlas written before that
+   * setup is regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+
+  /* A ladder that really shrinks: the 9-tap blur reads its taps through the level images, so a
+   * blur over an atlas whose levels differ from it is the real check. */
+  Image *atlas = add_curvature_gradient_atlas(*this->bmain, 16);
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
+  MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(*this->ma, MA_MESH_MAP_CURVATURE);
+  ASSERT_NE(slot, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_curvature_levels_ensure(*this->bmain, *this->ma, *slot));
+
+  expect_atlas_kept(atlas, 1, 1, 2.0f / 30.0f);
+  const float tolerance = 1e-5f;
+
+  /* The blur, balance and contrast extremes, one at a time over the defaults. */
+  const struct {
+    const char *what;
+    int param;
+    float value;
+  } vectors[] = {
+      {"blur half", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 0.5f},
+      {"blur full", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 1.0f},
+      {"blur off", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 0.0f},
+      {"balance +0.5", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.5f},
+      {"balance -0.5", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, -0.5f},
+      {"balance +1", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 1.0f},
+      {"balance -1", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, -1.0f},
+      {"contrast 0.5", PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST, 0.5f},
+      {"contrast 1", PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST, 1.0f},
+  };
+  for (const auto &vector : vectors) {
+    SCOPED_TRACE(vector.what);
+    set_param(*row, vector.param, vector.value);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  expect_atlas_kept(atlas, 1, 1, 2.0f / 30.0f);
+
+  /* The extremes together, the step branch of the remap. */
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 1.0f);
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 1.0f);
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST, 1.0f);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
 }
 
 /**
  * The CPU copy names its tile and the graph picks one by the UV's integer part: the two have to
- * read the same raster for every tile, level zero and the ladder alike.
+ * read the same raster for every tile, the atlas and the ladder alike.
  */
 TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_a_second_udim_tile)
 {
+  /* The row first: its Add creates the bake maps, and a generated byte atlas written before that
+   * setup is regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+
   Image *atlas = add_two_tile_curvature_atlas(*this->bmain, 16);
   ASSERT_NE(atlas, nullptr);
   ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
@@ -1021,12 +1222,10 @@ TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_a_second_udim_tile)
   ASSERT_NE(slot, nullptr);
   ASSERT_TRUE(BKE_mesh_maps_curvature_levels_ensure(*this->bmain, *this->ma, *slot));
 
-  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
-  ASSERT_NE(row, nullptr);
-  /* A blur and two bands off make the ladder's own tile matter, not only level zero. */
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 0.5f);
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_SHARP, 0.0f);
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_FINE, 0.0f);
+  expect_atlas_kept(atlas, 1, 1, 0.2f);
+  /* Weights that make the ladder's own tile matter, not only the atlas. */
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_FINE, 0.5f);
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_SOFT, 0.0f);
 
   const float tolerance = 1e-5f;
   for (const int tile : {0, 1}) {
@@ -1054,162 +1253,157 @@ TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_a_second_udim_tile)
       EXPECT_NEAR(graph.b, rgba[2], tolerance) << "texel " << x << "," << y;
     }
   }
+  expect_atlas_kept(atlas, 1, 1, 0.2f);
   this->uv_offset_x = 0.0f;
 }
 
-/**
- * A normal atlas that holds the base tile only: the graph's missing-tile sentinel has no central
- * difference, so the micro branch blends the neutral half. The CPU must do the same instead of
- * dropping the micro detail when its copy of the tile is empty.
- */
-TEST_F(PaintLayersGraphEvalTest, curvature_missing_normal_tile_blends_the_neutral_half)
+TEST(PaintLayersCurvatureRange, range_remap_identity_and_collapsed_ranges)
 {
-  Image *atlas = add_two_tile_curvature_atlas(*this->bmain, 16);
-  ASSERT_NE(atlas, nullptr);
-  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
-  Image *normals = add_single_tile_normal_atlas(*this->bmain, 4);
-  ASSERT_NE(normals, nullptr);
-  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_NORMAL_WORLD, normals));
+  const auto expect = [](const float value,
+                         const float balance,
+                         const float contrast,
+                         const float want) {
+    SCOPED_TRACE(testing::Message()
+                 << "value " << value << " balance " << balance << " contrast " << contrast);
+    const float got = paint_layer_generator_curvature_range_remap(value, balance, contrast);
+    EXPECT_TRUE(std::isfinite(got));
+    EXPECT_NEAR(got, want, 1e-6f);
+  };
 
-  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
-  ASSERT_NE(row, nullptr);
-  set_param_int(*row,
-                PAINT_LAYER_GEN_CURVATURE_MODE,
-                int(PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED));
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, 0.5f);
-  /* Narrow enough that every tap stays in the second tile, which has no normal bake. */
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS, 0.1f);
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE, 1.0f);
+  /* No balance and no contrast: the identity. */
+  expect(0.0f, 0.0f, 0.0f, 0.0f);
+  expect(0.25f, 0.0f, 0.0f, 0.25f);
+  expect(0.5f, 0.0f, 0.0f, 0.5f);
+  expect(1.0f, 0.0f, 0.0f, 1.0f);
 
-  this->uv_offset_x = 1.0f;
-  Vector<PaintMaterialCompositeImageLayer> layers;
-  ASSERT_TRUE(BKE_paint_layers_composite_image_layers(*this->ma,
-                                                      PAINT_MATERIAL_CHANNEL_BASE_COLOR,
-                                                      layers,
-                                                      false,
-                                                      nullptr,
-                                                      nullptr,
-                                                      PAINT_TILE_NUMBER_BASE + 1));
-  ASSERT_FALSE(layers.is_empty());
-  ASSERT_TRUE(layers[0].gradient.enabled);
-  const PaintMaterialCompositeGradient generator = layers[0].gradient;
-  /* The same row with the micro detail off: the raw curvature the neutral half is blended over. */
-  PaintMaterialCompositeGradient plain = generator;
-  plain.params[PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY] = 0.0f;
+  /* A positive balance keeps 0..0.5, so the middle lands on half of it. */
+  expect(0.0f, 0.5f, 0.0f, 0.0f);
+  expect(0.25f, 0.5f, 0.0f, 0.5f);
+  expect(0.5f, 0.5f, 0.0f, 1.0f);
+  expect(0.75f, 0.5f, 0.0f, 1.0f);
 
-  for (const int t : IndexRange(kParityTexelsNum)) {
-    const int x = kParityTexels[t][0];
-    const int y = kParityTexels[t][1];
-    float with_micro[4];
-    float without_micro[4];
-    ASSERT_TRUE(BKE_paint_material_generator_sample(generator, x, y, 4, 4, with_micro));
-    ASSERT_TRUE(BKE_paint_material_generator_sample(plain, x, y, 4, 4, without_micro));
-    EXPECT_NEAR(with_micro[0], without_micro[0] + (0.5f - without_micro[0]) * 0.5f, 1e-5f)
-        << "texel " << x << "," << y;
-    const RGBA graph = graph_pixel(PAINT_MATERIAL_CHANNEL_BASE_COLOR, x, y);
-    EXPECT_NEAR(graph.r, with_micro[0], 1e-5f) << "texel " << x << "," << y;
-    EXPECT_NEAR(graph.g, with_micro[1], 1e-5f) << "texel " << x << "," << y;
-    EXPECT_NEAR(graph.b, with_micro[2], 1e-5f) << "texel " << x << "," << y;
-  }
-  this->uv_offset_x = 0.0f;
+  /* A negative balance keeps 0.5..1. */
+  expect(0.5f, -0.5f, 0.0f, 0.0f);
+  expect(0.75f, -0.5f, 0.0f, 0.5f);
+  expect(1.0f, -0.5f, 0.0f, 1.0f);
+
+  /* Contrast narrows the range around its middle, 0.5 keeping 0.25..0.75. */
+  expect(0.0f, 0.0f, 0.5f, 0.0f);
+  expect(0.25f, 0.0f, 0.5f, 0.0f);
+  expect(0.5f, 0.0f, 0.5f, 0.5f);
+  expect(0.75f, 0.0f, 0.5f, 1.0f);
+  expect(1.0f, 0.0f, 0.5f, 1.0f);
+
+  /* A collapsed range is the step around the middle, never a division by zero. */
+  expect(0.0f, 1.0f, 0.0f, 1.0f);
+  expect(0.5f, 1.0f, 0.0f, 1.0f);
+  expect(1.0f, 1.0f, 0.0f, 1.0f);
+  expect(0.0f, -1.0f, 0.0f, 0.0f);
+  expect(0.999f, -1.0f, 0.0f, 0.0f);
+  expect(1.0f, -1.0f, 0.0f, 1.0f);
+  expect(0.49f, 0.0f, 1.0f, 0.0f);
+  expect(0.5f, 0.0f, 1.0f, 1.0f);
+  expect(0.75f, 0.0f, 1.0f, 1.0f);
+
+  /* The parameters clamp to their ranges: an overdriven contrast is one, a negative one is zero. */
+  expect(0.25f, 0.0f, 2.0f, 0.0f);
+  expect(0.25f, 0.0f, -1.0f, 0.25f);
+
+  /* The blur radius: 72 texels at 2K, clamped to the normalized 0..1 blur. */
+  EXPECT_FLOAT_EQ(paint_layer_generator_curvature_blur_radius(0.0f), 0.0f);
+  EXPECT_NEAR(paint_layer_generator_curvature_blur_radius(0.5f), 36.0f / 2048.0f, 1e-9f);
+  EXPECT_NEAR(paint_layer_generator_curvature_blur_radius(1.0f), 72.0f / 2048.0f, 1e-9f);
+  EXPECT_NEAR(paint_layer_generator_curvature_blur_radius(2.0f), 72.0f / 2048.0f, 1e-9f);
 }
 
 TEST_F(PaintLayersGraphEvalTest, curvature_defaults_match_the_bake)
 {
-  /* A ladder that really shrinks, so the defaults are checked with bands and levels present and
-   * not only on the atlas alone. */
+  /* The row first: its Add creates the bake maps, and a generated byte atlas written before that
+   * setup is regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+
+  /* A ladder that really shrinks, so the defaults are checked with the levels present and not
+   * only on the atlas alone. */
   Image *atlas = add_curvature_gradient_atlas(*this->bmain, 16);
   ASSERT_NE(atlas, nullptr);
   ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
 
-  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
-  ASSERT_NE(row, nullptr);
-  ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_SHARP), 1.0f);
+  expect_atlas_kept(atlas, 1, 1, 2.0f / 30.0f);
+  for (const int i : IndexRange(PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM)) {
+    ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_SHARP + i),
+                    PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[i]);
+  }
+  ASSERT_EQ(int(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MODE)),
+            int(PAINT_LAYER_GEN_CURVATURE_MODE_EDGES));
   ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR), 0.0f);
   ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE), 0.0f);
+  ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST), 0.0f);
   ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY),
                   0.0f);
 
   const int mode = int(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MODE));
   const float brightness = paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS);
   const float contrast = paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_CONTRAST);
+  const float balance = paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE);
+  const float global_contrast = paint_layer_kind_param_get(
+      *row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST);
   const bool invert = paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_INVERT) != 0.0f;
+  float weights[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM];
+  for (const int i : IndexRange(PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM)) {
+    weights[i] = paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_SHARP + i);
+  }
 
   const auto check = [&](const char *what) {
     SCOPED_TRACE(what);
     for (const int t : IndexRange(kParityTexelsNum)) {
       const int x = kParityTexels[t][0];
       const int y = kParityTexels[t][1];
-      /* All the weights at one make the telescopes add back up to the atlas, so the CPU factor
-       * the row reads is exactly the baked Curvature value through the one shared tail. */
-      const float expected = paint_layer_generator_curvature_apply(
-          atlas_texel_value(atlas, x, y), mode, brightness, contrast, invert);
+      /* No ladder: every size answers the atlas's own response. */
+      float responses[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM];
+      const float response = paint_layer_generator_curvature_response_atlas(
+          atlas_texel_value(atlas, x, y));
+      for (float &value : responses) {
+        value = response;
+      }
+      const float expected = paint_layer_generator_curvature_range_remap(
+          paint_layer_generator_levels_apply(paint_layer_generator_curvature_factor(
+                                                 responses, weights, mode),
+                                             brightness,
+                                             contrast,
+                                             invert),
+          balance,
+          global_contrast);
       float rgba[4];
       ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, x, y, rgba));
       EXPECT_NEAR(rgba[0], expected, 1e-5f) << "texel " << x << "," << y;
     }
-    /* And the graph lays the same number the CPU does. */
-    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 1e-5f);
   };
 
-  /* No ladder yet: every level reads the atlas, which is the same value. */
+  /* No ladder yet: every size reads the atlas, which is the same response. */
   check("without levels");
 
+  /* With a ladder the sizes read their levels; the defaults still keep the graph and the CPU in
+   * step (the exact per-level arithmetic is the weights test's job). */
   MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(*this->ma, MA_MESH_MAP_CURVATURE);
   ASSERT_NE(slot, nullptr);
   ASSERT_TRUE(BKE_mesh_maps_curvature_levels_ensure(*this->bmain, *this->ma, *slot));
-  check("with levels");
-}
-
-TEST_F(PaintLayersGraphEvalTest,
-       curvature_all_band_weights_zero_and_full_blur_lay_the_last_level)
-{
-  Image *atlas = add_curvature_gradient_atlas(*this->bmain, 16);
-  ASSERT_NE(atlas, nullptr);
-  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
-  MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(*this->ma, MA_MESH_MAP_CURVATURE);
-  ASSERT_NE(slot, nullptr);
-  ASSERT_TRUE(BKE_mesh_maps_curvature_levels_ensure(*this->bmain, *this->ma, *slot));
-
-  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
-  ASSERT_NE(row, nullptr);
-  for (const int index : {PAINT_LAYER_GEN_CURVATURE_SHARP,
-                          PAINT_LAYER_GEN_CURVATURE_FINE,
-                          PAINT_LAYER_GEN_CURVATURE_SOFT,
-                          PAINT_LAYER_GEN_CURVATURE_MEDIUM,
-                          PAINT_LAYER_GEN_CURVATURE_LARGE,
-                          PAINT_LAYER_GEN_CURVATURE_BIG,
-                          PAINT_LAYER_GEN_CURVATURE_HUGE}) {
-    set_param(*row, index, 0.0f);
-  }
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 1.0f);
-  /* Unprocessed reads the level itself, so the comparison below is the level's value and not its
-   * side through a mode. */
-  set_param_int(*row,
-                PAINT_LAYER_GEN_CURVATURE_MODE,
-                int(PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED));
-
-  Image *smoothest = BKE_mesh_maps_curvature_level_image(*slot, PAINT_LAYERS_CURVATURE_LEVELS_NUM);
-  ASSERT_NE(smoothest, nullptr);
-  for (const int t : IndexRange(kParityTexelsNum)) {
-    const int x = kParityTexels[t][0];
-    const int y = kParityTexels[t][1];
-    float rgba[4];
-    ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, x, y, rgba));
-    /* No band and a full blur: the background at the end of the ladder is all that is left. */
-    EXPECT_TRUE(std::isfinite(rgba[0])) << "texel " << x << "," << y;
-    EXPECT_NEAR(rgba[0], atlas_texel_value(smoothest, x, y), 1e-5f) << "texel " << x << "," << y;
-  }
+  SCOPED_TRACE("with levels");
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 1e-5f);
+  expect_atlas_kept(atlas, 1, 1, 2.0f / 30.0f);
 }
 
 TEST_F(PaintLayersGraphEvalTest, curvature_levels_presence_changes_the_topology_hash)
 {
+  /* The row first: its Add creates the bake maps, and a generated byte atlas written before that
+   * setup is regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+
   Image *atlas = add_curvature_gradient_atlas(*this->bmain, 16);
   ASSERT_NE(atlas, nullptr);
   ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
-  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
-  ASSERT_NE(row, nullptr);
+  expect_atlas_kept(atlas, 1, 1, 2.0f / 30.0f);
 
   const auto row_hash = [&]() {
     const paint_layers::PaintLayerFormMap forms = paint_layers::paint_layers_form_map(*ma);
@@ -1226,6 +1420,41 @@ TEST_F(PaintLayersGraphEvalTest, curvature_levels_presence_changes_the_topology_
   EXPECT_NE(row_hash(), before);
 }
 
+TEST_F(PaintLayersGraphEvalTest, curvature_global_blur_is_a_shape_gate)
+{
+  /* The row first: its Add creates the bake maps, and a generated byte atlas written before that
+   * setup is regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+
+  Image *atlas = add_curvature_gradient_atlas(*this->bmain, 16);
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
+  expect_atlas_kept(atlas, 1, 1, 2.0f / 30.0f);
+
+  const auto row_hash = [&]() {
+    const paint_layers::PaintLayerFormMap forms = paint_layers::paint_layers_form_map(*ma);
+    return paint_layers::paint_layers_layer_topology_hash(
+        *ma, *row, paint_layers::paint_layers_wired_channels(*ma), forms);
+  };
+
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 0.0f);
+  const uint64_t off = row_hash();
+
+  /* Crossing zero switches the nine tap copies on: that is a different graph. */
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 0.5f);
+  const uint64_t half = row_hash();
+  EXPECT_NE(half, off);
+
+  /* Inside `> 0` the radius is a uniform, so a movement must not rebuild. */
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 1.0f);
+  EXPECT_EQ(row_hash(), half);
+
+  /* And crossing back is the same graph the row started with. */
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 0.0f);
+  EXPECT_EQ(row_hash(), off);
+}
+
 TEST_F(PaintLayersGraphEvalTest, curvature_new_params_are_value_inputs)
 {
   MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
@@ -1239,16 +1468,22 @@ TEST_F(PaintLayersGraphEvalTest, curvature_new_params_are_value_inputs)
                           PAINT_LAYER_GEN_CURVATURE_HUGE,
                           PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR,
                           PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE,
+                          PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST,
                           PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY,
                           PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS,
                           PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE}) {
     EXPECT_TRUE(paint_layer_generator_param_is_value(*row, index));
   }
-  /* The band weights sit at one, so a row reads the unblurred atlas until edited. */
-  EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_SHARP), 1.0f);
-  EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_HUGE), 1.0f);
+  /* The detail weights start on the reference falloff, the mode on Edges. */
+  for (const int i : IndexRange(PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM)) {
+    EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_SHARP + i),
+                    PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[i]);
+  }
+  EXPECT_EQ(int(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MODE)),
+            int(PAINT_LAYER_GEN_CURVATURE_MODE_EDGES));
   EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR), 0.0f);
   EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE), 0.0f);
+  EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST), 0.0f);
   EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY), 0.0f);
   EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS), 0.005f);
   EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE), 1.0f);
@@ -1282,6 +1517,7 @@ TEST_F(PaintLayersGraphEvalTest, generator_map_image_assignment_creates_the_slot
   const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(*ma, MA_MESH_MAP_CURVATURE);
   ASSERT_NE(slot, nullptr);
   EXPECT_EQ(slot->image, atlas);
+  expect_atlas_kept(atlas, 1, 1, 9.0f / 25.0f);
   /* The assignment itself ensures the ladder, so a map dropped in by hand leaves the same valid
    * levels a bake commit does. */
   EXPECT_TRUE(BKE_mesh_maps_curvature_levels_valid(*slot));
@@ -1329,15 +1565,26 @@ static Image *add_float_atlas(Main &bmain, const char *name, const float fill[4]
 
 TEST_F(PaintLayersGraphEvalTest, float_atlas_parity_over_the_levels)
 {
+  /* The row first: its Add creates the bake maps, and a generated atlas written before that setup
+   * can be regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
+  ASSERT_NE(row, nullptr);
+
   /* The bake writes its atlases float, so the float read -- the copy's stride, the sampler and
    * the node's own read -- is its own check beside the byte one the other tests make. */
   const float grey[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(
-      *this->ma, MA_MESH_MAP_CURVATURE, add_float_atlas(*this->bmain, "FloatCurvature", grey)));
-  MaterialPaintLayer *row = add_generator_layer("Curvature", MA_PAINT_LAYER_GENERATOR_CURVATURE);
-  ASSERT_NE(row, nullptr);
+  Image *atlas = add_float_atlas(*this->bmain, "FloatCurvature", grey);
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
+  expect_atlas_kept(atlas, 1, 1, 9.0f / 25.0f);
+  /* The test reads the levels, so they must stand before the first describe: the graph's
+   * regeneration would otherwise build them under the CPU payload's feet. */
+  MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(*this->ma, MA_MESH_MAP_CURVATURE);
+  ASSERT_NE(slot, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_curvature_levels_ensure(*this->bmain, *this->ma, *slot));
   const float tolerance = 1e-5f;
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  expect_atlas_kept(atlas, 1, 1, 9.0f / 25.0f);
 
   const struct {
     const char *what;
@@ -1646,6 +1893,7 @@ TEST_F(PaintLayersGraphEvalTest, curvature_secondary_normal_atlas_copies_three_c
   Image *normals = add_solid_float_image("World Normals", 0.5f, 0.5f, 1.0f, 1.0f);
   ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*ma, MA_MESH_MAP_CURVATURE, curvature));
   ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*ma, MA_MESH_MAP_NORMAL_WORLD, normals));
+  expect_atlas_kept(curvature, 1, 1, 0.5f);
 
   Vector<PaintMaterialCompositeImageLayer> layers;
   ASSERT_TRUE(
@@ -1753,6 +2001,7 @@ TEST_F(PaintLayersGraphEvalTest, generator_mask_item_joins_when_the_bake_stands)
   Image *atlas = add_curvature_atlas(*this->bmain);
   ASSERT_NE(atlas, nullptr);
   ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma, MA_MESH_MAP_CURVATURE, atlas));
+  expect_atlas_kept(atlas, 1, 1, 9.0f / 25.0f);
   EXPECT_NE(row_hash(), before);
 
   /* The item joins: the grey it reads multiplies the base's half, so the mask moved -- and both

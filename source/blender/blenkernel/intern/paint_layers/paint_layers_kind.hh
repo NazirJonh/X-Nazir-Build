@@ -674,7 +674,7 @@ enum PaintLayerGeneratorCurvatureParam : int {
   PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS,
   /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
   PAINT_LAYER_GEN_CURVATURE_INVERT,
-  /** The band weights of the level ladder: how much of each band's telescope is read. */
+  /** The detail weights of the sizes [0, 1, 2, 4, 8, 16, 32] texels at 2K, 0..1 each. */
   PAINT_LAYER_GEN_CURVATURE_SHARP,
   PAINT_LAYER_GEN_CURVATURE_FINE,
   PAINT_LAYER_GEN_CURVATURE_SOFT,
@@ -682,10 +682,12 @@ enum PaintLayerGeneratorCurvatureParam : int {
   PAINT_LAYER_GEN_CURVATURE_LARGE,
   PAINT_LAYER_GEN_CURVATURE_BIG,
   PAINT_LAYER_GEN_CURVATURE_HUGE,
-  /** The blur along the level ladder, 0 reading the atlas as it is. */
+  /** The post-blur radius of the finished mask, 0 reading it as it is. */
   PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR,
-  /** The global balance the blurred mask is shifted by, -1..1. */
+  /** The range the finished mask is remapped through, -1..1 around the neutral half. */
   PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE,
+  /** The range the remap keeps around its middle, 0 reading the whole range. */
+  PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST,
   /** The weight of the micro curvature the surface normals add. */
   PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY,
   /** The radius of the normal difference read, in UV units. */
@@ -699,15 +701,15 @@ enum PaintLayerGeneratorCurvatureParam : int {
 static_assert(PAINT_LAYER_GEN_CURVATURE_RAMP == PAINT_LAYER_GEN_CURVATURE_PARAM_NUM - 1);
 static_assert(PAINT_LAYER_GEN_CURVATURE_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
 
-/** What the Curvature generator reads out of the baked curvature: which side of the half. */
+/** What the Curvature generator reads out of the accumulated sides: which one the mask shows. */
 enum PaintLayerGeneratorCurvatureMode : int {
   /** The convex: what sticks out, the side a worn edge shows. */
   PAINT_LAYER_GEN_CURVATURE_MODE_EDGES = 0,
   /** The concave: the cavities a grime settles in. */
   PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES = 1,
-  /** Both at once: the convex and the concave white over a flat valley. */
+  /** Both at once: the union of the two sides, white where either is. */
   PAINT_LAYER_GEN_CURVATURE_MODE_DUAL = 2,
-  /** The baked value itself, no side taken. */
+  /** The signed difference of the sides around the neutral half. */
   PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED = 3,
 };
 
@@ -729,126 +731,178 @@ inline float paint_layer_generator_levels_apply(const float value,
 }
 
 /**
- * The side of the baked curvature the \a mode asks for, before the levels tail: the one formula
- * the Curvature and the Edge Wear generators both read, and the graph builds node by node (the
- * #PAINT_LAYER_GEN_CURVATURE_MODE schema comment spells them). A curvature of the half -- what a
- * flat texel bakes -- is the neutral grey of every side.
+ * The Curvature detail sizes: the baked atlas itself and six blurred radii, in texels at 2K. One
+ * weight per size, the Sharp..Huge sliders. The seventh built level (64) is not read yet.
  */
-inline float paint_layer_generator_curvature_side(const float curvature, const int mode)
+constexpr int PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM = 7;
+constexpr float PAINT_LAYER_GEN_CURVATURE_SIZES[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM] = {
+    0.0f, 1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f};
+static_assert(PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM <= PAINT_LAYERS_CURVATURE_LEVELS_NUM);
+
+/** The falloff the weights start at: sharp details strong, broad shapes faint. */
+constexpr float PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM] = {
+    1.0f, 0.85f, 0.7f, 0.55f, 0.4f, 0.25f, 0.15f};
+
+/**
+ * The response of the baked atlas itself: its signed deviation from the neutral half, clamped so
+ * an out-of-range bake cannot overdrive the accumulation.
+ */
+inline float paint_layer_generator_curvature_response_atlas(const float red)
+{
+  return std::clamp((red - 0.5f) * 2.0f, -1.0f, 1.0f);
+}
+
+/**
+ * The response a blurred level carries: the stored `0.5 + 0.5 * response` decoded back to -1..1.
+ * The level builder already applied the detail gain and the clamp, so no gain is read here.
+ */
+inline float paint_layer_generator_curvature_response_level(const float red)
+{
+  return red * 2.0f - 1.0f;
+}
+
+/**
+ * The signed divergence the micro detail adds to the finest response: the central differences of
+ * the horizontal and the vertical world-normal taps, scaled and clamped to -1..1. \a right_x and
+ * \a left_x are the decoded normals' X at u + r and u - r, \a up_y and \a down_y their Y at v + r
+ * and v - r. A convex bump reads positive (the edges side) and a concave dent negative (the
+ * cavities side).
+ */
+inline float paint_layer_generator_curvature_micro_divergence(const float right_x,
+                                                              const float left_x,
+                                                              const float up_y,
+                                                              const float down_y,
+                                                              const float scale)
+{
+  return std::clamp(((right_x - left_x) + (up_y - down_y)) * scale, -1.0f, 1.0f);
+}
+
+/**
+ * The finest response with the micro detail added: the atlas's own \a response_atlas plus the
+ * \a intensity weight of the signed \a divergence, clamped so the micro term cannot overdrive the
+ * accumulation. The graph builds the same sum before its accumulation.
+ */
+inline float paint_layer_generator_curvature_response_finest(const float response_atlas,
+                                                             const float divergence,
+                                                             const float intensity)
+{
+  return std::clamp(response_atlas + intensity * divergence, -1.0f, 1.0f);
+}
+
+/**
+ * Accumulate one size's \a response into the separate edge and cavity masks: a screen union, so a
+ * size can only add to its side and never cancel another. \a weight outside 0..1 is clamped; a
+ * positive response feeds the edges, a negative one the cavities.
+ */
+inline void paint_layer_generator_curvature_accumulate(float &edges,
+                                                       float &cavities,
+                                                       const float response,
+                                                       const float weight)
+{
+  const float w = std::clamp(weight, 0.0f, 1.0f);
+  const float positive = std::max(response, 0.0f);
+  const float negative = std::min(response, 0.0f);
+  edges = 1.0f - (1.0f - edges) * (1.0f - w * positive);
+  cavities = 1.0f - (1.0f - cavities) * (1.0f + w * negative);
+}
+
+/**
+ * The mask the \a mode reads out of the two accumulated sides: Edges and Cavities alone, Dual as
+ * their union, Unprocessed as the signed difference around the neutral half.
+ */
+inline float paint_layer_generator_curvature_mode(const float edges,
+                                                  const float cavities,
+                                                  const int mode)
 {
   switch (mode) {
     case PAINT_LAYER_GEN_CURVATURE_MODE_EDGES:
-      return std::max((curvature - 0.5f) * 2.0f, 0.0f);
+      return edges;
     case PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES:
-      return std::max((0.5f - curvature) * 2.0f, 0.0f);
+      return cavities;
     case PAINT_LAYER_GEN_CURVATURE_MODE_DUAL:
-      return std::abs(curvature - 0.5f) * 2.0f;
+      return 1.0f - (1.0f - edges) * (1.0f - cavities);
     default:
-      /* Unprocessed: the baked value itself, no side taken. */
-      return curvature;
+      /* Unprocessed: the signed difference of the two sides, neutral at the half. */
+      return 0.5f + 0.5f * (edges - cavities);
   }
 }
 
 /**
- * One texel of the Curvature generator: the side of the baked curvature the \a mode asks for,
- * then the levels tail every generator shares. The one formula the CPU composite and the tests
- * read; the generated graph builds the same arithmetic node by node.
+ * The Curvature factor before the local levels tail: every size's \a response accumulated by its
+ * \a weight and read through \a mode. The one formula the CPU composite and the generated graph
+ * both spell.
  */
-inline float paint_layer_generator_curvature_apply(const float curvature,
-                                                   const int mode,
-                                                   const float brightness,
-                                                   const float contrast,
-                                                   const bool invert)
+inline float paint_layer_generator_curvature_factor(
+    const float responses[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM],
+    const float weights[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM],
+    const int mode)
 {
-  return paint_layer_generator_levels_apply(
-      paint_layer_generator_curvature_side(curvature, mode), brightness, contrast, invert);
-}
-
-/** The band count: the telescopes between the atlas and the smoothest level. */
-constexpr int PAINT_LAYER_GEN_CURVATURE_BANDS_NUM = PAINT_LAYERS_CURVATURE_LEVELS_NUM;
-/** The level count the bands read: the atlas and its #PAINT_LAYERS_CURVATURE_LEVELS_NUM copies. */
-constexpr int PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM = PAINT_LAYERS_CURVATURE_LEVELS_NUM + 1;
-static_assert(PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM == PAINT_LAYER_GEN_CURVATURE_BANDS_NUM + 1);
-
-/**
- * The tent weight of the level \a level at the fractional position \a index of the ladder.
- *
- * A level past the last one is not a level of its own: its weight folds into the last, so the
- * weights always sum to one and a blur saturates at the smoothest level rather than fading the
- * mask out. That is what keeps the coefficients of every level summing to one for any blur.
- */
-inline float paint_layer_generator_curvature_level_weight(const int level, const float index)
-{
-  if (level != PAINT_LAYERS_CURVATURE_LEVELS_NUM) {
-    return std::max(0.0f, 1.0f - std::abs(float(level) - index));
+  float edges = 0.0f;
+  float cavities = 0.0f;
+  for (int i = 0; i < PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM; i++) {
+    paint_layer_generator_curvature_accumulate(edges, cavities, responses[i], weights[i]);
   }
-  /* The last level also carries the virtual ones past it, folded into it. */
-  const int last_virtual = PAINT_LAYERS_CURVATURE_LEVELS_NUM * 2;
-  float weight = 0.0f;
-  for (int j = PAINT_LAYERS_CURVATURE_LEVELS_NUM; j <= last_virtual; j++) {
-    weight += std::max(0.0f, 1.0f - std::abs(float(j) - index));
-  }
-  return weight;
+  return paint_layer_generator_curvature_mode(edges, cavities, mode);
 }
 
 /**
- * The ladder read at the fractional \a index: a tent interpolation of the two levels around it,
- * with the clamp of #paint_layer_generator_curvature_level_weight past the last level.
+ * The per-size responses a row reads: the atlas at size zero, then the six blurred levels. A level
+ * that is missing (the ladder is absent or invalid) answers the atlas's own response, so every
+ * size falls back to the bake rather than to a black or neutral placeholder.
+ * \a level_present names the L1..L7 copies; only the first six are read by the seven weights.
  */
-inline float paint_layer_generator_curvature_shifted_level(
-    const float levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM], const float index)
+inline void paint_layer_generator_curvature_responses(
+    const float atlas_red,
+    const float level_reds[PAINT_LAYERS_CURVATURE_LEVELS_NUM],
+    const bool level_present[PAINT_LAYERS_CURVATURE_LEVELS_NUM],
+    float r_responses[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM])
 {
-  float value = 0.0f;
-  for (int j = 0; j < PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM; j++) {
-    value += paint_layer_generator_curvature_level_weight(j, index) * levels[j];
+  const float response_atlas = paint_layer_generator_curvature_response_atlas(atlas_red);
+  r_responses[0] = response_atlas;
+  for (int i = 0; i < PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM - 1; i++) {
+    r_responses[i + 1] = level_present[i] ?
+                             paint_layer_generator_curvature_response_level(level_reds[i]) :
+                             response_atlas;
   }
-  return value;
 }
 
 /**
- * The raw curvature a Curvature row reads before its side: the wide background at the blurred
- * index plus every band's telescope, \a bands[k] weighting the k-th. With every band at one the
- * telescopes add up to the unblurred index, so a row written before the bands existed reads the
- * baked atlas; with every band at zero the background alone remains.
+ * The UV radius the Global Blur reaches at a normalized \a blur: 72 texels at 2K, the reference
+ * radius TextureCraft's GeneratorGlobal uses. The graph multiplies this constant by the row's
+ * uniform blur input, so a movement inside `blur > 0` needs no rebuild.
  */
-inline float paint_layer_generator_curvature_bands(
-    const float levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM],
-    const float bands[PAINT_LAYER_GEN_CURVATURE_BANDS_NUM],
-    const float blur)
-{
-  const float shift = blur * float(PAINT_LAYERS_CURVATURE_LEVELS_NUM);
-  float value = paint_layer_generator_curvature_shifted_level(
-      levels, float(PAINT_LAYERS_CURVATURE_LEVELS_NUM) + shift);
-  for (int k = 0; k < PAINT_LAYER_GEN_CURVATURE_BANDS_NUM; k++) {
-    const float lower = paint_layer_generator_curvature_shifted_level(levels, float(k) + shift);
-    const float upper = paint_layer_generator_curvature_shifted_level(levels,
-                                                                      float(k + 1) + shift);
-    value += bands[k] * (lower - upper);
-  }
-  return value;
-}
+constexpr float PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR_RADIUS_UV = 72.0f / 2048.0f;
 
-/** The global balance: the mask shifted by \a balance and clamped, so it never leaves 0..1. */
-inline float paint_layer_generator_curvature_balance(const float value, const float balance)
+/** The blur radius a normalized \a blur reads, clamped to its 0..1 range. */
+inline float paint_layer_generator_curvature_blur_radius(const float blur)
 {
-  return std::clamp(value + balance, 0.0f, 1.0f);
+  return std::clamp(blur, 0.0f, 1.0f) * PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR_RADIUS_UV;
 }
 
 /**
- * The micro curvature a texel reads from its world normals: the central differences of the stored
- * -1..1 samples along the tangent frame, scaled and mapped to 0..1 around the neutral half. A flat
- * patch has no difference and reads the half, whatever its normal.
+ * The global balance and contrast: the finished mask remapped through the range \a balance keeps,
+ * then narrowed around that range's middle by \a contrast. \a balance is -1..1 around the neutral
+ * half, \a contrast 0..1 where zero keeps the whole range. A range that collapses (balance at
+ * either end, or a contrast of one) reads the step around the middle instead of dividing by zero:
+ * white above it, black below it.
  */
-inline float paint_layer_generator_curvature_from_normals(const float right[3],
-                                                          const float left[3],
-                                                          const float up[3],
-                                                          const float down[3],
-                                                          const float scale)
+inline float paint_layer_generator_curvature_range_remap(const float value,
+                                                         const float balance,
+                                                         const float contrast)
 {
-  /* The maps store normals as 0..1: decode them back to -1..1 first. */
-  const float du = (right[0] * 2.0f - 1.0f) - (left[0] * 2.0f - 1.0f);
-  const float dv = (up[1] * 2.0f - 1.0f) - (down[1] * 2.0f - 1.0f);
-  return 0.5f + 0.5f * std::clamp((du + dv) * scale, -1.0f, 1.0f);
+  const float balance01 = std::clamp(0.5f + 0.5f * balance, 0.0f, 1.0f);
+  const float low = std::max(1.0f - 2.0f * balance01, 0.0f);
+  const float high = std::min(2.0f - 2.0f * balance01, 1.0f);
+  const float middle = (low + high) * 0.5f;
+  const float keep = 1.0f - std::clamp(contrast, 0.0f, 1.0f);
+  const float first = middle - (middle - low) * keep;
+  const float last = middle + (high - middle) * keep;
+  const float span = last - first;
+  if (span < 1e-6f) {
+    /* The step is the limit of the remap: the middle itself belongs to the white side. */
+    return (value >= middle) ? 1.0f : 0.0f;
+  }
+  return std::clamp((value - first) / span, 0.0f, 1.0f);
 }
 
 /**

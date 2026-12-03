@@ -284,20 +284,29 @@ int BKE_mesh_maps_object_refresh_all(Object &ob, const Object &ob_eval);
 /* -------------------------------------------------------------------- */
 /** \name Curvature level ladder
  *
- * The smoothed copies of a Curvature atlas the generators and the blur read as a ladder: L0 is
- * #MaterialMeshMapSlot::image and L1..L7 are #MaterialMeshMapSlot::curvature_levels, each half the
- * side of the one before it (floored at 4 texels). They are data maps (Non-Color, eight bit, a
- * scalar in R=G=B with an opaque alpha) that repeat the atlas's tiles one for one.
+ * The blurred deviations of a Curvature atlas the generators and the blur read as a ladder: L0 is
+ * #MaterialMeshMapSlot::image and L1..L7 are #MaterialMeshMapSlot::curvature_levels, built for the
+ * detail radii [1, 2, 4, 8, 16, 32, 64] texels at 2K. Each tile's radius is the 2K radius scaled by
+ * the tile side, the uncovered texels are padded from the nearest covered texel inside the same
+ * tile, the deviation is blurred with three box passes per axis, and the stored tile is the
+ * coarsened response `deviation * 2*sqrt(2) * size_2k`, clamped to [-1, 1] only after the
+ * `step x step` average so a saturated edge does not lose its strength.
+ *
+ * They are data maps (Non-Color, eight bit, `R=G=B=0.5+0.5*response` with an opaque alpha) that
+ * repeat the atlas's tiles one for one. A level tile is `ceil(tile_side / step)` wide, with the
+ * coarsen step a power of two that divides the tile side.
  * \{ */
 
 /**
  * Build the seven levels of \a slot from its atlas when they are missing or stale; do nothing when
  * all seven already match the atlas resolution. \a ma names the images; \a bmain owns them.
  *
- * A tiled atlas yields tiled levels with the same tiles; a plain image yields plain ones.
+ * A tiled atlas yields tiled levels with the same tiles; a plain image yields plain ones. UDIM
+ * tiles of different sizes are not supported yet: the level side is shared by every tile, so such
+ * an atlas is refused and the generators read the atlas alone.
  *
  * \return false when \a slot has no atlas or a level could not be built (the levels are then
- * cleared, so no half ladder is left behind).
+ * cleared, so no partial ladder is left behind).
  */
 bool BKE_mesh_maps_curvature_levels_ensure(Main &bmain, Material &ma, MaterialMeshMapSlot &slot);
 

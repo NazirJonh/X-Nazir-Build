@@ -413,18 +413,20 @@ static const PaintLayerKindParam curvature_generator_params[] = {
      PaintLayerKindParamType::Enum,
      generator_switch_items,
      int(std::size(generator_switch_items))},
-    /* The seven band weights of the level ladder: with every band at one the telescopes add up to
-     * the unblurred atlas, with every band at zero only the blurred background remains. */
-    {"sharp", "Sharp", 1.0f, 0.0f, 2.0f},
-    {"fine", "Fine", 1.0f, 0.0f, 2.0f},
-    {"soft", "Soft", 1.0f, 0.0f, 2.0f},
-    {"medium", "Medium", 1.0f, 0.0f, 2.0f},
-    {"large", "Large", 1.0f, 0.0f, 2.0f},
-    {"big", "Big", 1.0f, 0.0f, 2.0f},
-    {"huge", "Huge", 1.0f, 0.0f, 2.0f},
-    /* The global blur and balance sit ahead of the levels tail the row reads. */
+    /* The seven detail weights: each size's response adds to the edges and cavities with its own
+     * strength, whatever the other sizes carry. */
+    {"sharp", "Sharp", PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[0], 0.0f, 1.0f},
+    {"fine", "Fine", PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[1], 0.0f, 1.0f},
+    {"soft", "Soft", PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[2], 0.0f, 1.0f},
+    {"medium", "Medium", PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[3], 0.0f, 1.0f},
+    {"large", "Large", PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[4], 0.0f, 1.0f},
+    {"big", "Big", PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[5], 0.0f, 1.0f},
+    {"huge", "Huge", PAINT_LAYER_GEN_CURVATURE_DEFAULT_WEIGHTS[6], 0.0f, 1.0f},
+    /* The global controls: the blur is a post-pass over the finished mask, the balance and
+     * contrast remap that mask's range. */
     {"global_blur", "Global Blur", 0.0f, 0.0f, 1.0f},
     {"global_balance", "Global Balance", 0.0f, -1.0f, 1.0f},
+    {"global_contrast", "Global Contrast", 0.0f, 0.0f, 1.0f},
     /* The micro curvature the world normals add: off at an intensity of zero. */
     {"micro_intensity", "Micro Intensity", 0.0f, 0.0f, 1.0f},
     {"micro_radius", "Micro Radius", 0.005f, 0.0f, 0.1f},
@@ -605,6 +607,7 @@ static const GeneratorSocketParam curvature_generator_sockets[] = {
     {PAINT_LAYER_GEN_CURVATURE_HUGE, "Huge"},
     {PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, "Global Blur"},
     {PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, "Global Balance"},
+    {PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST, "Global Contrast"},
     {PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY, "Micro Intensity"},
     {PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS, "Micro Radius"},
     {PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE, "Micro Scale"},
@@ -654,8 +657,8 @@ static void generator_socket_tables(const int kind,
       return;
     case MA_PAINT_LAYER_GENERATOR_CURVATURE:
       /* Every value parameter of the curvature -- the Levels tail, the band weights, the global
-       * blur and balance, the micro curvature -- rides the row group's inputs. The mode and the
-       * inversion decide which nodes the build makes and stay out of this table. */
+       * blur, balance and contrast, the micro curvature -- rides the row group's inputs. The mode
+       * and the inversion decide which nodes the build makes and stay out of this table. */
       r_sockets = Span<const GeneratorSocketParam>(
           curvature_generator_sockets, std::size(curvature_generator_sockets));
       return;

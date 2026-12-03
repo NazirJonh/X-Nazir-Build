@@ -1013,154 +1013,21 @@ KindEmitResult paint_layer_generator_node_group_gpu_emit(PaintLayersTreeBuilder 
 /** \name The Curvature generator
  *
  * The pattern of the mesh: the material's baked #MA_MESH_MAP_CURVATURE atlas read at the placed
- * UV, its red taken through the mode's arithmetic into the factor the ramp indexes. The arithmetic
- * is the one #paint_layer_generator_curvature_cpu_factor spells, node by node: the blurred ladder
- * and its bands (#generator_curvature_bands_ensure), the micro curvature the world-normal atlas
- * adds, the side the mode asks for, the balance into a state (a clamped Add, as the CPU's clamp
- * is), the contrast around the half (a clamped Add of the scaled distance), the inversion the row
- * asks for, and the global balance's clamped Add at the very end. The mode and the inversion decide
- * which nodes are built at all -- shape edits, read here at build time -- and every other parameter
- * rides the row group's value inputs, so a slider edit is a value edit. \{ */
-
-NodeOutput PaintLayersTreeBuilder::generator_curvature_bands_ensure(
-    bNodeTree &tree,
-    LayerGroup &group,
-    const MaterialPaintLayer &layer,
-    const NodeOutput levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM],
-    Vector<bNode *> &r_nodes_made)
-{
-  /* The row group's value input of \a index, or the schema's value as a constant when the group
-   * has no socket for it: the formula reads the same number either way. */
-  const auto param = [&](const int index) -> NodeOutput {
-    if (bNodeSocket *socket = this->generator_param_input(group, layer, index)) {
-      return {group.group_input, socket};
-    }
-    return value_node_add(tree, grid_, r_nodes_made, paint_layer_kind_param_get(layer, index));
-  };
-
-  const NodeOutput blur = param(PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR);
-  if (blur.socket == nullptr) {
-    return {};
-  }
-  /* shift = blur * #PAINT_LAYERS_CURVATURE_LEVELS_NUM: how far the ladder slides. */
-  const NodeOutput shift = generator_math_out(math_constant_node_add(
-      tree,
-      grid_,
-      r_nodes_made,
-      NODE_MATH_MULTIPLY,
-      blur,
-      float(PAINT_LAYERS_CURVATURE_LEVELS_NUM)));
-  if (shift.socket == nullptr) {
-    return {};
-  }
-  const NodeOutput one = value_node_add(tree, grid_, r_nodes_made, 1.0f);
-  if (one.socket == nullptr) {
-    return {};
-  }
-
-  /* The tent of a level \a offset steps from the shifted index:
-   * max(0, 1 - |offset - shift|), the CPU's #paint_layer_generator_curvature_level_weight. */
-  const auto tent = [&](const float offset) -> NodeOutput {
-    const NodeOutput distance = generator_math_out(
-        math_constant_node_add(tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, shift, offset));
-    if (distance.socket == nullptr) {
-      return {};
-    }
-    const NodeOutput magnitude = generator_math_out(
-        math_constant_node_add(tree, grid_, r_nodes_made, NODE_MATH_ABSOLUTE, distance, 0.0f));
-    if (magnitude.socket == nullptr) {
-      return {};
-    }
-    const NodeOutput falloff = math_node_add(
-        tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, one, magnitude);
-    if (falloff.socket == nullptr) {
-      return {};
-    }
-    return generator_math_out(
-        math_constant_node_add(tree, grid_, r_nodes_made, NODE_MATH_MAXIMUM, falloff, 0.0f));
-  };
-
-  /* The weight of \a level at the k-th rung of the ladder. The last level folds every virtual level
-   * past it into itself, exactly as #paint_layer_generator_curvature_level_weight does: the sums
-   * keep the coefficients summing to one for any blur, so a blur saturates at the smoothest level
-   * instead of fading the mask out. */
-  const auto weight = [&](const int level, const int k) -> NodeOutput {
-    if (level != PAINT_LAYERS_CURVATURE_LEVELS_NUM) {
-      return tent(float(level - k));
-    }
-    NodeOutput sum = tent(float(PAINT_LAYERS_CURVATURE_LEVELS_NUM - k));
-    for (int q = PAINT_LAYERS_CURVATURE_LEVELS_NUM + 1;
-         q <= PAINT_LAYERS_CURVATURE_LEVELS_NUM * 2;
-         q++)
-    {
-      const NodeOutput term = tent(float(q - k));
-      sum = math_node_add(tree, grid_, r_nodes_made, NODE_MATH_ADD, sum, term);
-      if (sum.socket == nullptr) {
-        return {};
-      }
-    }
-    return sum;
-  };
-
-  /* The ladder read at the k-th rung: the weighted sum of every level (#paint_layer_generator_
-   * curvature_shifted_level). */
-  const auto shifted_level = [&](const int k) -> NodeOutput {
-    NodeOutput value;
-    for (const int j : IndexRange(PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM)) {
-      if (levels[j].socket == nullptr) {
-        return {};
-      }
-      const NodeOutput w = weight(j, k);
-      if (w.socket == nullptr) {
-        return {};
-      }
-      const NodeOutput term = math_node_add(
-          tree, grid_, r_nodes_made, NODE_MATH_MULTIPLY, w, levels[j]);
-      if (term.socket == nullptr) {
-        return {};
-      }
-      value = (j == 0) ? term :
-                        math_node_add(tree, grid_, r_nodes_made, NODE_MATH_ADD, value, term);
-      if (value.socket == nullptr) {
-        return {};
-      }
-    }
-    return value;
-  };
-
-  NodeOutput shifted[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM];
-  for (const int k : IndexRange(PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM)) {
-    shifted[k] = shifted_level(k);
-    if (shifted[k].socket == nullptr) {
-      return {};
-    }
-  }
-
-  /* The background is the smoothest rung; every band adds its telescope, the difference of two
-   * neighbouring rungs. With every band at one the telescopes add up to the unblurred index. */
-  NodeOutput value = shifted[PAINT_LAYERS_CURVATURE_LEVELS_NUM];
-  for (const int k : IndexRange(PAINT_LAYER_GEN_CURVATURE_BANDS_NUM)) {
-    const NodeOutput band = param(PAINT_LAYER_GEN_CURVATURE_SHARP + k);
-    if (band.socket == nullptr) {
-      return {};
-    }
-    const NodeOutput telescope = math_node_add(
-        tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, shifted[k], shifted[k + 1]);
-    if (telescope.socket == nullptr) {
-      return {};
-    }
-    const NodeOutput weighted = math_node_add(
-        tree, grid_, r_nodes_made, NODE_MATH_MULTIPLY, band, telescope);
-    if (weighted.socket == nullptr) {
-      return {};
-    }
-    value = math_node_add(tree, grid_, r_nodes_made, NODE_MATH_ADD, value, weighted);
-    if (value.socket == nullptr) {
-      return {};
-    }
-  }
-  return value;
-}
+ * UV, its red and the six blurred levels accumulated into separate edge and cavity masks, then
+ * read through the mode into the factor the ramp indexes. The arithmetic is the one
+ * #paint_layer_generator_curvature_cpu_factor spells, node by node: the per-size responses
+ * (#paint_layer_generator_curvature_response_atlas and response_level), the micro detail the
+ * world-space normals add to the finest response (#paint_layer_generator_curvature_micro_divergence
+ * and response_finest), their screen accumulation
+ * (#paint_layer_generator_curvature_accumulate), the mode (#generator_curvature_mode_ensure), the
+ * levels tail every mesh-map generator shares (the brightness into a state, the contrast around the
+ * half, the inversion), the optional 9-tap global blur over the finished factor, and the global
+ * balance/contrast range remap. The mode, the inversion and whether the blur is on decide which
+ * nodes are built at all -- shape edits, read here at build time -- and every other parameter rides
+ * the row group's value inputs, so a slider edit is a value edit.
+ *
+ * The levels are read only when #BKE_mesh_maps_curvature_levels_valid holds: a missing or stale
+ * ladder answers every size from the atlas, never from a partial ladder. \{ */
 
 GeneratorFactor PaintLayersTreeBuilder::generator_curvature_factor_ensure(
     bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
@@ -1174,254 +1041,484 @@ GeneratorFactor PaintLayersTreeBuilder::generator_curvature_factor_ensure(
     return {};
   };
 
-  /* The bake the pattern reads, placed like every mesh-map factor's: the read itself is the one
-   * the plain mesh-map factors spell, the kind's own slot naming the atlas. */
-  bNode *map = nullptr;
-  NodeOutput placed;
-  if (!this->generator_mesh_map_read_ensure(tree, group, layer, nodes_made, map, placed)) {
+  /* The bake the pattern reads, placed like every mesh-map factor's: the atlas is read once per
+   * blur tap below, so only its slot is looked up here. */
+  const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(this->ma_, MA_MESH_MAP_CURVATURE);
+  if (slot == nullptr || slot->image == nullptr) {
     return discard();
   }
-  const NodeOutput red = this->generator_mesh_map_value_ensure(tree, *map, nodes_made);
-  if (red.socket == nullptr) {
+  const int space = paint_layer_generator_space_of(layer);
+  bNode *placed_node = this->generator_placed_coordinate_ensure(
+      tree, group, layer, space, nodes_made);
+  bNodeSocket *placed_socket = (placed_node != nullptr) ? socket_out(*placed_node, "Vector") :
+                                                          nullptr;
+  if (placed_socket == nullptr) {
     return discard();
   }
+  const NodeOutput placed = {placed_node, placed_socket};
 
-  /* The ladder: level zero is the atlas itself, level i is copy i-1. A missing level falls back to
-   * the atlas, so a partly baked ladder still reads the row's own curvature -- the CPU factor's
-   * fallback exactly (#paint_layer_generator_curvature_cpu_factor). */
-  NodeOutput levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM];
-  levels[0] = red;
-  const MaterialMeshMapSlot *level_slot = BKE_mesh_maps_slot_find(this->ma_,
-                                                                  MA_MESH_MAP_CURVATURE);
-  for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
-    Image *level_image = (level_slot != nullptr) ?
-                             BKE_mesh_maps_curvature_level_image(*level_slot, i + 1) :
-                             nullptr;
-    if (level_image == nullptr) {
-      levels[i + 1] = red;
-      continue;
+  /* One arithmetic step over a constant; the CPU's clamped chains read the same way. */
+  const auto constant = [&](const int operation, const NodeOutput input, const float value) ->
+      NodeOutput {
+    return generator_math_out(
+        math_constant_node_add(tree, grid_, nodes_made, operation, input, value));
+  };
+  /* A value parameter: the row group's input, or the schema's value as a constant when the group
+   * has no socket for it. */
+  const auto param = [&](const int index) -> NodeOutput {
+    if (bNodeSocket *socket = this->generator_param_input(group, layer, index)) {
+      return {group.group_input, socket};
     }
-    bNode *level_map = this->generator_image_texture_add(tree, *level_image, placed, nodes_made);
-    if (level_map == nullptr) {
-      return discard();
-    }
-    levels[i + 1] = this->generator_mesh_map_value_ensure(tree, *level_map, nodes_made);
-    if (levels[i + 1].socket == nullptr) {
-      return discard();
-    }
-  }
+    return value_node_add(tree, grid_, nodes_made, paint_layer_kind_param_get(layer, index));
+  };
 
-  /* The blurred ladder and its bands: the raw curvature before the side is taken. */
-  NodeOutput curvature = this->generator_curvature_bands_ensure(tree, group, layer, levels, nodes_made);
-  if (curvature.socket == nullptr) {
-    return discard();
-  }
+  const bool levels_valid = BKE_mesh_maps_curvature_levels_valid(*slot);
 
-  /* The micro curvature the world-normal atlas adds: four taps at the reported radius around the
-   * placed coordinate, their central differences decoded and blended in by the intensity. A
-   * missing secondary bake builds no branch, which is what the CPU factor reads. */
+  /* The secondary world-normal atlas the micro detail reads. The branch is built only when the
+   * bake stands; the intensity is a value input, so a zero there reads neutral without a rebuild
+   * and a missing atlas skips the branch on both sides. */
   const int8_t secondary_type = paint_layer_generator_mesh_map_atlas_type_secondary(
       paint_layer_generator_kind_of(layer));
-  const MaterialMeshMapSlot *secondary_slot = (secondary_type >= 0) ?
-                                                   BKE_mesh_maps_slot_find(this->ma_,
-                                                                           secondary_type) :
-                                                   nullptr;
-  if (secondary_slot != nullptr && secondary_slot->image != nullptr) {
-    const auto param = [&](const int index) -> NodeOutput {
-      if (bNodeSocket *socket = this->generator_param_input(group, layer, index)) {
-        return {group.group_input, socket};
-      }
-      return value_node_add(tree, grid_, nodes_made, paint_layer_kind_param_get(layer, index));
-    };
-    const NodeOutput radius = param(PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS);
-    const NodeOutput scale = param(PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE);
-    const NodeOutput intensity = param(PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY);
-    const NodeOutput blur = param(PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR);
-    const NodeOutput zero = value_node_add(tree, grid_, nodes_made, 0.0f);
-    if (radius.socket == nullptr || scale.socket == nullptr || intensity.socket == nullptr ||
-        blur.socket == nullptr || zero.socket == nullptr)
-    {
-      return discard();
+  const MaterialMeshMapSlot *secondary_slot =
+      (secondary_type >= 0) ? BKE_mesh_maps_slot_find(this->ma_, secondary_type) : nullptr;
+  Image *secondary_image = (secondary_slot != nullptr) ? secondary_slot->image : nullptr;
+
+  /* The finished factor at one placed UV: every size's response accumulated into the separate
+   * sides, read through the mode, then the local brightness/contrast/inversion tail. The blur
+   * builds this once per tap, each with its own Image Texture reads. */
+  const auto factor_at = [&](const NodeOutput uv) -> NodeOutput {
+    bNode *map = this->generator_image_texture_add(tree, *slot->image, uv, nodes_made);
+    if (map == nullptr) {
+      return {};
     }
-    /* r_eff = micro_radius * (1 + k * blur * levels): a full Global Blur widens the taps over the
-     * whole level span, exactly the CPU factor's growth. */
-    const NodeOutput growth = generator_math_out(math_constant_node_add(
-        tree,
-        grid_,
-        nodes_made,
-        NODE_MATH_MULTIPLY,
-        blur,
-        PAINT_LAYERS_CURVATURE_MICRO_BLUR_GROWTH * float(PAINT_LAYERS_CURVATURE_LEVELS_NUM)));
-    if (growth.socket == nullptr) {
-      return discard();
+    const NodeOutput red = this->generator_mesh_map_value_ensure(tree, *map, nodes_made);
+    if (red.socket == nullptr) {
+      return {};
     }
-    const NodeOutput growth_plus_one = generator_math_out(math_constant_node_add(
-        tree, grid_, nodes_made, NODE_MATH_ADD, growth, 1.0f));
-    if (growth_plus_one.socket == nullptr) {
-      return discard();
+
+    /* The atlas's own response: clamp((red - 0.5) * 2, -1, 1). */
+    const NodeOutput centered = constant(NODE_MATH_SUBTRACT, red, 0.5f);
+    if (centered.socket == nullptr) {
+      return {};
     }
-    const NodeOutput effective_radius = math_node_add(
-        tree, grid_, nodes_made, NODE_MATH_MULTIPLY, radius, growth_plus_one);
-    if (effective_radius.socket == nullptr) {
-      return discard();
+    const NodeOutput doubled = constant(NODE_MATH_MULTIPLY, centered, 2.0f);
+    if (doubled.socket == nullptr) {
+      return {};
     }
-    /* The two axis offsets (r_eff, 0, 0) and (0, r_eff, 0), as vectors the placed coordinate is
-     * moved by. */
-    const NodeOutput xyz_x[3] = {effective_radius, zero, zero};
-    const NodeOutput xyz_y[3] = {zero, effective_radius, zero};
-    const NodeOutput offset_x = combine_xyz_node_add(tree, grid_, nodes_made, xyz_x);
-    const NodeOutput offset_y = combine_xyz_node_add(tree, grid_, nodes_made, xyz_y);
-    if (offset_x.socket == nullptr || offset_y.socket == nullptr) {
-      return discard();
+    const NodeOutput atlas_low = constant(NODE_MATH_MAXIMUM, doubled, -1.0f);
+    if (atlas_low.socket == nullptr) {
+      return {};
     }
-    const auto tap_vector = [&](const int operation, const NodeOutput offset) -> NodeOutput {
-      bNode *node = vector_math_node_add(
-          tree, grid_, nodes_made, operation, placed, offset);
-      bNodeSocket *out = (node != nullptr) ? socket_out(*node, "Vector") : nullptr;
-      return (out != nullptr) ? NodeOutput{node, out} : NodeOutput{};
-    };
-    const NodeOutput taps[4] = {
-        tap_vector(NODE_VECTOR_MATH_ADD, offset_x),
-        tap_vector(NODE_VECTOR_MATH_SUBTRACT, offset_x),
-        tap_vector(NODE_VECTOR_MATH_ADD, offset_y),
-        tap_vector(NODE_VECTOR_MATH_SUBTRACT, offset_y)};
-    NodeOutput tap_xyz[4][3];
-    for (const int i : IndexRange(4)) {
-      if (taps[i].socket == nullptr) {
-        return discard();
-      }
-      bNode *tap_map = this->generator_image_texture_add(
-          tree, *secondary_slot->image, taps[i], nodes_made);
-      if (tap_map == nullptr) {
-        return discard();
-      }
-      bNodeSocket *color_out = socket_out(*tap_map, "Color");
-      if (color_out == nullptr ||
-          !separate_xyz_node_add(
-              tree, grid_, nodes_made, {tap_map, color_out}, tap_xyz[i]))
+    const NodeOutput atlas_response = constant(NODE_MATH_MINIMUM, atlas_low, 1.0f);
+    if (atlas_response.socket == nullptr) {
+      return {};
+    }
+
+    /* The micro detail the world-space normals add to the finest response: four taps at
+     * u +/- r and v +/- r, each decoded from 0..1 to -1..1, their central differences scaled and
+     * clamped -- the sum #paint_layer_generator_curvature_micro_divergence and
+     * #paint_layer_generator_curvature_response_finest spell. It joins before the accumulation,
+     * so the micro term takes part in the edges and the cavities at the sharpest size only. */
+    NodeOutput finest = atlas_response;
+    if (secondary_image != nullptr) {
+      const NodeOutput radius = param(PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS);
+      const NodeOutput scale = param(PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE);
+      const NodeOutput intensity = param(PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY);
+      const NodeOutput zero = value_node_add(tree, grid_, nodes_made, 0.0f);
+      if (radius.socket == nullptr || scale.socket == nullptr || intensity.socket == nullptr ||
+          zero.socket == nullptr)
       {
-        return discard();
+        return {};
+      }
+      const NodeOutput negative_radius = constant(NODE_MATH_MULTIPLY, radius, -1.0f);
+      if (negative_radius.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput xyz_right[3] = {radius, zero, zero};
+      const NodeOutput xyz_left[3] = {negative_radius, zero, zero};
+      const NodeOutput xyz_up[3] = {zero, radius, zero};
+      const NodeOutput xyz_down[3] = {zero, negative_radius, zero};
+      const NodeOutput offset_right = combine_xyz_node_add(tree, grid_, nodes_made, xyz_right);
+      const NodeOutput offset_left = combine_xyz_node_add(tree, grid_, nodes_made, xyz_left);
+      const NodeOutput offset_up = combine_xyz_node_add(tree, grid_, nodes_made, xyz_up);
+      const NodeOutput offset_down = combine_xyz_node_add(tree, grid_, nodes_made, xyz_down);
+      if (offset_right.socket == nullptr || offset_left.socket == nullptr ||
+          offset_up.socket == nullptr || offset_down.socket == nullptr)
+      {
+        return {};
+      }
+      /* The decoded X of a horizontal tap or the decoded Y of a vertical one: 2 * stored - 1. */
+      const auto tap_normal = [&](const NodeOutput offset, const bool horizontal) -> NodeOutput {
+        bNode *tap_node = vector_math_node_add(
+            tree, grid_, nodes_made, NODE_VECTOR_MATH_ADD, uv, offset);
+        bNodeSocket *tap_out = (tap_node != nullptr) ? socket_out(*tap_node, "Vector") : nullptr;
+        if (tap_out == nullptr) {
+          return {};
+        }
+        bNode *tap_map = this->generator_image_texture_add(
+            tree, *secondary_image, {tap_node, tap_out}, nodes_made);
+        if (tap_map == nullptr) {
+          return {};
+        }
+        bNodeSocket *color_out = socket_out(*tap_map, "Color");
+        NodeOutput xyz[3];
+        if (color_out == nullptr ||
+            !separate_xyz_node_add(tree, grid_, nodes_made, {tap_map, color_out}, xyz))
+        {
+          return {};
+        }
+        const NodeOutput doubled = constant(
+            NODE_MATH_MULTIPLY, horizontal ? xyz[0] : xyz[1], 2.0f);
+        if (doubled.socket == nullptr) {
+          return {};
+        }
+        return constant(NODE_MATH_SUBTRACT, doubled, 1.0f);
+      };
+      const NodeOutput right_x = tap_normal(offset_right, true);
+      const NodeOutput left_x = tap_normal(offset_left, true);
+      const NodeOutput up_y = tap_normal(offset_up, false);
+      const NodeOutput down_y = tap_normal(offset_down, false);
+      if (right_x.socket == nullptr || left_x.socket == nullptr || up_y.socket == nullptr ||
+          down_y.socket == nullptr)
+      {
+        return {};
+      }
+      const NodeOutput du = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_SUBTRACT, right_x, left_x);
+      const NodeOutput dv = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_SUBTRACT, up_y, down_y);
+      if (du.socket == nullptr || dv.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput difference = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_ADD, du, dv);
+      const NodeOutput scaled = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_MULTIPLY, difference, scale);
+      if (scaled.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput low = constant(NODE_MATH_MAXIMUM, scaled, -1.0f);
+      const NodeOutput divergence = constant(NODE_MATH_MINIMUM, low, 1.0f);
+      if (divergence.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput term = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_MULTIPLY, divergence, intensity);
+      const NodeOutput shifted = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_ADD, atlas_response, term);
+      if (shifted.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput shifted_low = constant(NODE_MATH_MAXIMUM, shifted, -1.0f);
+      finest = constant(NODE_MATH_MINIMUM, shifted_low, 1.0f);
+      if (finest.socket == nullptr) {
+        return {};
       }
     }
-    /* du and dv are the raw central differences of the taps: the right/left red and the up/down
-     * green, exactly the channels the CPU's #paint_layer_generator_curvature_from_normals reads. */
-    const NodeOutput du = math_node_add(
-        tree, grid_, nodes_made, NODE_MATH_SUBTRACT, tap_xyz[0][0], tap_xyz[1][0]);
-    const NodeOutput dv = math_node_add(
-        tree, grid_, nodes_made, NODE_MATH_SUBTRACT, tap_xyz[2][1], tap_xyz[3][1]);
-    if (du.socket == nullptr || dv.socket == nullptr) {
+
+    /* The per-size responses: the atlas at size zero, then the six blurred levels. A missing or
+     * invalid ladder answers the atlas's response for every size -- the CPU factor's fallback -- so
+     * a partial ladder never reads a black or neutral placeholder. */
+    NodeOutput responses[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM];
+    responses[0] = finest;
+    for (int i = 0; i < PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM - 1; i++) {
+      Image *level_image = levels_valid ? BKE_mesh_maps_curvature_level_image(*slot, i + 1) :
+                                          nullptr;
+      if (level_image == nullptr) {
+        responses[i + 1] = atlas_response;
+        continue;
+      }
+      bNode *level_map = this->generator_image_texture_add(tree, *level_image, uv, nodes_made);
+      if (level_map == nullptr) {
+        return {};
+      }
+      const NodeOutput level_red = this->generator_mesh_map_value_ensure(
+          tree, *level_map, nodes_made);
+      if (level_red.socket == nullptr) {
+        return {};
+      }
+      /* The level stores 0.5 + 0.5 * response: red * 2 - 1 decodes it back. */
+      const NodeOutput scaled = constant(NODE_MATH_MULTIPLY, level_red, 2.0f);
+      if (scaled.socket == nullptr) {
+        return {};
+      }
+      responses[i + 1] = constant(NODE_MATH_SUBTRACT, scaled, 1.0f);
+      if (responses[i + 1].socket == nullptr) {
+        return {};
+      }
+    }
+
+    /* The accumulation: separate screen unions for the edges and the cavities, one size at a time.
+     * A size can only add to its side, never cancel another. */
+    NodeOutput edges = value_node_add(tree, grid_, nodes_made, 0.0f);
+    NodeOutput cavities = value_node_add(tree, grid_, nodes_made, 0.0f);
+    const NodeOutput one = value_node_add(tree, grid_, nodes_made, 1.0f);
+    if (edges.socket == nullptr || cavities.socket == nullptr || one.socket == nullptr) {
+      return {};
+    }
+    for (int i = 0; i < PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM; i++) {
+      /* clamp(weight, 0, 1). */
+      NodeOutput weight = param(PAINT_LAYER_GEN_CURVATURE_SHARP + i);
+      if (weight.socket == nullptr) {
+        return {};
+      }
+      weight = constant(NODE_MATH_MAXIMUM, weight, 0.0f);
+      if (weight.socket == nullptr) {
+        return {};
+      }
+      weight = constant(NODE_MATH_MINIMUM, weight, 1.0f);
+      if (weight.socket == nullptr) {
+        return {};
+      }
+
+      /* edges = 1 - (1 - edges) * (1 - weight * max(response, 0)). */
+      const NodeOutput positive = constant(NODE_MATH_MAXIMUM, responses[i], 0.0f);
+      if (positive.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput edge_term = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_MULTIPLY, weight, positive);
+      if (edge_term.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput edges_keep = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, edges);
+      const NodeOutput edge_keep = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, edge_term);
+      if (edges_keep.socket == nullptr || edge_keep.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput edges_product = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_MULTIPLY, edges_keep, edge_keep);
+      if (edges_product.socket == nullptr) {
+        return {};
+      }
+      edges = math_node_add(tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, edges_product);
+      if (edges.socket == nullptr) {
+        return {};
+      }
+
+      /* cavities = 1 - (1 - cavities) * (1 + weight * min(response, 0)). */
+      const NodeOutput negative = constant(NODE_MATH_MINIMUM, responses[i], 0.0f);
+      if (negative.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput cavity_term = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_MULTIPLY, weight, negative);
+      if (cavity_term.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput cavities_keep = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, cavities);
+      const NodeOutput cavity_factor = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_ADD, one, cavity_term);
+      if (cavities_keep.socket == nullptr || cavity_factor.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput cavities_product = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_MULTIPLY, cavities_keep, cavity_factor);
+      if (cavities_product.socket == nullptr) {
+        return {};
+      }
+      cavities = math_node_add(
+          tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, cavities_product);
+      if (cavities.socket == nullptr) {
+        return {};
+      }
+    }
+
+    const int mode = int(paint_layer_kind_param_get(layer, PAINT_LAYER_GEN_CURVATURE_MODE));
+    NodeOutput factor = this->generator_curvature_mode_ensure(
+        tree, nodes_made, edges, cavities, mode);
+    if (factor.socket == nullptr) {
+      return {};
+    }
+
+    /* The levels tail the curvature is reshaped by, the tail every mesh-map generator shares. */
+    return this->generator_levels_tail_ensure(tree,
+                                              group,
+                                              layer,
+                                              factor,
+                                              PAINT_LAYER_GEN_CURVATURE_CONTRAST,
+                                              PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS,
+                                              PAINT_LAYER_GEN_CURVATURE_INVERT,
+                                              nodes_made);
+  };
+
+  /* The Global Blur: at zero the finished factor is read once; above it, nine taps on a 3x3 grid
+   * one radius/2 apart are averaged. The crossing of zero is structure (the topology hash reads
+   * it); the radius itself rides the row group's input, so a movement inside `> 0` compiles
+   * nothing. */
+  const float blur = paint_layer_kind_param_get(layer, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR);
+  NodeOutput factor;
+  if (blur > 0.0f) {
+    const NodeOutput blur_input = param(PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR);
+    if (blur_input.socket == nullptr) {
       return discard();
     }
-    const NodeOutput difference = math_node_add(
-        tree, grid_, nodes_made, NODE_MATH_ADD, du, dv);
-    if (difference.socket == nullptr) {
+    const NodeOutput radius = constant(
+        NODE_MATH_MULTIPLY, blur_input, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR_RADIUS_UV);
+    if (radius.socket == nullptr) {
       return discard();
     }
-    /* The 0..1 to -1..1 decode of both operands cancels into the factor two. */
-    const NodeOutput decoded = generator_math_out(
-        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MULTIPLY, difference, 2.0f));
-    if (decoded.socket == nullptr) {
+    const NodeOutput zero = value_node_add(tree, grid_, nodes_made, 0.0f);
+    if (zero.socket == nullptr) {
       return discard();
     }
-    const NodeOutput scaled = math_node_add(
-        tree, grid_, nodes_made, NODE_MATH_MULTIPLY, decoded, scale);
-    if (scaled.socket == nullptr) {
+    NodeOutput sum;
+    bool have_sum = false;
+    for (const int dy : {-1, 0, 1}) {
+      for (const int dx : {-1, 0, 1}) {
+        const NodeOutput offset_x = (dx == 0) ? zero :
+                                              constant(NODE_MATH_MULTIPLY,
+                                                       radius,
+                                                       float(dx) * 0.5f);
+        const NodeOutput offset_y = (dy == 0) ? zero :
+                                              constant(NODE_MATH_MULTIPLY,
+                                                       radius,
+                                                       float(dy) * 0.5f);
+        if (offset_x.socket == nullptr || offset_y.socket == nullptr) {
+          return discard();
+        }
+        const NodeOutput offset_xyz[3] = {offset_x, offset_y, zero};
+        const NodeOutput offset = combine_xyz_node_add(tree, grid_, nodes_made, offset_xyz);
+        if (offset.socket == nullptr) {
+          return discard();
+        }
+        bNode *tap_placed_node = vector_math_node_add(
+            tree, grid_, nodes_made, NODE_VECTOR_MATH_ADD, placed, offset);
+        bNodeSocket *tap_placed_socket = (tap_placed_node != nullptr) ?
+                                             socket_out(*tap_placed_node, "Vector") :
+                                             nullptr;
+        if (tap_placed_socket == nullptr) {
+          return discard();
+        }
+        const NodeOutput tap = factor_at({tap_placed_node, tap_placed_socket});
+        if (tap.socket == nullptr) {
+          return discard();
+        }
+        if (!have_sum) {
+          sum = tap;
+          have_sum = true;
+        }
+        else {
+          sum = math_node_add(tree, grid_, nodes_made, NODE_MATH_ADD, sum, tap);
+          if (sum.socket == nullptr) {
+            return discard();
+          }
+        }
+      }
+    }
+    factor = constant(NODE_MATH_MULTIPLY, sum, 1.0f / 9.0f);
+    if (factor.socket == nullptr) {
       return discard();
     }
-    /* 0.5 + 0.5 * clamp(scaled, -1, 1): the micro curvature around the neutral half. */
-    const NodeOutput low = generator_math_out(
-        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MAXIMUM, scaled, -1.0f));
-    if (low.socket == nullptr) {
-      return discard();
-    }
-    const NodeOutput high = generator_math_out(
-        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MINIMUM, low, 1.0f));
-    if (high.socket == nullptr) {
-      return discard();
-    }
-    const NodeOutput halved = generator_math_out(
-        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MULTIPLY, high, 0.5f));
-    if (halved.socket == nullptr) {
-      return discard();
-    }
-    const NodeOutput micro = generator_math_out(
-        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_ADD, halved, 0.5f));
-    if (micro.socket == nullptr) {
-      return discard();
-    }
-    /* clamp(micro_intensity, 0, 1): the CPU's clamp of the blend weight. */
-    const NodeOutput intensity_low = generator_math_out(
-        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MAXIMUM, intensity, 0.0f));
-    if (intensity_low.socket == nullptr) {
-      return discard();
-    }
-    const NodeOutput blend = generator_math_out(
-        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MINIMUM, intensity_low, 1.0f));
-    if (blend.socket == nullptr) {
-      return discard();
-    }
-    /* c = c + (micro - c) * blend. */
-    const NodeOutput delta = math_node_add(
-        tree, grid_, nodes_made, NODE_MATH_SUBTRACT, micro, curvature);
-    if (delta.socket == nullptr) {
-      return discard();
-    }
-    const NodeOutput weighted = math_node_add(
-        tree, grid_, nodes_made, NODE_MATH_MULTIPLY, delta, blend);
-    if (weighted.socket == nullptr) {
-      return discard();
-    }
-    curvature = math_node_add(
-        tree, grid_, nodes_made, NODE_MATH_ADD, curvature, weighted);
-    if (curvature.socket == nullptr) {
+  }
+  else {
+    factor = factor_at(placed);
+    if (factor.socket == nullptr) {
       return discard();
     }
   }
 
-  const int mode = int(paint_layer_kind_param_get(layer, PAINT_LAYER_GEN_CURVATURE_MODE));
-  const NodeOutput side = this->generator_curvature_side_ensure(tree, nodes_made, curvature, mode);
-  if (side.socket == nullptr) {
+  /* The global balance and contrast: the finished mask remapped through the range the balance
+   * keeps, then narrowed around that range's middle. The nodes spell the CPU's
+   * #paint_layer_generator_curvature_range_remap. */
+  const NodeOutput balance = param(PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE);
+  const NodeOutput contrast = param(PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST);
+  if (balance.socket == nullptr || contrast.socket == nullptr) {
+    return discard();
+  }
+  const NodeOutput one = value_node_add(tree, grid_, nodes_made, 1.0f);
+  const NodeOutput two = value_node_add(tree, grid_, nodes_made, 2.0f);
+  if (one.socket == nullptr || two.socket == nullptr) {
     return discard();
   }
 
-  /* The levels the curvature is reshaped by, the tail every mesh-map generator shares. */
-  NodeOutput factor = this->generator_levels_tail_ensure(tree,
-                                                         group,
-                                                         layer,
-                                                         side,
-                                                         PAINT_LAYER_GEN_CURVATURE_CONTRAST,
-                                                         PAINT_LAYER_GEN_CURVATURE_BRIGHTNESS,
-                                                         PAINT_LAYER_GEN_CURVATURE_INVERT,
-                                                         nodes_made);
+  /* b01 = clamp(0.5 + 0.5 * balance, 0, 1). */
+  const NodeOutput half_balance = constant(NODE_MATH_MULTIPLY, balance, 0.5f);
+  if (half_balance.socket == nullptr) {
+    return discard();
+  }
+  NodeOutput balance01 = constant(NODE_MATH_ADD, half_balance, 0.5f);
+  if (balance01.socket == nullptr) {
+    return discard();
+  }
+  balance01.node->custom2 = SHD_MATH_CLAMP;
+
+  /* low = max(1 - 2 * b01, 0), high = min(2 - 2 * b01, 1), middle = (low + high) / 2. */
+  const NodeOutput twice_balance01 = constant(NODE_MATH_MULTIPLY, balance01, 2.0f);
+  if (twice_balance01.socket == nullptr) {
+    return discard();
+  }
+  const NodeOutput low_raw = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, twice_balance01);
+  const NodeOutput low = constant(NODE_MATH_MAXIMUM, low_raw, 0.0f);
+  const NodeOutput high_raw = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, two, twice_balance01);
+  const NodeOutput high = constant(NODE_MATH_MINIMUM, high_raw, 1.0f);
+  const NodeOutput low_plus_high = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_ADD, low, high);
+  const NodeOutput middle = constant(NODE_MATH_MULTIPLY, low_plus_high, 0.5f);
+  if (low.socket == nullptr || high.socket == nullptr || middle.socket == nullptr) {
+    return discard();
+  }
+
+  /* keep = 1 - clamp(contrast, 0, 1). */
+  const NodeOutput contrast_low = constant(NODE_MATH_MAXIMUM, contrast, 0.0f);
+  const NodeOutput contrast_high = constant(NODE_MATH_MINIMUM, contrast_low, 1.0f);
+  const NodeOutput keep = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, contrast_high);
+  if (keep.socket == nullptr) {
+    return discard();
+  }
+
+  /* first = middle - (middle - low) * keep, last = middle + (high - middle) * keep. */
+  const NodeOutput middle_low = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, middle, low);
+  const NodeOutput first_gap = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_MULTIPLY, middle_low, keep);
+  const NodeOutput first = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, middle, first_gap);
+  const NodeOutput high_middle = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, high, middle);
+  const NodeOutput last_gap = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_MULTIPLY, high_middle, keep);
+  const NodeOutput last = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_ADD, middle, last_gap);
+  if (first.socket == nullptr || last.socket == nullptr) {
+    return discard();
+  }
+
+  /* span = last - first; mapped = clamp((value - first) / max(span, 1e-6), 0, 1). */
+  const NodeOutput span = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, last, first);
+  const NodeOutput safe_span = constant(NODE_MATH_MAXIMUM, span, 1e-6f);
+  const NodeOutput shifted = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, factor, first);
+  NodeOutput mapped = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_DIVIDE, shifted, safe_span);
+  if (mapped.socket == nullptr) {
+    return discard();
+  }
+  mapped.node->custom2 = SHD_MATH_CLAMP;
+
+  /* A collapsed span reads the step around the middle: white at or above it, black below. The
+   * tiny weight picks that answer without dividing by zero. */
+  const NodeOutput below_middle = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_LESS_THAN, factor, middle);
+  const NodeOutput step = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, below_middle);
+  const NodeOutput collapsed = constant(NODE_MATH_LESS_THAN, span, 1e-6f);
+  const NodeOutput delta = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, step, mapped);
+  const NodeOutput pick = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_MULTIPLY, delta, collapsed);
+  factor = math_node_add(tree, grid_, nodes_made, NODE_MATH_ADD, mapped, pick);
   if (factor.socket == nullptr) {
     return discard();
   }
-
-  /* The global balance is the mask shifted and clamped, the CPU's own tail. The clamped Add reads
-   * the row group's Global Balance input, so a slider edit is a value edit. */
-  NodeOutput balance;
-  if (bNodeSocket *socket = this->generator_param_input(
-          group, layer, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE))
-  {
-    balance = {group.group_input, socket};
-  }
-  else {
-    balance = value_node_add(tree,
-                             grid_,
-                             nodes_made,
-                             paint_layer_kind_param_get(layer,
-                                                        PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE));
-  }
-  if (balance.socket == nullptr) {
-    return discard();
-  }
-  const NodeOutput balanced = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_ADD, factor, balance);
-  if (balanced.socket == nullptr) {
-    return discard();
-  }
-  balanced.node->custom2 = SHD_MATH_CLAMP;
-  factor = balanced;
+  factor.node->custom2 = SHD_MATH_CLAMP;
 
   GeneratorFactor out;
   out.factor = factor;
@@ -1505,48 +1602,58 @@ NodeOutput PaintLayersTreeBuilder::generator_levels_tail_ensure(bNodeTree &tree,
   return inverted;
 }
 
-NodeOutput PaintLayersTreeBuilder::generator_curvature_side_ensure(bNodeTree &tree,
-                                                                   Vector<bNode *> &r_nodes,
-                                                                   const NodeOutput red,
-                                                                   const int mode)
+NodeOutput PaintLayersTreeBuilder::generator_curvature_mode_ensure(
+    bNodeTree &tree,
+    Vector<bNode *> &r_nodes,
+    const NodeOutput edges,
+    const NodeOutput cavities,
+    const int mode)
 {
-  /* One arithmetic step of the mode's chain: a Math node of \a operation over \a input and the
-   * constant \a constant. A missing node reads as an empty output, which every later step and the
-   * caller's discard treat the same way, so the chains below read like their CPU counterparts
-   * (#paint_layer_generator_curvature_apply) instead of ternary chains. */
-  const auto apply = [&](const int operation, const NodeOutput input, const float constant) ->
-      NodeOutput {
+  /* 1 - value: the screen union's keep factor, the constant held by a Value node. */
+  const auto one_minus = [&](const NodeOutput value) -> NodeOutput {
+    const NodeOutput one = value_node_add(tree, grid_, r_nodes, 1.0f);
+    if (one.socket == nullptr) {
+      return {};
+    }
+    return math_node_add(tree, grid_, r_nodes, NODE_MATH_SUBTRACT, one, value);
+  };
+  const auto scaled = [&](const NodeOutput value, const float factor) -> NodeOutput {
     return generator_math_out(
-        math_constant_node_add(tree, grid_, r_nodes, operation, input, constant));
+        math_constant_node_add(tree, grid_, r_nodes, NODE_MATH_MULTIPLY, value, factor));
   };
   switch (mode) {
-    case PAINT_LAYER_GEN_CURVATURE_MODE_EDGES: {
-      /* max((curvature - 0.5) * 2, 0). */
-      const NodeOutput sub = apply(NODE_MATH_SUBTRACT, red, 0.5f);
-      const NodeOutput scaled = apply(NODE_MATH_MULTIPLY, sub, 2.0f);
-      return apply(NODE_MATH_MAXIMUM, scaled, 0.0f);
-    }
-    case PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES: {
-      /* max((0.5 - curvature) * 2, 0): the constant is the minuend, so a Value node holds it. */
-      const NodeOutput sub = math_node_add(tree,
-                                           grid_,
-                                           r_nodes,
-                                           NODE_MATH_SUBTRACT,
-                                           value_node_add(tree, grid_, r_nodes, 0.5f),
-                                           red);
-      const NodeOutput scaled = apply(NODE_MATH_MULTIPLY, sub, 2.0f);
-      return apply(NODE_MATH_MAXIMUM, scaled, 0.0f);
-    }
+    case PAINT_LAYER_GEN_CURVATURE_MODE_EDGES:
+      return edges;
+    case PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES:
+      return cavities;
     case PAINT_LAYER_GEN_CURVATURE_MODE_DUAL: {
-      /* abs(curvature - 0.5) * 2: both sides at once, white over the flat valley. The Absolute's
-       * second input reads nothing. */
-      const NodeOutput sub = apply(NODE_MATH_SUBTRACT, red, 0.5f);
-      const NodeOutput folded = apply(NODE_MATH_ABSOLUTE, sub, 0.0f);
-      return apply(NODE_MATH_MULTIPLY, folded, 2.0f);
+      /* 1 - (1 - edges) * (1 - cavities): the union of both sides. */
+      const NodeOutput keep_edges = one_minus(edges);
+      const NodeOutput keep_cavities = one_minus(cavities);
+      if (keep_edges.socket == nullptr || keep_cavities.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput product = math_node_add(
+          tree, grid_, r_nodes, NODE_MATH_MULTIPLY, keep_edges, keep_cavities);
+      if (product.socket == nullptr) {
+        return {};
+      }
+      return one_minus(product);
     }
-    default:
-      /* Unprocessed: the baked value itself, no side taken, no nodes of its own. */
-      return red;
+    default: {
+      /* Unprocessed: 0.5 + 0.5 * (edges - cavities), the signed difference around the half. */
+      const NodeOutput difference = math_node_add(
+          tree, grid_, r_nodes, NODE_MATH_SUBTRACT, edges, cavities);
+      if (difference.socket == nullptr) {
+        return {};
+      }
+      const NodeOutput halved = scaled(difference, 0.5f);
+      if (halved.socket == nullptr) {
+        return {};
+      }
+      return generator_math_out(
+          math_constant_node_add(tree, grid_, r_nodes, NODE_MATH_ADD, halved, 0.5f));
+    }
   }
 }
 

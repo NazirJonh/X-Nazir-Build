@@ -453,20 +453,6 @@ class PaintLayersTreeBuilder {
                                                     const MaterialPaintLayer &layer);
 
   /**
-   * The Curvature's level ladder read as the blurred background plus every band's telescope: the
-   * exact arithmetic of #paint_layer_generator_curvature_bands, node by node. \a levels holds the
-   * atlas (level zero) and its seven blurred copies; the band weights at #PAINT_LAYER_GEN_CURVATURE_SHARP
-   * and up and the blur at #PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR are the row group's value inputs.
-   * Empty when a node cannot be made. Defined in the generator build translation unit.
-   */
-  NodeOutput generator_curvature_bands_ensure(
-      bNodeTree &tree,
-      LayerGroup &group,
-      const MaterialPaintLayer &layer,
-      const NodeOutput levels[PAINT_LAYER_GEN_CURVATURE_LEVELS_NUM],
-      Vector<bNode *> &r_nodes_made);
-
-  /**
    * The levels tail the mesh-map generators share: \a value pushed into a state by the balance
    * (a clamped Add), reshaped around the half by the contrast (a clamped subtract-multiply-add),
    * then read through the inversion -- a subtract that is only built for it, the shape parameter
@@ -493,13 +479,16 @@ class PaintLayersTreeBuilder {
                                      const int index);
 
   /**
-   * The side of the baked curvature the \a mode asks for -- the Curvature's and the Edge Wear's
-   * shared arithmetic, the nodes the schema's mode comment spells -- over \a red. Empty when a
-   * node cannot be made. Defined in the generator build translation unit.
+   * The side the \a mode asks for out of the two accumulated curvature sides: Edges or Cavities
+   * alone, Dual as their union, Unprocessed as the signed difference around the half -- the nodes
+   * the schema's mode comment spells, the exact arithmetic of
+   * #paint_layer_generator_curvature_mode. Empty when a node cannot be made. Defined in the
+   * generator build translation unit.
    */
-  NodeOutput generator_curvature_side_ensure(bNodeTree &tree,
+  NodeOutput generator_curvature_mode_ensure(bNodeTree &tree,
                                              Vector<bNode *> &r_nodes,
-                                             NodeOutput red,
+                                             NodeOutput edges,
+                                             NodeOutput cavities,
                                              int mode);
 
   /**

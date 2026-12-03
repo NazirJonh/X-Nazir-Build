@@ -393,20 +393,29 @@ static void generator_topology_hash_mix(uint64_t &hash,
         hash = topology_hash_mix(hash, uint64_t(slot->image->id.session_uid));
       }
     }
-    /* The Curvature's blurred ladder is structure like its atlas: the build lays one Image Texture
-     * per level that exists, so a ladder appearing (or being rebuilt into new images) has to move
-     * the hash, or the group would keep reading the levels it was built against. */
+    /* The Curvature's blurred levels are structure like its atlas: the build lays one Image
+     * Texture per level it reads, so a ladder appearing (or being rebuilt into new images) has to
+     * move the hash, or the group would keep reading the levels it was built against. Only a valid
+     * ladder is read by the build, so only a valid one contributes its images. */
     if (spec->primary_map == MA_MESH_MAP_CURVATURE) {
       const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, MA_MESH_MAP_CURVATURE);
-      for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
-        const Image *level = (slot != nullptr) ?
-                                 BKE_mesh_maps_curvature_level_image(*slot, i + 1) :
-                                 nullptr;
-        hash = topology_hash_mix(hash, (level != nullptr) ? 1 : 0);
-        if (level != nullptr) {
-          hash = topology_hash_mix(hash, uint64_t(level->id.session_uid));
+      const bool levels_valid = slot != nullptr && BKE_mesh_maps_curvature_levels_valid(*slot);
+      hash = topology_hash_mix(hash, levels_valid ? 1 : 0);
+      if (levels_valid) {
+        for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
+          const Image *level = BKE_mesh_maps_curvature_level_image(*slot, i + 1);
+          hash = topology_hash_mix(hash, (level != nullptr) ? 1 : 0);
+          if (level != nullptr) {
+            hash = topology_hash_mix(hash, uint64_t(level->id.session_uid));
+          }
         }
       }
+      /* The Global Blur is a shape gate rather than a value: at zero the build lays no blur nodes,
+       * above it it lays the nine tap copies. Only the crossing is structure -- the radius itself
+       * rides the row group's input, so a movement inside `> 0` must not rebuild. */
+      hash = topology_hash_mix(
+          hash,
+          (paint_layer_kind_param_get(row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR) > 0.0f) ? 1 : 0);
     }
   }
   for (const int i : IndexRange(info->params_num)) {

@@ -833,9 +833,10 @@ static bool composite_generator_describe(
         }
         out.mesh_map_atlas.key = key;
         if (spec->primary_map == MA_MESH_MAP_CURVATURE) {
-          if (const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma,
-                                                                       spec->primary_map))
-          {
+          const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, spec->primary_map);
+          /* The levels are one structure: a ladder that is missing, stale or of another tile set
+           * is not read at all, and the factor answers every size from the atlas. */
+          if (slot != nullptr && BKE_mesh_maps_curvature_levels_valid(*slot)) {
             for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
               const Image *level_image = BKE_mesh_maps_curvature_level_image(*slot, i + 1);
               if (level_image != nullptr) {
@@ -869,10 +870,11 @@ static bool composite_generator_describe(
           return false;
         }
         if (spec->primary_map == MA_MESH_MAP_CURVATURE) {
-          /* The blurred ladder the bands read. A level this describe cannot copy stays empty and
-           * the factor falls back to the atlas, so a partial bake never refuses the row. */
+          /* The blurred levels the accumulation reads. They are one structure: a ladder that is
+           * missing, stale or of another tile set is not read at all, and the factor answers every
+           * size from the atlas rather than from a partial ladder. */
           const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, spec->primary_map);
-          if (slot != nullptr) {
+          if (slot != nullptr && BKE_mesh_maps_curvature_levels_valid(*slot)) {
             for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
               const Image *level_image = BKE_mesh_maps_curvature_level_image(*slot, i + 1);
               if (level_image != nullptr) {

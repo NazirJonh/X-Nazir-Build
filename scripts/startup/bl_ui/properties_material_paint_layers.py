@@ -906,25 +906,27 @@ def draw_material_color_match(layout, params):
             _draw_kind_param(layout, param)
 
 
-def _draw_kind_param(layout, param):
+def _draw_kind_param(layout, param, text=None):
     """One parameter of a row's kind, drawn as its type asks.
 
     A float draws as a slider, an integer as a number field, an enum as a menu, a color as a
     picker, a boolean as a checkbox, a vector as three number fields; the value is whichever
-    property of the parameter carries its type.
+    property of the parameter carries its type. ``text`` overrides the schema's own label where a
+    panel wants to name the parameter for its place rather than its raw schema name.
     """
+    text = param.label if text is None else text
     if param.type == 'ENUM':
-        layout.prop(param, "enum_value", text=param.label)
+        layout.prop(param, "enum_value", text=text)
     elif param.type == 'BOOL':
-        layout.prop(param, "bool_value", text=param.label)
+        layout.prop(param, "bool_value", text=text)
     elif param.type == 'INT':
-        layout.prop(param, "int_value", text=param.label)
+        layout.prop(param, "int_value", text=text)
     elif param.type == 'COLOR':
-        layout.prop(param, "color_value", text=param.label)
+        layout.prop(param, "color_value", text=text)
     elif param.type == 'VECTOR':
-        layout.prop(param, "vector_value", text=param.label)
+        layout.prop(param, "vector_value", text=text)
     else:
-        layout.prop(param, "value", text=param.label, slider=True)
+        layout.prop(param, "value", text=text, slider=True)
 
 
 # The names of the first parameters of every generator's schema, which place the pattern before the
@@ -975,13 +977,77 @@ def draw_material_generator_placement(layout, layer):
             _draw_kind_param(layout, param)
 
 
+_CURVATURE_PATTERN_PARAMS = (
+    "mode",
+    "sharp",
+    "fine",
+    "soft",
+    "medium",
+    "large",
+    "big",
+    "huge",
+)
+_CURVATURE_LEVELS_PARAMS = ("contrast", "brightness", "invert")
+_CURVATURE_GLOBAL_PARAMS = ("global_blur", "global_balance", "global_contrast")
+_CURVATURE_MICRO_PARAMS = ("micro_intensity", "micro_radius", "micro_scale")
+
+
+def _draw_kind_param_group(layout, by_name, names, texts=None):
+    """Draw the named parameters in the given order, skipping one the kind does not read now."""
+    texts = texts or {}
+    for name in names:
+        param = by_name.get(name)
+        if param is not None and param.is_active:
+            _draw_kind_param(layout, param, texts.get(name))
+
+
+def _draw_curvature_pattern_params(layout, layer):
+    """The Curvature schema split into the blocks it is read in.
+
+    The core pattern (mode and the seven detail sizes), its local levels, the global post controls,
+    and the micro details. Micro is its own collapsed section and greys out until a World Space
+    Normals atlas stands -- the row reads its divergence from that map, so the three sliders have
+    nothing to act on without it. The section stays visible (not hidden) so the dependency is
+    discoverable.
+    """
+    by_name = {param.name: param for param in layer.kind_params}
+
+    header, panel = layout.panel("material_generator_curvature", default_closed=False)
+    header.label(text="Curvature")
+    if panel:
+        _draw_kind_param_group(panel, by_name, _CURVATURE_PATTERN_PARAMS)
+
+    header, panel = layout.panel("material_generator_levels", default_closed=False)
+    header.label(text="Levels")
+    if panel:
+        _draw_kind_param_group(panel, by_name, _CURVATURE_LEVELS_PARAMS,
+                               {"invert": "Invert Pattern"})
+
+    header, panel = layout.panel("material_generator_global", default_closed=False)
+    header.label(text="Global")
+    if panel:
+        _draw_kind_param_group(panel, by_name, _CURVATURE_GLOBAL_PARAMS)
+
+    header, panel = layout.panel("material_generator_micro", default_closed=True)
+    header.label(text="Micro Details")
+    if panel:
+        panel.enabled = layer.generator_map_image_secondary is not None
+        _draw_kind_param_group(panel, by_name, _CURVATURE_MICRO_PARAMS)
+
+
 def draw_material_generator_pattern_params(layout, layer):
     """The pattern parameters of a generator row, after its placement.
 
     A parameter the kind does not read under the choices made now is left out (a Minkowski-only
     Exponent, the Offset of a noise type that reads none): the rule is the graph build's own,
     answered through the parameter's `is_active` rather than mirrored here.
+
+    The Curvature schema is long enough to read in blocks, so it draws as nested sections; every
+    other kind keeps the flat list the schema order gives it.
     """
+    if layer.generator == 'CURVATURE':
+        _draw_curvature_pattern_params(layout, layer)
+        return
     for param in layer.kind_params:
         if param.name in _GENERATOR_PLACEMENT_PARAM_NAMES:
             continue

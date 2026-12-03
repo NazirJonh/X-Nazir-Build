@@ -737,9 +737,9 @@ def draw_generator_mesh_map_slots(layout, layer):
 
     The slots come from the row's RNA view of the C++ spec table (`generator_map_type` and its
     secondary), so this draws no table of its own: a kind that reads no atlas draws nothing, and
-    the labels are the mesh map enum's own item names. An empty slot carries the "Bake needed"
-    note and the bake button for its one map; assigning an image creates the slot through the RNA
-    proxy and rebuilds the graph like a bake does. A map that is not a data (Non-Color) image is
+    the labels are the mesh map enum's own item names. An empty slot carries the bake button for
+    its one map; assigning an image creates the slot through the RNA proxy and rebuilds the graph
+    like a bake does. A map that is not a data (Non-Color) image is
     warned about rather than read as bytes that mean something else.
     """
     primary = layer.generator_map_type
@@ -773,7 +773,6 @@ def draw_generator_mesh_map_slots(layout, layer):
             use_users=False,
         )
         if image is None:
-            row.label(text="Bake needed", icon='ERROR')
             bake_row = col.row(align=True)
             bake_row.operator_context = 'INVOKE_DEFAULT'
             bake = bake_row.operator("object.mesh_map_bake", text="Bake", icon='RENDER_STILL')
@@ -816,26 +815,40 @@ _generator_mask_kinds = (
 )
 
 
-def draw_material_generator_kind_picker(layout, layer):
-    """The generator choice as two labelled columns, the way the asset shelf groups its items.
+_generator_picker_layer = None
 
-    Each button is a plain enum assignment through ``prop_enum``: no operator and no context
-    pointer, so the draw cannot fail on a row the caller already resolved. Items are looked up by
-    identifier in the property's own enum, so an identifier this build does not offer is skipped
-    instead of drawn against a stale label.
+
+class MATERIAL_MT_generator_kind(Menu):
+    """The generator choice as a two-column dropdown, the way the asset shelf groups its items.
+
+    The panel sets the row before opening the menu; the pointer keeps the menu working when the
+    popup context does not carry it. Each entry is a plain enum assignment through ``prop_enum``:
+    no operator and no extra data-block. Items are looked up by identifier in the property's own
+    enum, so an identifier this build does not offer is skipped instead of drawn against a stale
+    label.
     """
-    names = {item.identifier: item.name for item in layer.bl_rna.properties["generator"].enum_items}
-    split = layout.split(factor=0.5)
-    for column, label, identifiers in (
-        (split.column(), "Generate Patterns", _generator_generate_pattern_kinds),
-        (split.column(), "Generator Mask", _generator_mask_kinds),
-    ):
-        column.label(text=label)
-        for identifier in identifiers:
-            name = names.get(identifier)
-            if name is None:
-                continue
-            column.prop_enum(layer, "generator", identifier, text=name)
+
+    bl_label = "Pattern"
+
+    def draw(self, context):
+        layer = getattr(context, "material_paint_layer_picker", None)
+        if layer is None:
+            layer = _generator_picker_layer
+        if layer is None:
+            return
+        names = {item.identifier: item.name
+                 for item in layer.bl_rna.properties["generator"].enum_items}
+        split = self.layout.split(factor=0.5)
+        for column, label, identifiers in (
+            (split.column(), "Generate Patterns", _generator_generate_pattern_kinds),
+            (split.column(), "Generator Mask", _generator_mask_kinds),
+        ):
+            column.label(text=label)
+            for identifier in identifiers:
+                name = names.get(identifier)
+                if name is None:
+                    continue
+                column.prop_enum(layer, "generator", identifier, text=name)
 
 
 def draw_material_generator_layer(layout, context, owner, layer, draw_channels=True,
@@ -850,10 +863,15 @@ def draw_material_generator_layer(layout, context, owner, layer, draw_channels=T
     draw_channels=False and the ramp gets a subpanel of its own, as the Gradient's does.
     """
     # The kind selector comes first: everything below draws from the schema of the kind it shows.
-    header, panel = layout.panel("material_generator_kind", default_closed=False)
-    header.label(text="Pattern Type")
-    if panel:
-        draw_material_generator_kind_picker(panel, layer)
+    # A real dropdown, so the pattern list opens only when asked for.
+    global _generator_picker_layer
+    _generator_picker_layer = layer
+    names = {item.identifier: item.name
+             for item in layer.bl_rna.properties["generator"].enum_items}
+    row = layout.row(align=True)
+    row.label(text="Pattern")
+    row.context_pointer_set("material_paint_layer_picker", layer)
+    row.menu("MATERIAL_MT_generator_kind", text=names.get(layer.generator, layer.generator))
     # A node-group pattern is the row's own definition tree: the slot names it, and the slot's
     # button opens it, the way a node-group filter's tree is edited.
     if layer.generator == 'NODE_GROUP':
@@ -2912,6 +2930,7 @@ class LAYER_MATERIAL_PT_custom_type(LayerMaterialButtonsPanel, Panel):
 
 classes = (
     MATERIAL_MT_context_menu,
+    MATERIAL_MT_generator_kind,
     MATERIAL_MT_layered,
     MATERIAL_UL_matslots,
     MATERIAL_PT_preview,

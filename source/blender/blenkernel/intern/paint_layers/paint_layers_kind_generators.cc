@@ -82,6 +82,14 @@ static const PaintLayerKindEnumItem generator_switch_items[] = {
 };
 static_assert(int(std::size(generator_switch_items)) - 1 == PAINT_LAYER_GEN_ON);
 
+/* The Position gradient's axes, the component of the placed coordinate it walks. */
+static const PaintLayerKindEnumItem generator_position_axis_items[] = {
+    {PAINT_LAYER_GEN_POSITION_AXIS_X, "X", "X"},
+    {PAINT_LAYER_GEN_POSITION_AXIS_Y, "Y", "Y"},
+    {PAINT_LAYER_GEN_POSITION_AXIS_Z, "Z", "Z"},
+};
+static_assert(int(std::size(generator_position_axis_items)) - 1 == PAINT_LAYER_GEN_POSITION_AXIS_Z);
+
 /* The Curvature generator's modes: which side of the baked curvature the row reads. */
 static const PaintLayerKindEnumItem curvature_mode_items[] = {
     {PAINT_LAYER_GEN_CURVATURE_MODE_EDGES, "EDGES", "Edges"},
@@ -480,6 +488,59 @@ static const PaintLayerKindParam facing_generator_params[] = {
 static_assert(std::size(facing_generator_params) == PAINT_LAYER_GEN_FACING_PARAM_NUM);
 static_assert(PAINT_LAYER_GEN_FACING_RAMP == int(std::size(facing_generator_params)) - 1);
 
+/* The Position gradient's space: the mesh's own position, not the atlas' UV. UV has no position
+ * to walk, so the two entries are the only choices this generator offers. */
+static const PaintLayerKindEnumItem generator_position_space_items[] = {
+    {MA_PAINT_LAYER_GRADIENT_SPACE_OBJECT, "OBJECT", "Object"},
+    {MA_PAINT_LAYER_GRADIENT_SPACE_GENERATED, "GENERATED", "Generated"},
+};
+
+/* The Position gradient's own parameters: the axis the placed coordinate runs along, the two
+ * ends of the walk, then the levels. The axis is chosen when the graph is built, so an edit of
+ * it is a shape edit; the two ends and the levels ride the row group's inputs. */
+static const PaintLayerKindParam position_generator_params[] = {
+    {"space",
+     "Space",
+     float(MA_PAINT_LAYER_GRADIENT_SPACE_GENERATED),
+     float(MA_PAINT_LAYER_GRADIENT_SPACE_OBJECT),
+     float(MA_PAINT_LAYER_GRADIENT_SPACE_GENERATED),
+     PaintLayerKindParamType::Enum,
+     generator_position_space_items,
+     int(std::size(generator_position_space_items))},
+    {"scale", "Scale X", 1.0f, 0.01f, 1000.0f},
+    {"scale_y", "Scale Y", 1.0f, 0.01f, 1000.0f},
+    {"rotation", "Rotation", 0.0f, 0.0f, 360.0f},
+    {"offset_x", "Offset X", 0.0f, -1000.0f, 1000.0f},
+    {"offset_y", "Offset Y", 0.0f, -1000.0f, 1000.0f},
+    {"seed", "Seed", 0.0f, 0.0f, 10000.0f, PaintLayerKindParamType::Int},
+    {"scale_lock", "Lock Scale", 1.0f, 0.0f, 1.0f, PaintLayerKindParamType::Bool},
+    {"axis",
+     "Axis",
+     float(PAINT_LAYER_GEN_POSITION_AXIS_Z),
+     float(PAINT_LAYER_GEN_POSITION_AXIS_X),
+     float(PAINT_LAYER_GEN_POSITION_AXIS_Z),
+     PaintLayerKindParamType::Enum,
+     generator_position_axis_items,
+     int(std::size(generator_position_axis_items))},
+    /* The Generated space reads the orco, 0..1 over the bounding box; the Object space reads
+     * the meters, so the ends mean what the mesh's scale means there. */
+    {"start", "Start", 0.0f, -1000.0f, 1000.0f},
+    {"end", "End", 1.0f, -1000.0f, 1000.0f},
+    {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
+    {"brightness", "Brightness", 0.0f, -1.0f, 1.0f},
+    {"invert",
+     "Invert",
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_ON),
+     PaintLayerKindParamType::Enum,
+     generator_switch_items,
+     int(std::size(generator_switch_items))},
+    {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
+};
+static_assert(std::size(position_generator_params) == PAINT_LAYER_GEN_POSITION_PARAM_NUM);
+static_assert(PAINT_LAYER_GEN_POSITION_RAMP == int(std::size(position_generator_params)) - 1);
+
 /* -------------------------------------------------------------------- */
 /** \name Generator parameters and the nodes they drive
  *
@@ -679,6 +740,13 @@ static const GeneratorSocketParam facing_generator_sockets[] = {
     {PAINT_LAYER_GEN_FACING_BRIGHTNESS, "Brightness"},
 };
 
+static const GeneratorSocketParam position_generator_sockets[] = {
+    {PAINT_LAYER_GEN_POSITION_START, "Start"},
+    {PAINT_LAYER_GEN_POSITION_END, "End"},
+    {PAINT_LAYER_GEN_POSITION_CONTRAST, "Contrast"},
+    {PAINT_LAYER_GEN_POSITION_BRIGHTNESS, "Brightness"},
+};
+
 /** The sockets of the pattern's node that \a kind's parameters drive, and its conditional ones. */
 static void generator_socket_tables(const int kind,
                                     Span<const GeneratorSocketParam> &r_sockets,
@@ -745,6 +813,12 @@ static void generator_socket_tables(const int kind,
        * levels; the inversion decides the tail's subtract and stays out of the table. */
       r_sockets = Span<const GeneratorSocketParam>(
           facing_generator_sockets, std::size(facing_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_POSITION:
+      /* The two ends of the walk and the levels ride the row group's inputs; the axis decides
+       * which component the build separates and stays out of the table. */
+      r_sockets = Span<const GeneratorSocketParam>(
+          position_generator_sockets, std::size(position_generator_sockets));
       return;
     default:
       return;
@@ -919,6 +993,18 @@ static const PaintLayerKindInfo generator_kinds[] = {
      paint_layer_all_roles,
      facing_generator_params,
      int(std::size(facing_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    /* The Position: the one generator that reads no atlas at all -- the placed coordinate's own
+     * component between two ends, in the Object or the Generated space. Live, where every atlas
+     * kind waits for its bake. */
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_POSITION,
+     "Position",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     position_generator_params,
+     int(std::size(position_generator_params)),
      PAINT_LAYER_KIND_GENERATES,
      false},
 };

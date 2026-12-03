@@ -68,6 +68,12 @@ float paint_layer_generator_object_random_cpu_factor(const PaintMaterialComposit
  */
 float paint_layer_generator_facing_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                               const float3 &coordinate);
+/**
+ * The Position's CPU factor: the placed coordinate's own component walked from the range's start
+ * to its end, then the levels tail. The one factor that reads no atlas.
+ */
+float paint_layer_generator_position_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                const float3 &coordinate);
 
 /**
  * The registry's #PaintLayerGeneratorInfo::own_color for the Voronoi: the cell colour the pattern
@@ -162,6 +168,13 @@ KindEmitResult paint_layer_generator_object_random_gpu_emit(PaintLayersTreeBuild
                                                             const RowEmitContext &ctx);
 KindEmitResult paint_layer_generator_facing_gpu_emit(PaintLayersTreeBuilder &builder,
                                                      const RowEmitContext &ctx);
+/**
+ * The GPU emission of the Position generator: the placed coordinate separated, its row axis
+ * walked from the range's start to its end through a clamped divide, then the shared levels into
+ * the ramp tail. Reads no atlas.
+ */
+KindEmitResult paint_layer_generator_position_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                       const RowEmitContext &ctx);
 
 }  // namespace bke::paint_layers
 }  // namespace blender

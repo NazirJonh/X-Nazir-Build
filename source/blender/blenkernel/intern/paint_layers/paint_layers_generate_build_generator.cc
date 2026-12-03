@@ -17,6 +17,7 @@
 #include "BKE_paint_layers_generator.hh"
 
 #include "BLI_listbase.h"
+#include "BLI_math_base.h"
 #include "BLI_math_vector.h"
 #include "BLI_string.h"
 #include "BLI_string_utf8.h"
@@ -1995,6 +1996,116 @@ GeneratorFactor PaintLayersTreeBuilder::generator_facing_factor_ensure(
   return out;
 }
 
+GeneratorFactor PaintLayersTreeBuilder::generator_position_factor_ensure(
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+{
+  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+    return *cached;
+  }
+  Vector<bNode *> nodes_made;
+  const auto discard = [&]() -> GeneratorFactor {
+    this->nodes_discard(tree, nodes_made);
+    return {};
+  };
+
+  /* The coordinate the gradient walks: the Object or the Generated space's own output, placed
+   * like every pattern's. */
+  const int space = paint_layer_generator_space_of(layer);
+  bNode *placed_node = this->generator_placed_coordinate_ensure(
+      tree, group, layer, space, nodes_made);
+  bNodeSocket *placed = (placed_node != nullptr) ? socket_out(*placed_node, "Vector") : nullptr;
+  if (placed == nullptr) {
+    return discard();
+  }
+
+  NodeOutput xyz[3];
+  if (!separate_xyz_node_add(tree, grid_, nodes_made, {placed_node, placed}, xyz)) {
+    return discard();
+  }
+  /* The axis is chosen when the graph is built, so an edit of it is a shape edit: the one
+   * component's chain is laid, the others are not. */
+  const int axis = clamp_i(int(paint_layer_kind_param_get(layer, PAINT_LAYER_GEN_POSITION_AXIS)),
+                           0,
+                           2);
+  const NodeOutput component = xyz[axis];
+  if (component.socket == nullptr) {
+    return discard();
+  }
+
+  /* The walk from the range's start to its end: (component - start) / (end - start), clamped --
+   * with the empty span killed to zero, exactly what the CPU's stage gives. The flag stands when
+   * the span reads under the CPU's own 1e-9, and the product wipes the walked value then; the
+   * Math node's safe divide answers zero for a span of exactly nil, but a tiny one would walk
+   * the clamp's end rather than read the low state the CPU keeps. */
+  bNodeSocket *start = this->generator_param_input(group, layer, PAINT_LAYER_GEN_POSITION_START);
+  bNodeSocket *end = this->generator_param_input(group, layer, PAINT_LAYER_GEN_POSITION_END);
+  if (start == nullptr || end == nullptr) {
+    return discard();
+  }
+  const NodeOutput span = math_node_add(tree,
+                                        grid_,
+                                        nodes_made,
+                                        NODE_MATH_SUBTRACT,
+                                        {group.group_input, end},
+                                        {group.group_input, start});
+  if (span.socket == nullptr) {
+    return discard();
+  }
+  const NodeOutput span_abs = generator_math_out(
+      math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_ABSOLUTE, span, 0.0f));
+  const NodeOutput degenerate = (span_abs.socket != nullptr) ?
+                                    generator_math_out(math_constant_node_add(tree,
+                                                                  grid_,
+                                                                  nodes_made,
+                                                                  NODE_MATH_LESS_THAN,
+                                                                  span_abs,
+                                                                  1e-9f)) :
+                                    NodeOutput{};
+  const NodeOutput kill = (degenerate.socket != nullptr) ?
+                              math_node_add(tree,
+                                            grid_,
+                                            nodes_made,
+                                            NODE_MATH_SUBTRACT,
+                                            value_node_add(tree, grid_, nodes_made, 1.0f),
+                                            degenerate) :
+                              NodeOutput{};
+  const NodeOutput offset = math_node_add(
+      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, component, {group.group_input, start});
+  const NodeOutput walked = (offset.socket != nullptr) ?
+                                math_node_add(
+                                    tree, grid_, nodes_made, NODE_MATH_DIVIDE, offset, span) :
+                                NodeOutput{};
+  const NodeOutput walked_out = (walked.socket != nullptr && kill.socket != nullptr) ?
+                                    math_node_add(tree,
+                                                  grid_,
+                                                  nodes_made,
+                                                  NODE_MATH_MULTIPLY,
+                                                  walked,
+                                                  kill) :
+                                    NodeOutput{};
+  if (walked_out.socket == nullptr) {
+    return discard();
+  }
+  walked_out.node->custom2 = SHD_MATH_CLAMP;
+
+  const NodeOutput factor = this->generator_levels_tail_ensure(tree,
+                                                               group,
+                                                               layer,
+                                                               walked_out,
+                                                               PAINT_LAYER_GEN_POSITION_CONTRAST,
+                                                               PAINT_LAYER_GEN_POSITION_BRIGHTNESS,
+                                                               PAINT_LAYER_GEN_POSITION_INVERT,
+                                                               nodes_made);
+  if (factor.socket == nullptr) {
+    return discard();
+  }
+
+  GeneratorFactor out;
+  out.factor = factor;
+  generator_factors_.add(&layer, out);
+  return out;
+}
+
 /** The mesh-map generators' emissions are the factor over the ramp tail every pattern shares. */
 static KindEmitResult generator_mesh_map_gpu_emit(PaintLayersTreeBuilder &builder,
                                                   const RowEmitContext &ctx)
@@ -2029,6 +2140,17 @@ KindEmitResult paint_layer_generator_facing_gpu_emit(PaintLayersTreeBuilder &bui
                                                      const RowEmitContext &ctx)
 {
   const GeneratorFactor pattern = builder.generator_facing_factor_ensure(
+      ctx.tree, ctx.group, ctx.layer);
+  if (pattern.factor.socket == nullptr) {
+    return {};
+  }
+  return builder.generator_ramp_emit(ctx, pattern);
+}
+
+KindEmitResult paint_layer_generator_position_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                       const RowEmitContext &ctx)
+{
+  const GeneratorFactor pattern = builder.generator_position_factor_ensure(
       ctx.tree, ctx.group, ctx.layer);
   if (pattern.factor.socket == nullptr) {
     return {};

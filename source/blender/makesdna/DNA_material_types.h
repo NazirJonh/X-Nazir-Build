@@ -1213,6 +1213,12 @@ enum eMaterialPaintLayerGenerator : int16_t {
    * settling upward or snow on the top faces needs.
    */
   MA_PAINT_LAYER_GENERATOR_FACING = 15,
+  /**
+   * A gradient along an axis of the mesh's position: the placed coordinate's component between
+   * two ends, in the Object or the Generated space. The mask dust settling from the top or water
+   * staining upward needs, live -- no bake asks for it.
+   */
+  MA_PAINT_LAYER_GENERATOR_POSITION = 16,
 };
 
 /**

@@ -748,6 +748,31 @@ enum PaintLayerGeneratorFacingParam : int {
 };
 static_assert(PAINT_LAYER_GEN_FACING_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
 
+/** The axis a Position gradient runs along, the codes of its own enum. */
+enum PaintLayerGeneratorPositionAxis : int {
+  PAINT_LAYER_GEN_POSITION_AXIS_X = 0,
+  PAINT_LAYER_GEN_POSITION_AXIS_Y = 1,
+  PAINT_LAYER_GEN_POSITION_AXIS_Z = 2,
+};
+
+/** The positions of the Position generator's parameters in its schema; the ramp is last. */
+enum PaintLayerGeneratorPositionParam : int {
+  /** Which component of the placed coordinate the gradient runs along. */
+  PAINT_LAYER_GEN_POSITION_AXIS = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  /** The coordinate the gradient reads zero at, in the row's space. */
+  PAINT_LAYER_GEN_POSITION_START,
+  /** The coordinate the gradient reads one at. */
+  PAINT_LAYER_GEN_POSITION_END,
+  PAINT_LAYER_GEN_POSITION_CONTRAST,
+  PAINT_LAYER_GEN_POSITION_BRIGHTNESS,
+  /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
+  PAINT_LAYER_GEN_POSITION_INVERT,
+  /** The colour ramp of a colour channel, in #MaterialPaintLayer::ramp. */
+  PAINT_LAYER_GEN_POSITION_RAMP,
+  PAINT_LAYER_GEN_POSITION_PARAM_NUM,
+};
+static_assert(PAINT_LAYER_GEN_POSITION_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
+
 /**
  * The levels tail every mesh-map and position generator shares: the pattern's value pushed into
  * a state by the balance, reshaped around the half by the contrast, then read through the
@@ -790,6 +815,27 @@ inline float paint_layer_generator_facing_apply(const float facing_dot,
 {
   return paint_layer_generator_levels_apply(
       paint_layer_generator_facing_falloff(facing_dot, align), brightness, contrast, invert);
+}
+
+/**
+ * One texel of the Position generator: the coordinate's own component walked from \a start's
+ * zero to \a end's one, then the levels tail. A reversed span walks the gradient backwards; an
+ * empty one reads zero, the Math node's own rule for a zero divisor, so a degenerate range is
+ * the low state and never a NaN. A span under the CPU's own 1e-9 is treated as empty, the same
+ * threshold the graph's kill node uses.
+ */
+inline float paint_layer_generator_position_apply(const float coordinate_component,
+                                                  const float start,
+                                                  const float end,
+                                                  const float brightness,
+                                                  const float contrast,
+                                                  const bool invert)
+{
+  const float span = end - start;
+  const float walked = (std::abs(span) < 1e-9f) ?
+                           0.0f :
+                           std::clamp((coordinate_component - start) / span, 0.0f, 1.0f);
+  return paint_layer_generator_levels_apply(walked, brightness, contrast, invert);
 }
 
 /**

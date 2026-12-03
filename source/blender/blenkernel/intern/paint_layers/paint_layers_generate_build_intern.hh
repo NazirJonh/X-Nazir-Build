@@ -474,6 +474,17 @@ class PaintLayersTreeBuilder {
                                                  const MaterialPaintLayer &layer);
 
   /**
+   * The Position's answer: the placed coordinate -- the Object or the Generated space's own --
+   * separated, its axis component walked from the range's start to its end through a clamped
+   * division, through the shared levels. The one pattern of the coordinates that reads no atlas.
+   * Built once and shared by every channel of the row. Defined in the generator build
+   * translation unit.
+   */
+  GeneratorFactor generator_position_factor_ensure(bNodeTree &tree,
+                                                   LayerGroup &group,
+                                                   const MaterialPaintLayer &layer);
+
+  /**
    * The levels tail the mesh-map generators share: \a value pushed into a state by the balance
    * (a clamped Add), reshaped around the half by the contrast (a clamped subtract-multiply-add),
    * then read through the inversion -- a subtract that is only built for it, the shape parameter

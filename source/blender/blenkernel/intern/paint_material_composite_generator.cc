@@ -568,6 +568,22 @@ float paint_layer_generator_facing_cpu_factor(const PaintMaterialCompositeGradie
       gradient.params[PAINT_LAYER_GEN_FACING_INVERT] != 0.0f);
 }
 
+float paint_layer_generator_position_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                const float3 &coordinate)
+{
+  /* The axis component of the placed coordinate -- the object-space position or the Generated
+   * orco, whichever the row's space names -- between the range's two ends. The 2D preview of an
+   * approximate row reads the texel UV here, which is the closest answer it has. */
+  const int axis = clamp_i(int(gradient.params[PAINT_LAYER_GEN_POSITION_AXIS]), 0, 2);
+  return paint_layer_generator_position_apply(
+      coordinate[axis],
+      gradient.params[PAINT_LAYER_GEN_POSITION_START],
+      gradient.params[PAINT_LAYER_GEN_POSITION_END],
+      gradient.params[PAINT_LAYER_GEN_POSITION_BRIGHTNESS],
+      gradient.params[PAINT_LAYER_GEN_POSITION_CONTRAST],
+      gradient.params[PAINT_LAYER_GEN_POSITION_INVERT] != 0.0f);
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */

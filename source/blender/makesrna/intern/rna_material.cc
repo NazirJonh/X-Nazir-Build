@@ -458,6 +458,11 @@ static const EnumPropertyItem rna_enum_material_paint_layer_generator_items[] = 
      0,
      "Facing",
      "The baked world normals dotted with a direction: dust settling upward, snow on the top faces"},
+    {MA_PAINT_LAYER_GENERATOR_POSITION,
+     "POSITION",
+     0,
+     "Position",
+     "A gradient along an axis of the mesh's position, between two ends -- live, no bake"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 

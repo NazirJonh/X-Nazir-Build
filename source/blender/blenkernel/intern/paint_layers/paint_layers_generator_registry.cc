@@ -217,6 +217,16 @@ static constexpr PaintLayerGeneratorInfo generators[] = {
      .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
      .cpu_factor = &paint_layer_generator_facing_cpu_factor,
      .gpu_emit = &bke::paint_layers::paint_layer_generator_facing_gpu_emit},
+    /* The Position: the placed coordinate's own component between two ends. The one generator
+     * that reads no atlas, so it lays live -- no bake to wait for. */
+    {.subtype = MA_PAINT_LAYER_GENERATOR_POSITION,
+     .name = "Position",
+     .identifier = "POSITION",
+     .menu_name = N_("Position Layer"),
+     .description = N_("A gradient along an axis of the mesh's position, between two ends -- live, no bake"),
+     .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
+     .cpu_factor = &paint_layer_generator_position_cpu_factor,
+     .gpu_emit = &bke::paint_layers::paint_layer_generator_position_gpu_emit},
 };
 
 const PaintLayerGeneratorInfo *BKE_paint_layers_generator_find(const int16_t subtype)

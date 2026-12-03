@@ -1791,6 +1791,72 @@ TEST_F(PaintLayersGraphEvalTest, facing_without_a_bake_lays_nothing)
   EXPECT_TRUE(layers.is_empty());
 }
 
+/* -------------------------------------------------------------------- */
+/** \name Position
+ *
+ * The one generator that reads no atlas: the placed coordinate's own axis component walked from
+ * the range's start to its end, then the levels. The fixture's flat grid maps its object XY to
+ * its UV, so the X and the Y axes carry the walk and the Z reads its zero.
+ * \{ */
+
+TEST_F(PaintLayersGraphEvalTest, position_parity_over_the_axes_and_the_range)
+{
+  MaterialPaintLayer *row = add_generator_layer("Position", MA_PAINT_LAYER_GENERATOR_POSITION);
+  ASSERT_NE(row, nullptr);
+  const float tolerance = 1e-6f;
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+
+  const struct {
+    const char *what;
+    int param;
+    float value;
+  } vectors[] = {
+      {"axis X", PAINT_LAYER_GEN_POSITION_AXIS, float(PAINT_LAYER_GEN_POSITION_AXIS_X)},
+      {"axis Y", PAINT_LAYER_GEN_POSITION_AXIS, float(PAINT_LAYER_GEN_POSITION_AXIS_Y)},
+      {"axis Z", PAINT_LAYER_GEN_POSITION_AXIS, float(PAINT_LAYER_GEN_POSITION_AXIS_Z)},
+      {"narrow window", PAINT_LAYER_GEN_POSITION_START, 0.25f},
+      {"window moved", PAINT_LAYER_GEN_POSITION_END, 0.75f},
+      {"reversed span", PAINT_LAYER_GEN_POSITION_START, 2.0f},
+      {"degenerate span", PAINT_LAYER_GEN_POSITION_END, 2.0f},
+      {"brightness full", PAINT_LAYER_GEN_POSITION_BRIGHTNESS, 1.0f},
+      {"contrast hard", PAINT_LAYER_GEN_POSITION_CONTRAST, 4.0f},
+      {"scale half", PAINT_LAYER_GEN_SCALE, 0.5f},
+      {"offset", PAINT_LAYER_GEN_OFFSET_X, 0.25f},
+  };
+  for (const auto &vector : vectors) {
+    SCOPED_TRACE(vector.what);
+    /* The axis is an Enum, stored as an int: the float setter refuses it. */
+    if (paint_layer_kind_param_type(*row, vector.param) == PaintLayerKindParamType::Enum) {
+      set_param_int(*row, vector.param, int(vector.value));
+    }
+    else {
+      set_param(*row, vector.param, vector.value);
+    }
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  set_param_int(*row, PAINT_LAYER_GEN_POSITION_INVERT, 1);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param_int(*row, PAINT_LAYER_GEN_POSITION_INVERT, 0);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param_int(*row, PAINT_LAYER_GEN_SEED, 1234);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
+TEST_F(PaintLayersGraphEvalTest, position_object_space_parity)
+{
+  MaterialPaintLayer *row = add_generator_layer("Position", MA_PAINT_LAYER_GENERATOR_POSITION);
+  ASSERT_NE(row, nullptr);
+  set_param_int(*row, PAINT_LAYER_GEN_SPACE, PAINT_LAYER_GEN_SPACE_OBJECT);
+  /* The approximate preview reads the texel UV for the Object space too, which is the object XY
+   * of the fixture's flat grid -- the walk the graph's Object output gives at the same texel. */
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR);
+  set_param(*row, PAINT_LAYER_GEN_POSITION_START, 0.25f);
+  set_param(*row, PAINT_LAYER_GEN_POSITION_END, 0.75f);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR);
+}
+
+/** \} */
+
 /** A 4x4 Non-Color byte atlas of one constant colour, the atlas a known-value read wants. */
 static Image *add_flat_byte_atlas(Main &bmain, const char *name, const float fill[4])
 {
@@ -2063,6 +2129,7 @@ TEST(generator_registry, matches_the_kind_schemas_and_the_rna_enum)
       {MA_PAINT_LAYER_GENERATOR_EDGE, "EDGE", "Edge"},
       {MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM, "OBJECT_RANDOM", "Object Random"},
       {MA_PAINT_LAYER_GENERATOR_FACING, "FACING", "Facing"},
+      {MA_PAINT_LAYER_GENERATOR_POSITION, "POSITION", "Position"},
   };
 
   const Span<const PaintLayerGeneratorInfo> generators = BKE_paint_layers_generator_all();

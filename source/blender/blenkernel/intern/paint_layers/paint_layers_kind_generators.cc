@@ -436,6 +436,26 @@ static const PaintLayerKindParam curvature_generator_params[] = {
 static_assert(std::size(curvature_generator_params) == PAINT_LAYER_GEN_CURVATURE_PARAM_NUM);
 static_assert(PAINT_LAYER_GEN_CURVATURE_RAMP == int(std::size(curvature_generator_params)) - 1);
 
+/* The plain mesh-map generators -- the Ambient Occlusion and the Edge share one schema: the baked
+ * atlas' value through the levels, the ramp last. The invert is the graph's shape, a subtract that
+ * is only built for it; the two levels ride the row group's inputs, an edit is a value edit. */
+static const PaintLayerKindParam mesh_map_generator_params[] = {
+    GENERATOR_ATLAS_PLACEMENT_PARAMS()
+    {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
+    {"brightness", "Brightness", 0.0f, -1.0f, 1.0f},
+    {"invert",
+     "Invert",
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_ON),
+     PaintLayerKindParamType::Enum,
+     generator_switch_items,
+     int(std::size(generator_switch_items))},
+    {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
+};
+static_assert(std::size(mesh_map_generator_params) == PAINT_LAYER_GEN_MESH_MAP_PARAM_NUM);
+static_assert(PAINT_LAYER_GEN_MESH_MAP_RAMP == int(std::size(mesh_map_generator_params)) - 1);
+
 /* -------------------------------------------------------------------- */
 /** \name Generator parameters and the nodes they drive
  *
@@ -613,6 +633,17 @@ static const GeneratorSocketParam curvature_generator_sockets[] = {
     {PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE, "Micro Scale"},
 };
 
+/* The plain mesh-map generators share the Curvature's shape: no pattern node, the emission's own
+ * arithmetic, and the two levels as the row group's value inputs. */
+#define GENERATOR_MESH_MAP_SOCKETS()                                       \
+  {PAINT_LAYER_GEN_MESH_MAP_CONTRAST, "Contrast"},                        \
+      {PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS, "Brightness"}
+
+static const GeneratorSocketParam ambient_occlusion_generator_sockets[] = {
+    GENERATOR_MESH_MAP_SOCKETS()};
+static const GeneratorSocketParam edge_generator_sockets[] = {GENERATOR_MESH_MAP_SOCKETS()};
+#undef GENERATOR_MESH_MAP_SOCKETS
+
 /** The sockets of the pattern's node that \a kind's parameters drive, and its conditional ones. */
 static void generator_socket_tables(const int kind,
                                     Span<const GeneratorSocketParam> &r_sockets,
@@ -661,6 +692,14 @@ static void generator_socket_tables(const int kind,
        * and the inversion decide which nodes the build makes and stay out of this table. */
       r_sockets = Span<const GeneratorSocketParam>(
           curvature_generator_sockets, std::size(curvature_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION:
+      r_sockets = Span<const GeneratorSocketParam>(ambient_occlusion_generator_sockets,
+                                                   std::size(ambient_occlusion_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_EDGE:
+      r_sockets = Span<const GeneratorSocketParam>(
+          edge_generator_sockets, std::size(edge_generator_sockets));
       return;
     default:
       return;
@@ -793,6 +832,28 @@ static const PaintLayerKindInfo generator_kinds[] = {
      paint_layer_all_roles,
      curvature_generator_params,
      int(std::size(curvature_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    /* The plain mesh-map generators share one schema: the baked atlas' value through the levels,
+     * exactly the Curvature's contract without its mode. Each reads its own atlas, which
+     * #paint_layer_generator_mesh_map_atlas_type names, and lays nothing until that map is
+     * baked. */
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION,
+     "Ambient Occlusion",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     mesh_map_generator_params,
+     int(std::size(mesh_map_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_EDGE,
+     "Edge",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     mesh_map_generator_params,
+     int(std::size(mesh_map_generator_params)),
      PAINT_LAYER_KIND_GENERATES,
      false},
 };

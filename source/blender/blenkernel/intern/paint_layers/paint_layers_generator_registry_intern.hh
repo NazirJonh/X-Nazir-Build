@@ -47,6 +47,15 @@ float paint_layer_generator_grunge_cpu_factor(const PaintMaterialCompositeGradie
  */
 float paint_layer_generator_curvature_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                                  const float3 &coordinate);
+/**
+ * The plain mesh-map generators' CPU factors: the baked atlas read at the placed UV -- the scalar
+ * atlas' R for the Ambient Occlusion and the Edge -- through the shared levels tail. The payload's
+ * #PaintMaterialCompositeGradient::mesh_map_atlas is the buffer they read.
+ */
+float paint_layer_generator_ambient_occlusion_cpu_factor(
+    const PaintMaterialCompositeGradient &gradient, const float3 &coordinate);
+float paint_layer_generator_edge_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                            const float3 &coordinate);
 
 /**
  * The registry's #PaintLayerGeneratorInfo::own_color for the Voronoi: the cell colour the pattern
@@ -127,6 +136,16 @@ KindEmitResult paint_layer_generator_node_group_gpu_emit(PaintLayersTreeBuilder 
  */
 KindEmitResult paint_layer_generator_curvature_gpu_emit(PaintLayersTreeBuilder &builder,
                                                         const RowEmitContext &ctx);
+
+/**
+ * The GPU emissions of the plain mesh-map generators beside the Curvature: the baked atlas' Image
+ * Texture (Extend) over the placed coordinate, the red of it through the levels into the ramp
+ * tail.
+ */
+KindEmitResult paint_layer_generator_ambient_occlusion_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                               const RowEmitContext &ctx);
+KindEmitResult paint_layer_generator_edge_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                   const RowEmitContext &ctx);
 
 }  // namespace bke::paint_layers
 }  // namespace blender

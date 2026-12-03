@@ -58,6 +58,9 @@ static constexpr MeshMapGeneratorSpec mesh_map_generator_specs[] = {
      * type is a vector one to the bake's own classification (#paint_layer_mesh_map_is_scalar),
      * which is what sizes the copy's three channels. */
     {MA_PAINT_LAYER_GENERATOR_CURVATURE, MA_MESH_MAP_CURVATURE, MA_MESH_MAP_NORMAL_WORLD, false},
+    /* The plain mesh-map generators: one scalar atlas each, no secondary map. */
+    {MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION, MA_MESH_MAP_AO, -1, false},
+    {MA_PAINT_LAYER_GENERATOR_EDGE, MA_MESH_MAP_EDGE, -1, false},
 };
 
 /* The table is keyed on the subtype: two rows of one kind would silently answer the find for

@@ -1189,6 +1189,18 @@ enum eMaterialPaintLayerGenerator : int16_t {
    * Curvature map.
    */
   MA_PAINT_LAYER_GENERATOR_CURVATURE = 11,
+  /**
+   * Ambient occlusion as the pattern: the baked AO mesh-map atlas (#MA_MESH_MAP_AO) read at the
+   * placed UV, the shading the corners receive, through a balance and a contrast. The mask a
+   * grime or an edge darkening needs.
+   */
+  MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION = 12,
+  /**
+   * Mesh edges as the pattern: the baked Edge mesh-map atlas (#MA_MESH_MAP_EDGE, the Bevel
+   * normal's break) read at the placed UV. The mask an edge highlight or a chip needs, finer
+   * along the crease than the Pointiness curvature is.
+   */
+  MA_PAINT_LAYER_GENERATOR_EDGE = 13,
 };
 
 /**

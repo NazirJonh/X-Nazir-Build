@@ -483,6 +483,51 @@ float paint_layer_generator_curvature_cpu_factor(const PaintMaterialCompositeGra
       gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST]);
 }
 
+/**
+ * The shared factor of the plain mesh-map generators: the atlas read at the placed UV -- the
+ * scalar atlas' R for the Ambient Occlusion and the Edge, the mean of the Object ID's per-object
+ * colour for the Object Random -- through the balance, the contrast and the inversion the kind's
+ * schema lays out at the shared positions. The levels are the one tail the CPU stages and the
+ * graph's nodes both spell; the atlas is read the way the graph's Image Texture (Extend) reads it,
+ * the texel-centre convention clamped at the border.
+ */
+static float generator_mesh_map_factor(const PaintMaterialCompositeGradient &gradient,
+                                       const float3 &coordinate,
+                                       const bool mean_rgb)
+{
+  const PaintMaterialMeshMapAtlas *atlas = gradient.mesh_map_atlas.atlas.get();
+  if (atlas == nullptr || atlas->channels.is_empty() || atlas->width <= 0 || atlas->height <= 0) {
+    return 0.0f;
+  }
+  float value;
+  if (mean_rgb) {
+    const float r = mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 0);
+    const float g = mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 1);
+    const float b = mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 2);
+    value = (r + g + b) / 3.0f;
+  }
+  else {
+    value = mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 0);
+  }
+  return paint_layer_generator_levels_apply(
+      value,
+      gradient.params[PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS],
+      gradient.params[PAINT_LAYER_GEN_MESH_MAP_CONTRAST],
+      gradient.params[PAINT_LAYER_GEN_MESH_MAP_INVERT] != 0.0f);
+}
+
+float paint_layer_generator_ambient_occlusion_cpu_factor(
+    const PaintMaterialCompositeGradient &gradient, const float3 &coordinate)
+{
+  return generator_mesh_map_factor(gradient, coordinate, false);
+}
+
+float paint_layer_generator_edge_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                            const float3 &coordinate)
+{
+  return generator_mesh_map_factor(gradient, coordinate, false);
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */

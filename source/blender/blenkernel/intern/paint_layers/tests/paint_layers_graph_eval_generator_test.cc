@@ -1611,6 +1611,76 @@ TEST_F(PaintLayersGraphEvalTest, float_atlas_parity_over_the_levels)
 }
 
 /* -------------------------------------------------------------------- */
+/** \name Ambient Occlusion and Edge
+ *
+ * The plain mesh-map generators beside the Curvature: the same contract -- the baked atlas of the
+ * kind's own map read at the placed UV through the levels -- over each one's own slot, so the
+ * describe's map choice, the CPU's channel read and the graph's image node are held together per
+ * kind. The tolerance is the bilinear rounding, as the Curvature's.
+ * \{ */
+
+/** The parameter walk one plain mesh-map kind runs: the levels' extremes, the placement, and the
+ * inversion's rebuild, at the kind's own slot. */
+static void expect_mesh_map_parity(PaintLayersGraphEvalTest &fixture,
+                                   const char *name,
+                                   const eMaterialPaintLayerGenerator kind,
+                                   Image *atlas,
+                                   const int8_t atlas_type)
+{
+  MaterialPaintLayer *row = fixture.add_generator_layer(name, kind);
+  ASSERT_NE(row, nullptr);
+  /* The row first: its Add creates the bake maps, and a generated atlas written before that setup
+   * can be regenerated from its blank colour. */
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*fixture.ma, atlas_type, atlas));
+  const float tolerance = 1e-5f;
+  expect_parity(fixture, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+
+  const struct {
+    const char *what;
+    int param;
+    float value;
+  } vectors[] = {
+      {"brightness full", PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS, 1.0f},
+      {"brightness low", PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS, -1.0f},
+      {"contrast flat", PAINT_LAYER_GEN_MESH_MAP_CONTRAST, 0.0f},
+      {"contrast hard", PAINT_LAYER_GEN_MESH_MAP_CONTRAST, 4.0f},
+      {"scale half", PAINT_LAYER_GEN_SCALE, 0.5f},
+      {"offset", PAINT_LAYER_GEN_OFFSET_X, 0.25f},
+  };
+  for (const auto &vector : vectors) {
+    SCOPED_TRACE(vector.what);
+    fixture.set_param(*row, vector.param, vector.value);
+    expect_parity(fixture, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  fixture.set_param_int(*row, PAINT_LAYER_GEN_MESH_MAP_INVERT, 1);
+  expect_parity(fixture, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  fixture.set_param_int(*row, PAINT_LAYER_GEN_SEED, 1234);
+  expect_parity(fixture, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  fixture.set_param_int(*row, PAINT_LAYER_GEN_MESH_MAP_INVERT, 0);
+  expect_parity(fixture, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
+TEST_F(PaintLayersGraphEvalTest, ambient_occlusion_parity_over_the_levels)
+{
+  expect_mesh_map_parity(*this,
+                         "Ambient Occlusion",
+                         MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION,
+                         add_curvature_atlas(*this->bmain),
+                         MA_MESH_MAP_AO);
+}
+
+TEST_F(PaintLayersGraphEvalTest, edge_parity_over_the_levels)
+{
+  expect_mesh_map_parity(*this,
+                         "Edge",
+                         MA_PAINT_LAYER_GENERATOR_EDGE,
+                         add_curvature_atlas(*this->bmain),
+                         MA_MESH_MAP_EDGE);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name The three roles and the kind switch
  *
  * The same pattern as a correction and as a mask item, and the switch that turns one kind into
@@ -1811,6 +1881,8 @@ TEST(generator_registry, matches_the_kind_schemas_and_the_rna_enum)
       {MA_PAINT_LAYER_GENERATOR_GRUNGE, "GRUNGE", "Grunge"},
       {MA_PAINT_LAYER_GENERATOR_NODE_GROUP, "NODE_GROUP", "Node Group"},
       {MA_PAINT_LAYER_GENERATOR_CURVATURE, "CURVATURE", "Curvature"},
+      {MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION, "AMBIENT_OCCLUSION", "Ambient Occlusion"},
+      {MA_PAINT_LAYER_GENERATOR_EDGE, "EDGE", "Edge"},
   };
 
   const Span<const PaintLayerGeneratorInfo> generators = BKE_paint_layers_generator_all();

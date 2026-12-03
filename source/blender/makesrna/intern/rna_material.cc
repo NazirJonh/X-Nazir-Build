@@ -438,6 +438,16 @@ static const EnumPropertyItem rna_enum_material_paint_layer_generator_items[] = 
      0,
      "Curvature",
      "The baked mesh curvature: the convex edges, the cavities or both, as a mask"},
+    {MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION,
+     "AMBIENT_OCCLUSION",
+     0,
+     "Ambient Occlusion",
+     "The baked ambient occlusion: the shading the corners receive, as a mask"},
+    {MA_PAINT_LAYER_GENERATOR_EDGE,
+     "EDGE",
+     0,
+     "Edge",
+     "The baked mesh edges: the Bevel normal's break, an edge highlight or a chip"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 

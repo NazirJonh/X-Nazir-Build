@@ -1767,5 +1767,79 @@ NodeOutput PaintLayersTreeBuilder::generator_mesh_map_value_ensure(
   return xyz[0];
 }
 
+/* -------------------------------------------------------------------- */
+/** \name The plain mesh-map generators beside the Curvature
+ *
+ * The Ambient Occlusion and the Edge share the Curvature's shape: the baked atlas of the kind's
+ * own map read at the placed UV, its red through the levels into the ramp tail. What differs is
+ * the map the slot names, which #paint_layer_generator_mesh_map_atlas_type reads off the subtype.
+ * \{ */
+
+GeneratorFactor PaintLayersTreeBuilder::generator_mesh_map_factor_ensure(
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+{
+  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+    return *cached;
+  }
+  Vector<bNode *> nodes_made;
+  const auto discard = [&]() -> GeneratorFactor {
+    this->nodes_discard(tree, nodes_made);
+    return {};
+  };
+
+  bNode *map = nullptr;
+  NodeOutput placed;
+  if (!this->generator_mesh_map_read_ensure(tree, group, layer, nodes_made, map, placed)) {
+    return discard();
+  }
+  const NodeOutput value = this->generator_mesh_map_value_ensure(tree, *map, nodes_made);
+  if (value.socket == nullptr) {
+    return discard();
+  }
+
+  const NodeOutput factor = this->generator_levels_tail_ensure(tree,
+                                                               group,
+                                                               layer,
+                                                               value,
+                                                               PAINT_LAYER_GEN_MESH_MAP_CONTRAST,
+                                                               PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS,
+                                                               PAINT_LAYER_GEN_MESH_MAP_INVERT,
+                                                               nodes_made);
+  if (factor.socket == nullptr) {
+    return discard();
+  }
+
+  GeneratorFactor out;
+  out.factor = factor;
+  generator_factors_.add(&layer, out);
+  return out;
+}
+
+/** The mesh-map generators' emissions are the factor over the ramp tail every pattern shares. */
+static KindEmitResult generator_mesh_map_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                  const RowEmitContext &ctx)
+{
+  const GeneratorFactor pattern = builder.generator_mesh_map_factor_ensure(
+      ctx.tree, ctx.group, ctx.layer);
+  if (pattern.factor.socket == nullptr) {
+    return {};
+  }
+  return builder.generator_ramp_emit(ctx, pattern);
+}
+
+KindEmitResult paint_layer_generator_ambient_occlusion_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                                const RowEmitContext &ctx)
+{
+  return generator_mesh_map_gpu_emit(builder, ctx);
+}
+
+KindEmitResult paint_layer_generator_edge_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                   const RowEmitContext &ctx)
+{
+  return generator_mesh_map_gpu_emit(builder, ctx);
+}
+
+/** \} */
+
 }  // namespace bke::paint_layers
 }  // namespace blender

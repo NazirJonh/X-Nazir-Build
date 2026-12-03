@@ -181,6 +181,26 @@ static constexpr PaintLayerGeneratorInfo generators[] = {
      .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
      .cpu_factor = &paint_layer_generator_curvature_cpu_factor,
      .gpu_emit = &bke::paint_layers::paint_layer_generator_curvature_gpu_emit},
+    /* The plain mesh-map generators beside the Curvature: one scalar atlas each read at the
+     * placed UV, its value through the same levels tail into the ramp. No single texture node
+     * answers the whole pattern (the atlas has to be read and levelled), so the entry names no
+     * shader node. */
+    {.subtype = MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION,
+     .name = "Ambient Occlusion",
+     .identifier = "AMBIENT_OCCLUSION",
+     .menu_name = N_("Ambient Occlusion Layer"),
+     .description = N_("The baked ambient occlusion: the shading the corners receive, through a balance and a contrast"),
+     .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
+     .cpu_factor = &paint_layer_generator_ambient_occlusion_cpu_factor,
+     .gpu_emit = &bke::paint_layers::paint_layer_generator_ambient_occlusion_gpu_emit},
+    {.subtype = MA_PAINT_LAYER_GENERATOR_EDGE,
+     .name = "Edge",
+     .identifier = "EDGE",
+     .menu_name = N_("Edge Layer"),
+     .description = N_("The baked mesh edges: the Bevel normal's break, an edge highlight or a chip"),
+     .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
+     .cpu_factor = &paint_layer_generator_edge_cpu_factor,
+     .gpu_emit = &bke::paint_layers::paint_layer_generator_edge_gpu_emit},
 };
 
 const PaintLayerGeneratorInfo *BKE_paint_layers_generator_find(const int16_t subtype)

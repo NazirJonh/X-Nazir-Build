@@ -453,6 +453,17 @@ class PaintLayersTreeBuilder {
                                                     const MaterialPaintLayer &layer);
 
   /**
+   * The plain mesh-map generators' answer (the Ambient Occlusion and the Edge): the material's
+   * baked atlas of the kind's own map read at the placed UV through an Image Texture of its own
+   * (Extend, like the mesh-map rows read it), its red value through the shared levels into the
+   * factor the ramp indexes. Built once and shared by every channel of the row; empty when no
+   * atlas is baked. Defined in the generator build translation unit.
+   */
+  GeneratorFactor generator_mesh_map_factor_ensure(bNodeTree &tree,
+                                                   LayerGroup &group,
+                                                   const MaterialPaintLayer &layer);
+
+  /**
    * The levels tail the mesh-map generators share: \a value pushed into a state by the balance
    * (a clamped Add), reshaped around the half by the contrast (a clamped subtract-multiply-add),
    * then read through the inversion -- a subtract that is only built for it, the shape parameter

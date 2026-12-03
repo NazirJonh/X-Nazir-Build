@@ -714,6 +714,23 @@ enum PaintLayerGeneratorCurvatureMode : int {
 };
 
 /**
+ * The positions the plain mesh-map generators share -- the Ambient Occlusion and the Edge (and,
+ * beside them, the Object Random and the Facing): the baked atlas' value through the balance,
+ * the contrast and the inversion, the ramp last. The levels sit one slot earlier than the
+ * Curvature's, whose mode takes the first slot after the placement.
+ */
+enum PaintLayerGeneratorMeshMapParam : int {
+  PAINT_LAYER_GEN_MESH_MAP_CONTRAST = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS,
+  /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
+  PAINT_LAYER_GEN_MESH_MAP_INVERT,
+  /** The colour ramp of a colour channel, in #MaterialPaintLayer::ramp. */
+  PAINT_LAYER_GEN_MESH_MAP_RAMP,
+  PAINT_LAYER_GEN_MESH_MAP_PARAM_NUM,
+};
+static_assert(PAINT_LAYER_GEN_MESH_MAP_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
+
+/**
  * The levels tail every mesh-map and position generator shares: the pattern's value pushed into
  * a state by the balance, reshaped around the half by the contrast, then read through the
  * inversion. The one formula the CPU composite and the tests read; the generated graph builds

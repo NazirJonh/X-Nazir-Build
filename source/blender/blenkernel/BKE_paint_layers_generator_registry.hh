@@ -59,7 +59,7 @@ using PaintLayerGeneratorGpuEmit = KindEmitResult (*)(PaintLayersTreeBuilder &bu
  * (`PaintMaterialCompositeGradient::params`, aliased in `BKE_paint_material_composite.hh`). One
  * constant, so a schema can never outgrow the storage that carries it without both sides seeing it.
  */
-inline constexpr int PAINT_LAYER_GENERATOR_PARAM_MAX = 26;
+inline constexpr int PAINT_LAYER_GENERATOR_PARAM_MAX = 27;
 
 /** Bits of #PaintLayerGeneratorInfo::flags. */
 enum PaintLayerGeneratorFlag : uint16_t {

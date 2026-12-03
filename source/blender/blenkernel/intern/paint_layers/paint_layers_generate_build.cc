@@ -1318,7 +1318,11 @@ void PaintLayersTreeBuilder::generator_inputs_create(LayerGroup &group,
     if (paint_layer_generator_param_is_placement(i)) {
       continue;
     }
-    if (paint_layer_generator_param_socket(row, i) == nullptr) {
+    /* A value parameter without a node socket -- the compound noise's turn and offsets -- still
+     * rides a row group input the build reads through its own transform nodes. */
+    if (paint_layer_generator_param_socket(row, i) == nullptr &&
+        !paint_layer_generator_param_is_value(row, i))
+    {
       continue;
     }
     char base[200];

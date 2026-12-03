@@ -1894,6 +1894,9 @@ TEST_F(PaintLayersGraphEvalTest, dirt_parity_over_the_noise_and_the_levels)
       {"noise detail rich", PAINT_LAYER_GEN_DIRT_NOISE_DETAIL, 15.0f},
       {"noise roughness flat", PAINT_LAYER_GEN_DIRT_NOISE_ROUGHNESS, 0.0f},
       {"noise distortion", PAINT_LAYER_GEN_DIRT_NOISE_DISTORTION, 4.0f},
+      {"noise rotation", PAINT_LAYER_GEN_DIRT_NOISE_ROTATION, 90.0f},
+      {"noise offset x", PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_X, 0.25f},
+      {"noise offset y", PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_Y, -0.35f},
       {"threshold open", PAINT_LAYER_GEN_DIRT_THRESHOLD, 0.0f},
       {"threshold closed", PAINT_LAYER_GEN_DIRT_THRESHOLD, 0.9f},
       {"soften wide", PAINT_LAYER_GEN_DIRT_SOFTEN, 1.0f},
@@ -1911,6 +1914,110 @@ TEST_F(PaintLayersGraphEvalTest, dirt_parity_over_the_noise_and_the_levels)
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
   set_param_int(*row, PAINT_LAYER_GEN_DIRT_INVERT, 0);
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  for (const int seed : {0, 17, 10000}) {
+    SCOPED_TRACE(testing::Message() << "noise seed " << seed);
+    set_param_int(*row, PAINT_LAYER_GEN_DIRT_NOISE_SEED, seed);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+}
+
+/**
+ * The compound noise's own transform: the raw UV scaled, turned, moved and seeded, with the generic
+ * Placement ignored on both sides. The atlas is the ramp the fixture bakes, so a placement that
+ * moved the read would move the cavity; the noise sliders must move the mask without the placement
+ * doing so.
+ */
+TEST_F(PaintLayersGraphEvalTest, dirt_noise_transform_is_its_own_and_placement_is_ignored)
+{
+  MaterialPaintLayer *row = add_generator_layer("Dirt", MA_PAINT_LAYER_GENERATOR_DIRT);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma,
+                                           MA_MESH_MAP_AO,
+                                           add_curvature_atlas(*this->bmain)));
+  const float tolerance = 1e-5f;
+  /* A live grunge window at every texel, so a moved noise shows up in the factor. */
+  set_param(*row, PAINT_LAYER_GEN_DIRT_THRESHOLD, 0.0f);
+  set_param(*row, PAINT_LAYER_GEN_DIRT_SOFTEN, 1.0f);
+  set_param(*row, PAINT_LAYER_GEN_DIRT_CONTRAST, 1.0f);
+  set_param(*row, PAINT_LAYER_GEN_DIRT_BRIGHTNESS, 0.0f);
+
+  const auto sample_all = [&](float out[kParityTexelsNum][4]) {
+    for (const int t : IndexRange(kParityTexelsNum)) {
+      EXPECT_TRUE(sample_cpu_factor(
+          *this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, kParityTexels[t][0], kParityTexels[t][1],
+          out[t]));
+    }
+  };
+  const auto moved = [&](const float a[kParityTexelsNum][4],
+                         const float b[kParityTexelsNum][4]) {
+    for (const int t : IndexRange(kParityTexelsNum)) {
+      for (const int c : IndexRange(3)) {
+        if (fabsf(a[t][c] - b[t][c]) > 1e-6f) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  float baseline[kParityTexelsNum][4];
+  sample_all(baseline);
+
+  /* The generic Placement is dead for this kind: a turn, a stretch, a move and a seed leave the
+   * atlas read (UV) and the noise where they were. */
+  const struct {
+    int param;
+    bool integer;
+    float value;
+  } placement[] = {
+      {PAINT_LAYER_GEN_SCALE, false, 0.25f},
+      {PAINT_LAYER_GEN_SCALE_Y, false, 2.5f},
+      {PAINT_LAYER_GEN_ROTATION, false, 135.0f},
+      {PAINT_LAYER_GEN_OFFSET_X, false, 0.3f},
+      {PAINT_LAYER_GEN_OFFSET_Y, false, -0.4f},
+      {PAINT_LAYER_GEN_SEED, true, 4321.0f},
+  };
+  for (const auto &entry : placement) {
+    if (entry.integer) {
+      set_param_int(*row, entry.param, int(entry.value));
+    }
+    else {
+      set_param(*row, entry.param, entry.value);
+    }
+    float after[kParityTexelsNum][4];
+    sample_all(after);
+    EXPECT_FALSE(moved(baseline, after))
+        << "a Placement edit moved the atlas read or the noise at index " << entry.param;
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+
+  /* The noise's own parameters do move the mask. */
+  const struct {
+    const char *what;
+    int param;
+    bool integer;
+    float value;
+  } noise[] = {
+      {"noise rotation", PAINT_LAYER_GEN_DIRT_NOISE_ROTATION, false, 37.0f},
+      {"noise offset x", PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_X, false, 0.31f},
+      {"noise offset y", PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_Y, false, -0.27f},
+      {"noise seed", PAINT_LAYER_GEN_DIRT_NOISE_SEED, true, 23.0f},
+  };
+  for (const auto &entry : noise) {
+    SCOPED_TRACE(entry.what);
+    float before[kParityTexelsNum][4];
+    sample_all(before);
+    if (entry.integer) {
+      set_param_int(*row, entry.param, int(entry.value));
+    }
+    else {
+      set_param(*row, entry.param, entry.value);
+    }
+    float after[kParityTexelsNum][4];
+    sample_all(after);
+    EXPECT_TRUE(moved(before, after)) << entry.what << " did not move the mask";
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
 }
 
 TEST_F(PaintLayersGraphEvalTest, edge_wear_parity_over_the_mode_the_noise_and_the_weight)
@@ -1935,6 +2042,9 @@ TEST_F(PaintLayersGraphEvalTest, edge_wear_parity_over_the_mode_the_noise_and_th
       {"noise mix full", PAINT_LAYER_GEN_EDGE_WEAR_NOISE_MIX, 1.0f},
       {"noise scale fine", PAINT_LAYER_GEN_EDGE_WEAR_NOISE_SCALE, 20.0f},
       {"noise distortion", PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DISTORTION, 4.0f},
+      {"noise rotation", PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROTATION, 90.0f},
+      {"noise offset x", PAINT_LAYER_GEN_EDGE_WEAR_NOISE_OFFSET_X, 0.25f},
+      {"noise offset y", PAINT_LAYER_GEN_EDGE_WEAR_NOISE_OFFSET_Y, -0.35f},
       {"threshold closed", PAINT_LAYER_GEN_EDGE_WEAR_THRESHOLD, 0.9f},
       {"soften zero", PAINT_LAYER_GEN_EDGE_WEAR_SOFTEN, 0.0f},
       {"ao mix off", PAINT_LAYER_GEN_EDGE_WEAR_AO_MIX, 0.0f},
@@ -1961,6 +2071,11 @@ TEST_F(PaintLayersGraphEvalTest, edge_wear_parity_over_the_mode_the_noise_and_th
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
   set_param_int(*row, PAINT_LAYER_GEN_EDGE_WEAR_INVERT, 0);
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  for (const int seed : {0, 17, 10000}) {
+    SCOPED_TRACE(testing::Message() << "noise seed " << seed);
+    set_param_int(*row, PAINT_LAYER_GEN_EDGE_WEAR_NOISE_SEED, seed);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
 }
 
 TEST_F(PaintLayersGraphEvalTest, dust_parity_over_the_direction_and_the_noise)
@@ -1987,6 +2102,9 @@ TEST_F(PaintLayersGraphEvalTest, dust_parity_over_the_direction_and_the_noise)
       {"noise mix full", PAINT_LAYER_GEN_DUST_NOISE_MIX, 1.0f},
       {"noise scale fine", PAINT_LAYER_GEN_DUST_NOISE_SCALE, 20.0f},
       {"noise detail rich", PAINT_LAYER_GEN_DUST_NOISE_DETAIL, 15.0f},
+      {"noise rotation", PAINT_LAYER_GEN_DUST_NOISE_ROTATION, 90.0f},
+      {"noise offset x", PAINT_LAYER_GEN_DUST_NOISE_OFFSET_X, 0.25f},
+      {"noise offset y", PAINT_LAYER_GEN_DUST_NOISE_OFFSET_Y, -0.35f},
       {"threshold open", PAINT_LAYER_GEN_DUST_THRESHOLD, 0.0f},
       {"soften knife", PAINT_LAYER_GEN_DUST_SOFTEN, 0.001f},
       {"soften zero", PAINT_LAYER_GEN_DUST_SOFTEN, 0.0f},
@@ -2002,6 +2120,11 @@ TEST_F(PaintLayersGraphEvalTest, dust_parity_over_the_direction_and_the_noise)
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
   set_param_int(*row, PAINT_LAYER_GEN_DUST_INVERT, 0);
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  for (const int seed : {0, 17, 10000}) {
+    SCOPED_TRACE(testing::Message() << "noise seed " << seed);
+    set_param_int(*row, PAINT_LAYER_GEN_DUST_NOISE_SEED, seed);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
 }
 
 TEST_F(PaintLayersGraphEvalTest, dirt_without_a_bake_lays_nothing)
@@ -2569,7 +2692,7 @@ TEST_F(PaintLayersGraphEvalTest, generator_kind_is_refused_on_the_mask_base)
  * held to exactly the eight kinds here so a renamed or added entry cannot silently move the panel.
  * \{ */
 
-TEST(PaintLayersGeneratorRegistry, no_placement_marks_exactly_the_eight_mesh_generators)
+TEST(PaintLayersGeneratorRegistry, no_placement_marks_exactly_the_eleven_mesh_generators)
 {
   const char *const no_placement[] = {
       "CURVATURE",
@@ -2580,8 +2703,11 @@ TEST(PaintLayersGeneratorRegistry, no_placement_marks_exactly_the_eight_mesh_gen
       "POSITION",
       "THICKNESS",
       "UV_BORDER",
+      "DIRT",
+      "EDGE_WEAR",
+      "DUST",
   };
-  const char *const with_placement[] = {"NOISE", "MAGIC", "DIRT", "EDGE_WEAR", "DUST"};
+  const char *const with_placement[] = {"NOISE", "MAGIC"};
 
   for (const char *identifier : no_placement) {
     bool found = false;
@@ -2604,7 +2730,7 @@ TEST(PaintLayersGeneratorRegistry, no_placement_marks_exactly_the_eight_mesh_gen
     EXPECT_TRUE(found) << "the registry has no generator " << identifier;
   }
 
-  /* Exactly the eight: a new generator must say which side of the flag it lands on, and the two
+  /* Exactly the eleven: a new generator must say which side of the flag it lands on, and the two
    * near neighbours that keep placement are held above. */
   int flagged = 0;
   for (const PaintLayerGeneratorInfo &info : BKE_paint_layers_generator_all()) {
@@ -2612,7 +2738,7 @@ TEST(PaintLayersGeneratorRegistry, no_placement_marks_exactly_the_eight_mesh_gen
       flagged++;
     }
   }
-  EXPECT_EQ(flagged, 8);
+  EXPECT_EQ(flagged, 11);
 }
 
 /** \} */

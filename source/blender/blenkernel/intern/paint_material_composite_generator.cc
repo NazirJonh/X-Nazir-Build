@@ -550,22 +550,34 @@ float paint_layer_generator_uv_border_cpu_factor(const PaintMaterialCompositeGra
 }
 
 /**
- * The compound generators' grunge noise at the placed coordinate: the FBM the graph's own noise
- * node evaluates, its scale a parameter of the kind's own (the placement's scale reads the
- * atlas). The clamps are the node's own, the ones the Noise generator's factor already mirrors.
+ * The compound generators' grunge noise: the FBM the graph's own noise node evaluates at the
+ * noise coordinate itself -- the raw coordinate scaled, turned, moved and seeded, independent of
+ * the atlas placement. The clamps are the node's own, the ones the Noise generator's factor
+ * already mirrors.
  */
 static float generator_compound_noise(const PaintMaterialCompositeGradient &gradient,
                                       const float3 &coordinate,
                                       const int scale_i,
                                       const int detail_i,
                                       const int roughness_i,
-                                      const int distortion_i)
+                                      const int distortion_i,
+                                      const int rotation_i,
+                                      const int offset_x_i,
+                                      const int offset_y_i,
+                                      const int seed_i)
 {
   const float scale = std::max(gradient.params[scale_i], 0.01f);
   const float detail = clamp_f(gradient.params[detail_i], 0.0f, 15.0f);
   const float roughness = std::max(gradient.params[roughness_i], 0.0f);
   const float distortion = std::max(gradient.params[distortion_i], 0.0f);
-  return noise::perlin_fractal_distorted(float2(coordinate.x, coordinate.y) * scale,
+  const float3 noise_coordinate = paint_layer_generator_noise_coordinate(
+      coordinate,
+      scale,
+      gradient.params[rotation_i],
+      gradient.params[offset_x_i],
+      gradient.params[offset_y_i],
+      int(gradient.params[seed_i]));
+  return noise::perlin_fractal_distorted(float2(noise_coordinate.x, noise_coordinate.y),
                                          detail,
                                          roughness,
                                          2.0f,
@@ -589,7 +601,11 @@ float paint_layer_generator_dirt_cpu_factor(const PaintMaterialCompositeGradient
                                                PAINT_LAYER_GEN_DIRT_NOISE_SCALE,
                                                PAINT_LAYER_GEN_DIRT_NOISE_DETAIL,
                                                PAINT_LAYER_GEN_DIRT_NOISE_ROUGHNESS,
-                                               PAINT_LAYER_GEN_DIRT_NOISE_DISTORTION);
+                                               PAINT_LAYER_GEN_DIRT_NOISE_DISTORTION,
+                                               PAINT_LAYER_GEN_DIRT_NOISE_ROTATION,
+                                               PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_X,
+                                               PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_Y,
+                                               PAINT_LAYER_GEN_DIRT_NOISE_SEED);
   return paint_layer_generator_dirt_apply(
       occlusion,
       noise,
@@ -622,7 +638,11 @@ float paint_layer_generator_edge_wear_cpu_factor(const PaintMaterialCompositeGra
                                                PAINT_LAYER_GEN_EDGE_WEAR_NOISE_SCALE,
                                                PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DETAIL,
                                                PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROUGHNESS,
-                                               PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DISTORTION);
+                                               PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DISTORTION,
+                                               PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROTATION,
+                                               PAINT_LAYER_GEN_EDGE_WEAR_NOISE_OFFSET_X,
+                                               PAINT_LAYER_GEN_EDGE_WEAR_NOISE_OFFSET_Y,
+                                               PAINT_LAYER_GEN_EDGE_WEAR_NOISE_SEED);
   return paint_layer_generator_edge_wear_apply(
       curvature,
       int(gradient.params[PAINT_LAYER_GEN_EDGE_WEAR_MODE]),
@@ -662,7 +682,11 @@ float paint_layer_generator_dust_cpu_factor(const PaintMaterialCompositeGradient
                                                PAINT_LAYER_GEN_DUST_NOISE_SCALE,
                                                PAINT_LAYER_GEN_DUST_NOISE_DETAIL,
                                                PAINT_LAYER_GEN_DUST_NOISE_ROUGHNESS,
-                                               PAINT_LAYER_GEN_DUST_NOISE_DISTORTION);
+                                               PAINT_LAYER_GEN_DUST_NOISE_DISTORTION,
+                                               PAINT_LAYER_GEN_DUST_NOISE_ROTATION,
+                                               PAINT_LAYER_GEN_DUST_NOISE_OFFSET_X,
+                                               PAINT_LAYER_GEN_DUST_NOISE_OFFSET_Y,
+                                               PAINT_LAYER_GEN_DUST_NOISE_SEED);
   return paint_layer_generator_dust_apply(
       facing,
       gradient.params[PAINT_LAYER_GEN_DUST_ALIGN],
@@ -1033,7 +1057,18 @@ bool BKE_paint_material_generator_sample_coordinate(const PaintMaterialComposite
                                                     float r_rgba[4])
 {
   const bool is_gradient = generator.subtype == MA_PAINT_LAYER_GENERATOR_GRADIENT;
-  const float3 placed = is_gradient ?
+  /* The ramp position comes through the generator table: the subtype names the CPU factor, as the
+   * generated graph reads its own through the shared group. The explicit Gradient call is the way
+   * out for a subtype this build does not know -- a file from a newer one -- where the payload is
+   * still a Gradient's and reading it as one is the closest answer; the describe refuses such a
+   * row before it gets here, so the path only guards a hand-built item. */
+  const PaintLayerGeneratorInfo *entry = BKE_paint_layers_generator_find(generator.subtype);
+  /* A kind that does not place reads its raw coordinate: the atlas lives in the stack's UV and the
+   * pattern's own transform (a compound kind's noise) applies its sliders itself, so the generic
+   * placement must not move either. */
+  const bool placed_by_kind = entry != nullptr &&
+                              (entry->flags & PAINT_LAYER_GENERATOR_NO_PLACEMENT) == 0;
+  const float3 placed = (is_gradient || !placed_by_kind) ?
                             coordinate :
                             paint_layer_generator_coordinate(
                                 coordinate,
@@ -1045,12 +1080,6 @@ bool BKE_paint_material_generator_sample_coordinate(const PaintMaterialComposite
                                 generator.params[PAINT_LAYER_GEN_OFFSET_X],
                                 generator.params[PAINT_LAYER_GEN_OFFSET_Y],
                                 int(generator.params[PAINT_LAYER_GEN_SEED]));
-  /* The ramp position comes through the generator table: the subtype names the CPU factor, as the
-   * generated graph reads its own through the shared group. The explicit Gradient call is the way
-   * out for a subtype this build does not know -- a file from a newer one -- where the payload is
-   * still a Gradient's and reading it as one is the closest answer; the describe refuses such a
-   * row before it gets here, so the path only guards a hand-built item. */
-  const PaintLayerGeneratorInfo *entry = BKE_paint_layers_generator_find(generator.subtype);
   float t;
   if (entry != nullptr && entry->cpu_factor != nullptr) {
     t = entry->cpu_factor(generator, placed);

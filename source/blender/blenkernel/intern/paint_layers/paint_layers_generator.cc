@@ -220,6 +220,25 @@ float3 paint_layer_generator_coordinate(float3 coordinate,
   return coordinate + float3(offset_x, offset_y, 0.0f) + paint_layer_generator_seed_offset(seed);
 }
 
+float3 paint_layer_generator_noise_coordinate(float3 coordinate,
+                                              const float scale,
+                                              const float rotation_degrees,
+                                              const float offset_x,
+                                              const float offset_y,
+                                              const int seed)
+{
+  /* The noise's own uniform scale, unlike the placement's Y-only shear; the atlas placement never
+   * reaches this point, so the grunge moves on its own sliders. */
+  coordinate *= std::max(scale, 0.0f);
+  const float radians = DEG2RADF(rotation_degrees);
+  const float cos_r = cosf(radians);
+  const float sin_r = sinf(radians);
+  coordinate = {cos_r * coordinate.x - sin_r * coordinate.y,
+                sin_r * coordinate.x + cos_r * coordinate.y,
+                coordinate.z};
+  return coordinate + float3(offset_x, offset_y, 0.0f) + paint_layer_generator_seed_offset(seed);
+}
+
 bool paint_layer_generator_placement_is_identity(const float scale_y,
                                                  const float rotation_degrees,
                                                  const float offset_x,

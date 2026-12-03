@@ -563,14 +563,19 @@ static const PaintLayerKindParam position_generator_params[] = {
 static_assert(std::size(position_generator_params) == PAINT_LAYER_GEN_POSITION_PARAM_NUM);
 static_assert(PAINT_LAYER_GEN_POSITION_RAMP == int(std::size(position_generator_params)) - 1);
 
-/* The compound generators' shared noise block: the pattern's own grunge, its scale a parameter of
- * its own -- the placement's scale reads the atlas, not the noise's frequency. The values the
- * noise node reads through sockets of its own, beside the Depth the row group's input carries. */
+/* The compound generators' shared noise block: the pattern's own grunge with a transform of its
+ * own -- scale, rotation, offset and seed -- independent of the atlas placement, which these kinds
+ * no longer expose. Scale, turn and offsets ride the transform nodes' row inputs; detail,
+ * roughness and distortion are the noise node's own sockets; the seed's move is baked at build. */
 #define GENERATOR_COMPOUND_NOISE_PARAMS(prefix, default_scale)                                 \
   {prefix "_noise_scale", "Noise Scale", default_scale, 0.01f, 1000.0f},                       \
       {prefix "_noise_detail", "Noise Detail", 2.0f, 0.0f, 15.0f},                             \
       {prefix "_noise_roughness", "Noise Roughness", 0.5f, 0.0f, 1.0f},                        \
-      {prefix "_noise_distortion", "Noise Distortion", 0.0f, 0.0f, 4.0f},
+      {prefix "_noise_distortion", "Noise Distortion", 0.0f, 0.0f, 4.0f},                      \
+      {prefix "_noise_rotation", "Noise Rotation", 0.0f, 0.0f, 360.0f},                        \
+      {prefix "_noise_offset_x", "Noise Offset X", 0.0f, -1000.0f, 1000.0f},                   \
+      {prefix "_noise_offset_y", "Noise Offset Y", 0.0f, -1000.0f, 1000.0f},                   \
+      {prefix "_noise_seed", "Noise Seed", 0.0f, 0.0f, 10000.0f, PaintLayerKindParamType::Int},
 
 static const PaintLayerKindParam dirt_generator_params[] = {
     GENERATOR_ATLAS_PLACEMENT_PARAMS()
@@ -1450,16 +1455,49 @@ bool BKE_paint_layers_generator_param_is_active(const MaterialPaintLayer &row, c
   return true;
 }
 
+/**
+ * The compound generators' noise transform parameters that ride the row group's inputs without a
+ * socket of the noise node: the turn and the two offsets. The seed stays a shape parameter, because
+ * its move is baked into the build's constant vector nodes.
+ */
+static bool generator_compound_noise_param_is_value(const MaterialPaintLayer &row, const int index)
+{
+  switch (paint_layer_generator_kind_of(row)) {
+    case MA_PAINT_LAYER_GENERATOR_DIRT:
+      return ELEM(index,
+                  PAINT_LAYER_GEN_DIRT_NOISE_ROTATION,
+                  PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_X,
+                  PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_Y);
+    case MA_PAINT_LAYER_GENERATOR_EDGE_WEAR:
+      return ELEM(index,
+                  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROTATION,
+                  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_OFFSET_X,
+                  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_OFFSET_Y);
+    case MA_PAINT_LAYER_GENERATOR_DUST:
+      return ELEM(index,
+                  PAINT_LAYER_GEN_DUST_NOISE_ROTATION,
+                  PAINT_LAYER_GEN_DUST_NOISE_OFFSET_X,
+                  PAINT_LAYER_GEN_DUST_NOISE_OFFSET_Y);
+    default:
+      break;
+  }
+  return false;
+}
+
 bool paint_layer_generator_param_is_value(const MaterialPaintLayer &row, const int index)
 {
   /* A placement parameter rides the mapping chain's vector inputs, a socket parameter the socket of
-   * the pattern's own node; both are values an edit syncs in place. Everything else -- the space,
-   * the seed, a choice the node keeps in its storage, or a socket its signature leaves out for the
-   * feature or type chosen now -- decides which nodes the build makes. */
+   * the pattern's own node; both are values an edit syncs in place. The compound noise's turn and
+   * offsets are values too, though they ride transform nodes rather than a node socket. Everything
+   * else -- the space, the seed, a choice the node keeps in its storage, or a socket its signature
+   * leaves out for the feature or type chosen now -- decides which nodes the build makes. */
   if (paint_layer_generator_param_is_placement(index)) {
     return true;
   }
-  return paint_layer_generator_param_socket(row, index) != nullptr;
+  if (paint_layer_generator_param_socket(row, index) != nullptr) {
+    return true;
+  }
+  return generator_compound_noise_param_is_value(row, index);
 }
 
 bool paint_layer_generator_has_own_color(const MaterialPaintLayer &row)

@@ -783,6 +783,12 @@ enum PaintLayerGeneratorDirtParam : int {
   PAINT_LAYER_GEN_DIRT_NOISE_DETAIL,
   PAINT_LAYER_GEN_DIRT_NOISE_ROUGHNESS,
   PAINT_LAYER_GEN_DIRT_NOISE_DISTORTION,
+  /** The noise's own turn about Z, independent of the atlas placement. */
+  PAINT_LAYER_GEN_DIRT_NOISE_ROTATION,
+  PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_X,
+  PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_Y,
+  /** A shape parameter: the seed's move is baked into the build's coordinate nodes. */
+  PAINT_LAYER_GEN_DIRT_NOISE_SEED,
   /** Where the grunge's patches start along the noise. */
   PAINT_LAYER_GEN_DIRT_THRESHOLD,
   /** How far past the threshold the patch fades. */
@@ -804,6 +810,12 @@ enum PaintLayerGeneratorEdgeWearParam : int {
   PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DETAIL,
   PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROUGHNESS,
   PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DISTORTION,
+  /** The noise's own turn about Z, independent of the atlas placement. */
+  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROTATION,
+  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_OFFSET_X,
+  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_OFFSET_Y,
+  /** A shape parameter: the seed's move is baked into the build's coordinate nodes. */
+  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_SEED,
   /** How strongly the grunge breaks the edge up: zero is a plain edge mask. */
   PAINT_LAYER_GEN_EDGE_WEAR_NOISE_MIX,
   PAINT_LAYER_GEN_EDGE_WEAR_THRESHOLD,
@@ -831,6 +843,12 @@ enum PaintLayerGeneratorDustParam : int {
   PAINT_LAYER_GEN_DUST_NOISE_DETAIL,
   PAINT_LAYER_GEN_DUST_NOISE_ROUGHNESS,
   PAINT_LAYER_GEN_DUST_NOISE_DISTORTION,
+  /** The noise's own turn about Z, independent of the atlas placement. */
+  PAINT_LAYER_GEN_DUST_NOISE_ROTATION,
+  PAINT_LAYER_GEN_DUST_NOISE_OFFSET_X,
+  PAINT_LAYER_GEN_DUST_NOISE_OFFSET_Y,
+  /** A shape parameter: the seed's move is baked into the build's coordinate nodes. */
+  PAINT_LAYER_GEN_DUST_NOISE_SEED,
   /** How strongly the grunge breaks the settling up: zero is a plain facing mask. */
   PAINT_LAYER_GEN_DUST_NOISE_MIX,
   PAINT_LAYER_GEN_DUST_THRESHOLD,
@@ -958,8 +976,8 @@ inline float paint_layer_generator_grunge_window(const float noise,
 /**
  * One texel of the Dirt generator: the occluded side of the baked Ambient Occlusion -- what a
  * cavity is, where grime settles -- patched by the grunge window of the row's noise, then the
- * levels tail. The noise and the atlas read the same placed coordinate, so the patches sit where
- * the mesh sits.
+ * levels tail. The atlas reads the UV and the noise its own transform, so the patches move with
+ * the noise sliders alone.
  */
 inline float paint_layer_generator_dirt_apply(const float occlusion,
                                               const float noise,
@@ -1251,7 +1269,7 @@ inline int8_t paint_layer_generator_mesh_map_atlas_type_secondary(const int kind
 
 /** Bumped whenever the rule below changes what of a pattern generator's parameters is structure, so
  * a group built under the old rule is rebuilt rather than reused with the wrong shape. */
-constexpr uint64_t PAINT_LAYER_GENERATOR_TOPOLOGY_HASH_VERSION = 0x1;
+constexpr uint64_t PAINT_LAYER_GENERATOR_TOPOLOGY_HASH_VERSION = 0x2;
 
 /** The #eMaterialPaintLayerGenerator a generating row is, or #MA_PAINT_LAYER_GENERATOR_GRADIENT
  * for a row that generates nothing. */

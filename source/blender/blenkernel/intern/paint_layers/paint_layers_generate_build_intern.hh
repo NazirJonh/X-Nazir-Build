@@ -554,19 +554,24 @@ class PaintLayersTreeBuilder {
                                              int mode);
 
   /**
-   * The compound generators' grunge noise: an FBM noise node in the stack's UV over \a
-   * placed_vector, normalized, its four parameters the row group's inputs at \a scale_i,
-   * \a detail_i, \a roughness_i and \a distortion_i in the kind's schema. The node's Fac.
-   * Defined in the generator build translation unit.
+   * The compound generators' grunge noise: an FBM noise node in the stack's UV, normalized, its
+   * coordinate the kind's own transform of \a raw_vector -- scale, rotation, offset and seed at
+   * \a scale_i, \a rotation_i, \a offset_x_i, \a offset_y_i and \a seed_i -- independent of the
+   * atlas placement. \a detail_i, \a roughness_i and \a distortion_i are the node's remaining
+   * inputs. The node's Fac. Defined in the generator build translation unit.
    */
   NodeOutput generator_compound_noise_ensure(bNodeTree &tree,
                                              LayerGroup &group,
                                              const MaterialPaintLayer &layer,
-                                             NodeOutput placed_vector,
+                                             NodeOutput raw_vector,
                                              int scale_i,
                                              int detail_i,
                                              int roughness_i,
                                              int distortion_i,
+                                             int rotation_i,
+                                             int offset_x_i,
+                                             int offset_y_i,
+                                             int seed_i,
                                              Vector<bNode *> &r_nodes);
 
   /**

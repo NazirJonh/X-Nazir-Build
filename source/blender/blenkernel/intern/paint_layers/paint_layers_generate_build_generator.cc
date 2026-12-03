@@ -552,6 +552,25 @@ bNode *PaintLayersTreeBuilder::generator_placed_coordinate_ensure(
     const int space,
     Vector<bNode *> &r_nodes_made)
 {
+  /* A kind that does not place reads its raw coordinate: the atlas lives in the stack's UV and the
+   * pattern's own transform applies its sliders itself. The pass-through keeps the Vector output
+   * every caller links, without a mapping chain the placement could still drive. */
+  const PaintLayerGeneratorInfo *info = BKE_paint_layers_generator_of(layer);
+  if (info != nullptr && (info->flags & PAINT_LAYER_GENERATOR_NO_PLACEMENT) != 0) {
+    bNode *coord = this->uv_coordinate_ensure(tree);
+    bNodeSocket *coordinate = (coord != nullptr) ?
+                                  this->generator_coordinate_socket(*coord, space) :
+                                  nullptr;
+    if (coordinate == nullptr) {
+      return nullptr;
+    }
+    return vector_math_node_add(tree,
+                                grid_,
+                                r_nodes_made,
+                                NODE_VECTOR_MATH_ADD,
+                                {coord, coordinate},
+                                {});
+  }
   const auto placement_socket = [&](const Map<const MaterialPaintLayer *,
                                               bNodeTreeInterfaceSocket *> &inputs) -> bNodeSocket *
   {
@@ -2244,15 +2263,111 @@ NodeOutput PaintLayersTreeBuilder::generator_compound_noise_ensure(
     bNodeTree &tree,
     LayerGroup &group,
     const MaterialPaintLayer &layer,
-    const NodeOutput placed_vector,
+    const NodeOutput raw_vector,
     const int scale_i,
     const int detail_i,
     const int roughness_i,
     const int distortion_i,
+    const int rotation_i,
+    const int offset_x_i,
+    const int offset_y_i,
+    const int seed_i,
     Vector<bNode *> &r_nodes)
 {
-  /* The pattern's own grunge: an FBM noise node in the stack's UV, normalized, its scale the
-   * kind's own parameter -- the placement's scale reads the atlas, not this frequency. */
+  /* The pattern's own grunge: an FBM noise node whose coordinate is the kind's transform of the
+   * raw UV -- scale, rotation, offset, seed -- so the atlas placement never moves the noise. The
+   * node's own Scale stays one: the uniform scale is the transform's first step. */
+  bNodeSocket *scale_socket = this->generator_param_input(group, layer, scale_i);
+  bNodeSocket *rotation_socket = this->generator_param_input(group, layer, rotation_i);
+  bNodeSocket *offset_x_socket = this->generator_param_input(group, layer, offset_x_i);
+  bNodeSocket *offset_y_socket = this->generator_param_input(group, layer, offset_y_i);
+  if (raw_vector.socket == nullptr || scale_socket == nullptr || rotation_socket == nullptr ||
+      offset_x_socket == nullptr || offset_y_socket == nullptr)
+  {
+    return {};
+  }
+  const auto vector_out = [](bNode *node) -> NodeOutput {
+    return (node != nullptr) ? NodeOutput{node, socket_out(*node, "Vector")} : NodeOutput{};
+  };
+  const NodeOutput zero = value_node_add(tree, grid_, r_nodes, 0.0f);
+  const NodeOutput one = value_node_add(tree, grid_, r_nodes, 1.0f);
+  if (zero.socket == nullptr || one.socket == nullptr) {
+    return {};
+  }
+  const NodeOutput scale_value{group.group_input, scale_socket};
+  const NodeOutput scale_xyz[3] = {scale_value, scale_value, one};
+  const NodeOutput scale_vector = combine_xyz_node_add(tree, grid_, r_nodes, scale_xyz);
+  if (scale_vector.socket == nullptr) {
+    return {};
+  }
+  const NodeOutput scaled = vector_out(vector_math_node_add(
+      tree, grid_, r_nodes, NODE_VECTOR_MATH_MULTIPLY, raw_vector, scale_vector));
+  if (scaled.socket == nullptr) {
+    return {};
+  }
+
+  /* The turn travels as radians, the convention the Vector Rotate node and the CPU share. */
+  const NodeOutput radians = generator_math_out(math_constant_node_add(
+      tree,
+      grid_,
+      r_nodes,
+      NODE_MATH_MULTIPLY,
+      {group.group_input, rotation_socket},
+      DEG2RADF(1.0f)));
+  if (radians.socket == nullptr) {
+    return {};
+  }
+  const NodeOutput rotation_xyz[3] = {zero, zero, radians};
+  const NodeOutput rotation = combine_xyz_node_add(tree, grid_, r_nodes, rotation_xyz);
+  if (rotation.socket == nullptr) {
+    return {};
+  }
+  bNode *rotate = bke::node_add_static_node(nullptr, tree, SH_NODE_VECTOR_ROTATE);
+  bNodeSocket *rotate_vector = (rotate != nullptr) ? socket_in(*rotate, "Vector") : nullptr;
+  bNodeSocket *rotate_rotation = (rotate != nullptr) ? socket_in(*rotate, "Rotation") : nullptr;
+  bNodeSocket *rotate_out = (rotate != nullptr) ? socket_out(*rotate, "Vector") : nullptr;
+  if (rotate == nullptr || rotate_vector == nullptr || rotate_rotation == nullptr ||
+      rotate_out == nullptr)
+  {
+    if (rotate != nullptr) {
+      bke::node_remove_node(nullptr, tree, *rotate, true, false);
+    }
+    return {};
+  }
+  rotate->custom1 = NODE_VECTOR_ROTATE_TYPE_EULER_XYZ;
+  grid_.place_extra(*rotate);
+  r_nodes.append(rotate);
+  bke::node_add_link(tree, *scaled.node, *scaled.socket, *rotate, *rotate_vector);
+  bke::node_add_link(tree, *rotation.node, *rotation.socket, *rotate, *rotate_rotation);
+  const NodeOutput rotated{rotate, rotate_out};
+
+  const NodeOutput offset_xyz[3] = {
+      {group.group_input, offset_x_socket}, {group.group_input, offset_y_socket}, zero};
+  const NodeOutput offset = combine_xyz_node_add(tree, grid_, r_nodes, offset_xyz);
+  if (offset.socket == nullptr) {
+    return {};
+  }
+  const NodeOutput moved = vector_out(
+      vector_math_node_add(tree, grid_, r_nodes, NODE_VECTOR_MATH_ADD, rotated, offset));
+  if (moved.socket == nullptr) {
+    return {};
+  }
+
+  const float3 seed = paint_layer_generator_seed_offset(
+      int(paint_layer_kind_param_get(layer, seed_i)));
+  bNode *shifted = vector_math_node_add(
+      tree, grid_, r_nodes, NODE_VECTOR_MATH_ADD, moved, {});
+  bNodeSocket *seed_in = (shifted != nullptr) ? socket_in(*shifted, "Vector_001") : nullptr;
+  if (shifted == nullptr || seed_in == nullptr || seed_in->default_value == nullptr) {
+    return {};
+  }
+  const float seed_value[3] = {seed.x, seed.y, seed.z};
+  copy_v3_v3(static_cast<bNodeSocketValueVector *>(seed_in->default_value)->value, seed_value);
+  const NodeOutput noise_coordinate{shifted, socket_out(*shifted, "Vector")};
+  if (noise_coordinate.socket == nullptr) {
+    return {};
+  }
+
   bNode *noise = bke::node_add_static_node(nullptr, tree, SH_NODE_TEX_NOISE);
   if (noise == nullptr || noise->storage == nullptr) {
     return {};
@@ -2265,11 +2380,19 @@ NodeOutput PaintLayersTreeBuilder::generator_compound_noise_ensure(
   grid_.place_extra(*noise);
   r_nodes.append(noise);
   bNodeSocket *vector_in = socket_in(*noise, "Vector");
+  bNodeSocket *scale_in = socket_in(*noise, "Scale");
   bNodeSocket *fac_out = socket_out(*noise, "Fac");
-  if (vector_in == nullptr || fac_out == nullptr) {
+  if (vector_in == nullptr || scale_in == nullptr || fac_out == nullptr) {
     return {};
   }
-  bke::node_add_link(tree, *placed_vector.node, *placed_vector.socket, *noise, *vector_in);
+  if (scale_in->default_value != nullptr) {
+    static_cast<bNodeSocketValueFloat *>(scale_in->default_value)->value = 1.0f;
+  }
+  bke::node_add_link(tree,
+                     *noise_coordinate.node,
+                     *noise_coordinate.socket,
+                     *noise,
+                     *vector_in);
   const auto wire = [&](const int index, const char *socket_name) -> bool {
     bNodeSocket *value = this->generator_param_input(group, layer, index);
     bNodeSocket *target = socket_in(*noise, socket_name);
@@ -2279,7 +2402,7 @@ NodeOutput PaintLayersTreeBuilder::generator_compound_noise_ensure(
     bke::node_add_link(tree, *group.group_input, *value, *noise, *target);
     return true;
   };
-  if (!wire(scale_i, "Scale") || !wire(detail_i, "Detail") || !wire(roughness_i, "Roughness") ||
+  if (!wire(detail_i, "Detail") || !wire(roughness_i, "Roughness") ||
       !wire(distortion_i, "Distortion"))
   {
     return {};
@@ -2472,6 +2595,10 @@ GeneratorFactor PaintLayersTreeBuilder::generator_dirt_factor_ensure(
       PAINT_LAYER_GEN_DIRT_NOISE_DETAIL,
       PAINT_LAYER_GEN_DIRT_NOISE_ROUGHNESS,
       PAINT_LAYER_GEN_DIRT_NOISE_DISTORTION,
+      PAINT_LAYER_GEN_DIRT_NOISE_ROTATION,
+      PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_X,
+      PAINT_LAYER_GEN_DIRT_NOISE_OFFSET_Y,
+      PAINT_LAYER_GEN_DIRT_NOISE_SEED,
       nodes_made);
   NodeOutput patched;
   if (cavity.socket != nullptr && noise.socket != nullptr) {
@@ -2542,6 +2669,10 @@ GeneratorFactor PaintLayersTreeBuilder::generator_edge_wear_factor_ensure(
       PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DETAIL,
       PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROUGHNESS,
       PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DISTORTION,
+      PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROTATION,
+      PAINT_LAYER_GEN_EDGE_WEAR_NOISE_OFFSET_X,
+      PAINT_LAYER_GEN_EDGE_WEAR_NOISE_OFFSET_Y,
+      PAINT_LAYER_GEN_EDGE_WEAR_NOISE_SEED,
       nodes_made);
   NodeOutput broken = edge;
   if (noise.socket != nullptr) {
@@ -2651,6 +2782,10 @@ GeneratorFactor PaintLayersTreeBuilder::generator_dust_factor_ensure(
       PAINT_LAYER_GEN_DUST_NOISE_DETAIL,
       PAINT_LAYER_GEN_DUST_NOISE_ROUGHNESS,
       PAINT_LAYER_GEN_DUST_NOISE_DISTORTION,
+      PAINT_LAYER_GEN_DUST_NOISE_ROTATION,
+      PAINT_LAYER_GEN_DUST_NOISE_OFFSET_X,
+      PAINT_LAYER_GEN_DUST_NOISE_OFFSET_Y,
+      PAINT_LAYER_GEN_DUST_NOISE_SEED,
       nodes_made);
   NodeOutput settled = fallen;
   if (noise.socket != nullptr) {

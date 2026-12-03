@@ -109,6 +109,20 @@ float3 paint_layer_generator_coordinate(float3 coordinate,
                                         int seed);
 
 /**
+ * The coordinate a compound generator's own grunge noise reads, independent of the atlas
+ * placement: \a coordinate scaled uniformly by \a scale, turned about Z by \a rotation_degrees,
+ * then moved by the offset and the seed's own move. The order is the one the graph's noise
+ * transform nodes lay -- scale, rotation, offset -- so the CPU and the GPU read the same point.
+ * \a coordinate is the row's raw coordinate in its own space (the UV of a compound row).
+ */
+float3 paint_layer_generator_noise_coordinate(float3 coordinate,
+                                              float scale,
+                                              float rotation_degrees,
+                                              float offset_x,
+                                              float offset_y,
+                                              int seed);
+
+/**
  * Whether the placement leaves the coordinate as it is: the tree then skips its whole chain, which
  * is what keeps an untouched generator's graph the same shape as one with no placement at all. A
  * seed of zero is the only seed that places nothing.

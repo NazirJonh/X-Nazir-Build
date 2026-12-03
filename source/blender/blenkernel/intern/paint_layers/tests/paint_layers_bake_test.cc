@@ -32,6 +32,7 @@
 #include "BKE_idprop.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_mesh.hh"
+#include "BKE_mesh_maps.hh"
 #include "BKE_object.hh"
 #include "BKE_paint_layers_composite.hh"
 #include "BKE_paint_layers_asset.hh"
@@ -1257,6 +1258,40 @@ TEST_F(PaintLayersBakeTest, the_generator_reads_the_bake_instead_of_the_row)
   ASSERT_TRUE(BKE_paint_layers_regenerate(*bmain, *ma));
   EXPECT_EQ(image_reader_count(*ma->paint_layers_tree, source), 1);
   EXPECT_EQ(image_reader_count(*ma->paint_layers_tree, color_map), 0);
+}
+
+/**
+ * A mesh-map generator's bake is made of the atlas it reads, not of an Image on the row. The 2D
+ * preview substitutes that bake, so a re-bake of the atlas -- which keeps the Image, moving only
+ * its pixels -- has to retire the row's cache; without the atlas' version in the hash the preview
+ * keeps showing the pixels the generator was baked from before the atlas existed.
+ */
+TEST_F(PaintLayersBakeTest, a_curvature_atlas_rebake_invalidates_the_generator_row_bake)
+{
+  ma->paint_layers_image_size = 8;
+  MaterialPaintLayer *layer = BKE_paint_layers_generator_add(
+      *ma, MA_PAINT_LAYER_GENERATOR_CURVATURE, "Curvature", nullptr, PaintLayerPlace::Above);
+  ASSERT_NE(layer, nullptr);
+  Image *atlas = add_image("CurvatureAtlas");
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*ma, MA_MESH_MAP_CURVATURE, atlas));
+  clear_active();
+
+  ASSERT_TRUE(BKE_paint_layers_bake_plan_run(*bmain, *ma));
+  ASSERT_TRUE(paint_layer_row_substituted(*ma, *layer));
+  ASSERT_TRUE(BKE_paint_layers_bake_is_valid(*ma, *layer));
+
+  /* The bake commit's mark: the atlas is re-baked in place, so its identity stands while its
+   * pixels move. The row's bake is made from those pixels and must stand down. */
+  BKE_image_partial_update_mark_full_update(atlas);
+  EXPECT_FALSE(BKE_paint_layers_bake_is_valid(*ma, *layer))
+      << "the generator bake did not follow the atlas' pixels";
+  EXPECT_FALSE(paint_layer_row_substituted(*ma, *layer));
+
+  /* The preview then evaluates the generator live until the planner bakes it again. */
+  ASSERT_TRUE(BKE_paint_layers_bake_plan_run(*bmain, *ma));
+  EXPECT_TRUE(BKE_paint_layers_bake_is_valid(*ma, *layer));
+  EXPECT_TRUE(paint_layer_row_substituted(*ma, *layer));
 }
 
 /**

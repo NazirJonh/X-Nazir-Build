@@ -18,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 #include "BLI_index_range.hh"
@@ -35,6 +36,7 @@
 #include "BKE_paint_material_composite.hh"
 
 #include "DNA_ID.h"
+#include "DNA_image_types.h"
 #include "DNA_material_types.h"
 
 #include "paint_layers_bake_intern.hh"
@@ -246,6 +248,25 @@ static uint64_t bake_hash_projection_fold(uint64_t h, const MaterialPaintLayer &
   return h;
 }
 
+/**
+ * Fold the baked atlases a generator row reads into its cache hash. A generator row has no Image of
+ * its own: its pixels are the atlas its kind names, so a re-bake of that atlas (or of the Curvature
+ * ladder beside it) has to retire the row's cache exactly as a source row's own Image swap does.
+ * The session uid catches a slot repointed at another Image; the pixel version catches an in-place
+ * re-bake that keeps the Image, and the ladder's levels are hashed the same way because the CPU and
+ * the graph read them in place of the atlas' raw response.
+ */
+static uint64_t bake_hash_generator_atlas(uint64_t h, const Material &ma, const int8_t type)
+{
+  const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, type);
+  const Image *image = (slot != nullptr) ? slot->image : nullptr;
+  h = bake_hash_mix(h, image != nullptr ? uint64_t(image->id.session_uid) : 0);
+  h = bake_hash_mix(h, (image != nullptr && image->runtime != nullptr) ?
+                           uint64_t(image->runtime->pixel_version.load(std::memory_order_relaxed)) :
+                           0);
+  return h;
+}
+
 static uint64_t bake_hash_layer(uint64_t h,
                                 const Material &ma,
                                 const MaterialPaintLayer &layer,
@@ -290,6 +311,41 @@ static uint64_t bake_hash_layer(uint64_t h,
                       (slot != nullptr && slot->image != nullptr) ?
                           uint64_t(slot->image->id.session_uid) :
                           uint64_t(0));
+  }
+  else if (layer.source == MA_PAINT_LAYER_SOURCE_GENERATOR) {
+    /* A mesh-map generator's pixels are the atlases it reads, not an Image on the row: the bake
+     * has to follow a re-bake of those atlases the way a source row follows its own map. A kind
+     * that reads no atlas (a pattern of the coordinates) folds nothing in. */
+    const int8_t primary_map = BKE_paint_layers_generator_map_type_get(layer);
+    if (primary_map >= 0) {
+      h = bake_hash_generator_atlas(h, ma, primary_map);
+      const int8_t secondary_map = BKE_paint_layers_generator_map_type_secondary_get(layer);
+      if (secondary_map >= 0 &&
+          (paint_layer_generator_kind_of(layer) != MA_PAINT_LAYER_GENERATOR_CURVATURE ||
+           paint_layer_kind_param_get(layer,
+                                      PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY) > 0.0f))
+      {
+        h = bake_hash_generator_atlas(h, ma, secondary_map);
+      }
+      if (paint_layer_generator_kind_of(layer) == MA_PAINT_LAYER_GENERATOR_CURVATURE) {
+        /* The ladder is derived from the atlas but read in its place, and a rebuild may keep the
+         * Images while moving their pixels: the stored source identity and each level's own
+         * version move the hash. An invalid or cleared ladder hashes as zeros, so falling back to
+         * the atlas retires the cache too. */
+        const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, primary_map);
+        h = bake_hash_mix(h, slot != nullptr ? slot->curvature_levels_source_uid : 0);
+        h = bake_hash_mix(h,
+                          slot != nullptr ? slot->curvature_levels_source_pixel_version : 0);
+        for (const int i : IndexRange(PAINT_LAYERS_CURVATURE_LEVELS_NUM)) {
+          const Image *level = (slot != nullptr) ? slot->curvature_levels[i] : nullptr;
+          h = bake_hash_mix(h, level != nullptr ? uint64_t(level->id.session_uid) : 0);
+          h = bake_hash_mix(h, (level != nullptr && level->runtime != nullptr) ?
+                                   uint64_t(level->runtime->pixel_version.load(
+                                       std::memory_order_relaxed)) :
+                                   0);
+        }
+      }
+    }
   }
   if (BKE_paint_layers_gradient_supported(layer) && layer.gradient != nullptr) {
     /* A Gradient's pixels are its payload: the line, the shape and the ramp. The channel records'

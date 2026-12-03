@@ -1442,6 +1442,37 @@ TEST_F(PaintLayersTestBase, curvature_cpu_reads_the_built_levels)
   EXPECT_TRUE(moved) << "the built levels did not move the CPU factor";
 }
 
+/** The preview's description of a Curvature row follows a re-bake of its atlas: the stack hash is
+ * what the composite cache and the row bake are keyed on, so a re-bake in place has to move it or
+ * the Image Editor keeps the pixels of the old bake. */
+TEST_F(PaintLayersTestBase, curvature_preview_hash_follows_the_atlas_pixel_version)
+{
+  ASSERT_NE(add_curvature_row(*ma), nullptr);
+  Image *atlas = add_float_atlas(
+      *bmain, "CurvatureAtlas", 16, 16, [](float *p, const int x, const int /*y*/) {
+        p[0] = 0.1f + 0.8f * float(x) / 15.0f;
+        p[1] = 0.0f;
+        p[2] = 0.0f;
+        p[3] = 0.0f;
+      });
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*ma, MA_MESH_MAP_CURVATURE, atlas));
+
+  Vector<PaintMaterialCompositeImageLayer> before;
+  ASSERT_TRUE(BKE_paint_layers_composite_image_layers(
+      *ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, before, /*describe_only=*/true));
+  const uint64_t before_hash = BKE_paint_material_composite_stack_hash(before);
+
+  /* The bake commit's mark: the atlas' pixels move, its Image does not. */
+  BKE_image_partial_update_mark_full_update(atlas);
+
+  Vector<PaintMaterialCompositeImageLayer> after;
+  ASSERT_TRUE(BKE_paint_layers_composite_image_layers(
+      *ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, after, /*describe_only=*/true));
+  EXPECT_NE(BKE_paint_material_composite_stack_hash(after), before_hash)
+      << "the preview still describes the old bake";
+}
+
 /** The global balance and contrast remap the finished mask's range rather than shifting it. */
 TEST_F(PaintLayersTestBase, curvature_cpu_balance_remaps_the_range)
 {

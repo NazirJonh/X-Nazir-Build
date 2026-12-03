@@ -959,10 +959,10 @@ GeneratorFactor PaintLayersTreeBuilder::generator_compound_factor_ensure(
   return out;
 }
 
-/* The emission of the compound generators: the row instantiates the shared node group of its kind
- * and the channel's ramp reads the group's Factor, the same tail every pattern shares. */
-static KindEmitResult generator_compound_gpu_emit(PaintLayersTreeBuilder &builder,
-                                                  const RowEmitContext &ctx)
+/* The emission of the shared-group patterns: the row instantiates the shared node group of its
+ * kind and the channel's ramp reads the group's Factor, the same tail every pattern shares. */
+static KindEmitResult generator_group_gpu_emit(PaintLayersTreeBuilder &builder,
+                                               const RowEmitContext &ctx)
 {
   const GeneratorFactor pattern = builder.generator_compound_factor_ensure(
       ctx.tree, ctx.group, ctx.layer);
@@ -975,19 +975,19 @@ static KindEmitResult generator_compound_gpu_emit(PaintLayersTreeBuilder &builde
 KindEmitResult paint_layer_generator_scratches_gpu_emit(PaintLayersTreeBuilder &builder,
                                                         const RowEmitContext &ctx)
 {
-  return generator_compound_gpu_emit(builder, ctx);
+  return generator_group_gpu_emit(builder, ctx);
 }
 
 KindEmitResult paint_layer_generator_weave_gpu_emit(PaintLayersTreeBuilder &builder,
                                                     const RowEmitContext &ctx)
 {
-  return generator_compound_gpu_emit(builder, ctx);
+  return generator_group_gpu_emit(builder, ctx);
 }
 
 KindEmitResult paint_layer_generator_grunge_gpu_emit(PaintLayersTreeBuilder &builder,
                                                      const RowEmitContext &ctx)
 {
-  return generator_compound_gpu_emit(builder, ctx);
+  return generator_group_gpu_emit(builder, ctx);
 }
 
 KindEmitResult paint_layer_generator_node_group_gpu_emit(PaintLayersTreeBuilder &builder,
@@ -1525,6 +1525,51 @@ GeneratorFactor PaintLayersTreeBuilder::generator_curvature_factor_ensure(
   out.factor = factor;
   generator_factors_.add(&layer, out);
   return out;
+}
+
+NodeOutput PaintLayersTreeBuilder::generator_curvature_side_ensure(bNodeTree &tree,
+                                                                   Vector<bNode *> &r_nodes,
+                                                                   const NodeOutput red,
+                                                                   const int mode)
+{
+  /* One arithmetic step of the mode's chain: a Math node of \a operation over \a input and the
+   * constant \a constant. A missing node reads as an empty output, which every later step and the
+   * caller's discard treat the same way, so the chains below read like their CPU counterparts
+   * (#paint_layer_generator_curvature_side) instead of ternary chains. */
+  const auto apply = [&](const int operation, const NodeOutput input, const float constant) ->
+      NodeOutput {
+    return generator_math_out(
+        math_constant_node_add(tree, grid_, r_nodes, operation, input, constant));
+  };
+  switch (mode) {
+    case PAINT_LAYER_GEN_CURVATURE_MODE_EDGES: {
+      /* max((curvature - 0.5) * 2, 0). */
+      const NodeOutput sub = apply(NODE_MATH_SUBTRACT, red, 0.5f);
+      const NodeOutput scaled = apply(NODE_MATH_MULTIPLY, sub, 2.0f);
+      return apply(NODE_MATH_MAXIMUM, scaled, 0.0f);
+    }
+    case PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES: {
+      /* max((0.5 - curvature) * 2, 0): the constant is the minuend, so a Value node holds it. */
+      const NodeOutput sub = math_node_add(tree,
+                                           grid_,
+                                           r_nodes,
+                                           NODE_MATH_SUBTRACT,
+                                           value_node_add(tree, grid_, r_nodes, 0.5f),
+                                           red);
+      const NodeOutput scaled = apply(NODE_MATH_MULTIPLY, sub, 2.0f);
+      return apply(NODE_MATH_MAXIMUM, scaled, 0.0f);
+    }
+    case PAINT_LAYER_GEN_CURVATURE_MODE_DUAL: {
+      /* abs(curvature - 0.5) * 2: both sides at once, white over the flat valley. The Absolute's
+       * second input reads nothing. */
+      const NodeOutput sub = apply(NODE_MATH_SUBTRACT, red, 0.5f);
+      const NodeOutput folded = apply(NODE_MATH_ABSOLUTE, sub, 0.0f);
+      return apply(NODE_MATH_MULTIPLY, folded, 2.0f);
+    }
+    default:
+      /* Unprocessed: the baked value itself, no side taken, no nodes of its own. */
+      return red;
+  }
 }
 
 /** The Curvature's emission is the factor over the ramp tail every pattern shares. */
@@ -2168,6 +2213,502 @@ KindEmitResult paint_layer_generator_uv_border_gpu_emit(PaintLayersTreeBuilder &
                                                         const RowEmitContext &ctx)
 {
   return generator_mesh_map_gpu_emit(builder, ctx);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name The compound generators: Dirt, Edge Wear, Dust
+ *
+ * One baked atlas, one grunge noise of the pattern's own, one smoothstep window, the levels: the
+ * parts the three share are the builder methods above; what a kind adds is its own arithmetic,
+ * the same one its CPU stage spells. The Dirt reads the Ambient Occlusion's occluded side, the
+ * Edge Wear the Curvature's chosen side weighted by a second atlas, the Dust the World Normals'
+ * facing angle. \{ */
+
+NodeOutput PaintLayersTreeBuilder::generator_compound_noise_ensure(
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    const NodeOutput placed_vector,
+    const int scale_i,
+    const int detail_i,
+    const int roughness_i,
+    const int distortion_i,
+    Vector<bNode *> &r_nodes)
+{
+  /* The pattern's own grunge: an FBM noise node in the stack's UV, normalized, its scale the
+   * kind's own parameter -- the placement's scale reads the atlas, not this frequency. */
+  bNode *noise = bke::node_add_static_node(nullptr, tree, SH_NODE_TEX_NOISE);
+  if (noise == nullptr || noise->storage == nullptr) {
+    return {};
+  }
+  NodeTexNoise &tex = *static_cast<NodeTexNoise *>(noise->storage);
+  tex.dimensions = 2;
+  tex.type = SHD_NOISE_FBM;
+  tex.normalize = 1;
+  nodes::update_node_declaration_and_sockets(tree, *noise);
+  grid_.place_extra(*noise);
+  r_nodes.append(noise);
+  bNodeSocket *vector_in = socket_in(*noise, "Vector");
+  bNodeSocket *fac_out = socket_out(*noise, "Fac");
+  if (vector_in == nullptr || fac_out == nullptr) {
+    return {};
+  }
+  bke::node_add_link(tree, *placed_vector.node, *placed_vector.socket, *noise, *vector_in);
+  const auto wire = [&](const int index, const char *socket_name) -> bool {
+    bNodeSocket *value = this->generator_param_input(group, layer, index);
+    bNodeSocket *target = socket_in(*noise, socket_name);
+    if (value == nullptr || target == nullptr) {
+      return false;
+    }
+    bke::node_add_link(tree, *group.group_input, *value, *noise, *target);
+    return true;
+  };
+  if (!wire(scale_i, "Scale") || !wire(detail_i, "Detail") || !wire(roughness_i, "Roughness") ||
+      !wire(distortion_i, "Distortion"))
+  {
+    return {};
+  }
+  return {noise, fac_out};
+}
+
+NodeOutput PaintLayersTreeBuilder::generator_grunge_window_ensure(
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    const NodeOutput noise_fac,
+    const int threshold_i,
+    const int soften_i,
+    Vector<bNode *> &r_nodes)
+{
+  /* The smoothstep the CPU's grunge window spells, in Math nodes the fixture evaluates:
+   * t = clamp((noise - threshold) / soften, 0, 1), then t squared over (3 - 2 t). The soften is
+   * floored at 1e-4, the CPU's own clamp, so a zero soften walks the same window on both sides
+   * instead of asking the divide for an infinity. */
+  bNodeSocket *threshold = this->generator_param_input(group, layer, threshold_i);
+  bNodeSocket *soften = this->generator_param_input(group, layer, soften_i);
+  if (threshold == nullptr || soften == nullptr) {
+    return {};
+  }
+  const NodeOutput soften_out = generator_math_out(math_constant_node_add(
+      tree, grid_, r_nodes, NODE_MATH_MAXIMUM, {group.group_input, soften}, 1e-4f));
+  if (soften_out.socket == nullptr) {
+    return {};
+  }
+  const NodeOutput offset = math_node_add(tree,
+                                          grid_,
+                                          r_nodes,
+                                          NODE_MATH_SUBTRACT,
+                                          noise_fac,
+                                          {group.group_input, threshold});
+  if (offset.socket == nullptr) {
+    return {};
+  }
+  const NodeOutput walked = math_node_add(
+      tree, grid_, r_nodes, NODE_MATH_DIVIDE, offset, soften_out);
+  if (walked.socket == nullptr) {
+    return {};
+  }
+  walked.node->custom2 = SHD_MATH_CLAMP;
+  const NodeOutput squared = math_node_add(
+      tree, grid_, r_nodes, NODE_MATH_MULTIPLY, walked, walked);
+  const NodeOutput twice = generator_math_out(
+      math_constant_node_add(tree, grid_, r_nodes, NODE_MATH_MULTIPLY, walked, 2.0f));
+  if (squared.socket == nullptr || twice.socket == nullptr) {
+    return {};
+  }
+  const NodeOutput inner = math_node_add(tree,
+                                         grid_,
+                                         r_nodes,
+                                         NODE_MATH_SUBTRACT,
+                                         value_node_add(tree, grid_, r_nodes, 3.0f),
+                                         twice);
+  if (inner.socket == nullptr) {
+    return {};
+  }
+  return math_node_add(tree, grid_, r_nodes, NODE_MATH_MULTIPLY, squared, inner);
+}
+
+/** A Mix in float mode between the constant one and \a broken by \a mix_i's socket, the lerp
+ * the noise mix walks a plain mask by. Empty when the mix input or a node is missing. */
+NodeOutput PaintLayersTreeBuilder::generator_mix_with_one_ensure(bNodeTree &tree,
+                                                                 LayerGroup &group,
+                                                                 const MaterialPaintLayer &layer,
+                                                                 const NodeOutput broken,
+                                                                 const int mix_i,
+                                                                 Vector<bNode *> &r_nodes)
+{
+  bNodeSocket *mix = this->generator_param_input(group, layer, mix_i);
+  if (mix == nullptr) {
+    return {};
+  }
+  bNode *mixer = mix_float_node_add(tree);
+  if (mixer == nullptr) {
+    return {};
+  }
+  grid_.place_extra(*mixer);
+  r_nodes.append(mixer);
+  bNodeSocket *a = socket_in(*mixer, "A_Float");
+  bNodeSocket *b = socket_in(*mixer, "B_Float");
+  bNodeSocket *fac = socket_in(*mixer, "Factor_Float");
+  bNodeSocket *out = socket_out(*mixer, "Result_Float");
+  if (a == nullptr || b == nullptr || fac == nullptr || out == nullptr) {
+    return {};
+  }
+  if (a->default_value != nullptr) {
+    static_cast<bNodeSocketValueFloat *>(a->default_value)->value = 1.0f;
+  }
+  bke::node_add_link(tree, *broken.node, *broken.socket, *mixer, *b);
+  bke::node_add_link(tree, *group.group_input, *mix, *mixer, *fac);
+  return {mixer, out};
+}
+
+CompoundAtlasRead PaintLayersTreeBuilder::generator_compound_atlas_ensure(
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    Vector<bNode *> &nodes_made)
+{
+  CompoundAtlasRead read;
+  bNode *map = nullptr;
+  if (!this->generator_mesh_map_read_ensure(
+          tree, group, layer, nodes_made, map, read.placed_vector))
+  {
+    return read;
+  }
+  read.primary_map = map;
+  read.value = this->generator_mesh_map_value_ensure(tree, layer, *map, nodes_made);
+  if (read.value.socket == nullptr) {
+    return read;
+  }
+
+  /* The secondary atlas a compound weights by, best-effort: a bake not laid yet reads as no
+   * weight, the same answer the CPU's absent payload gives. */
+  const int kind = paint_layer_generator_kind_of(layer);
+  const int8_t secondary_type = paint_layer_generator_mesh_map_atlas_type_secondary(kind);
+  if (secondary_type >= 0) {
+    const MaterialMeshMapSlot *secondary_slot = BKE_mesh_maps_slot_find(this->ma_, secondary_type);
+    Image *secondary = (secondary_slot != nullptr) ? secondary_slot->image : nullptr;
+    if (secondary != nullptr) {
+      bNode *secondary_map = this->image_map_node_add(tree, *secondary);
+      if (secondary_map != nullptr) {
+        if (NodeTexImage *storage = static_cast<NodeTexImage *>(secondary_map->storage)) {
+          storage->extension = SHD_IMAGE_EXTENSION_EXTEND;
+        }
+        grid_.place_extra(*secondary_map);
+        nodes_made.append(secondary_map);
+        bNodeSocket *secondary_vector = socket_in(*secondary_map, "Vector");
+        bNodeSocket *secondary_color = socket_out(*secondary_map, "Color");
+        if (secondary_vector != nullptr && secondary_color != nullptr &&
+            read.placed_vector.socket != nullptr)
+        {
+          bke::node_add_link(tree,
+                             *read.placed_vector.node,
+                             *read.placed_vector.socket,
+                             *secondary_map,
+                             *secondary_vector);
+          NodeOutput secondary_xyz[3];
+          if (separate_xyz_node_add(
+                  tree, grid_, nodes_made, {secondary_map, secondary_color}, secondary_xyz) &&
+              secondary_xyz[0].socket != nullptr)
+          {
+            read.secondary = secondary_xyz[0];
+            read.secondary_valid = true;
+          }
+        }
+      }
+    }
+  }
+  return read;
+}
+
+GeneratorFactor PaintLayersTreeBuilder::generator_dirt_factor_ensure(
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+{
+  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+    return *cached;
+  }
+  Vector<bNode *> nodes_made;
+  const auto discard = [&]() -> GeneratorFactor {
+    this->nodes_discard(tree, nodes_made);
+    return {};
+  };
+
+  const CompoundAtlasRead read = this->generator_compound_atlas_ensure(
+      tree, group, layer, nodes_made);
+  if (read.value.socket == nullptr || read.placed_vector.socket == nullptr) {
+    return discard();
+  }
+
+  /* The occluded side: what a cavity is, where grime settles. */
+  const NodeOutput cavity = math_node_add(tree,
+                                          grid_,
+                                          nodes_made,
+                                          NODE_MATH_SUBTRACT,
+                                          value_node_add(tree, grid_, nodes_made, 1.0f),
+                                          read.value);
+
+  const NodeOutput noise = this->generator_compound_noise_ensure(
+      tree,
+      group,
+      layer,
+      read.placed_vector,
+      PAINT_LAYER_GEN_DIRT_NOISE_SCALE,
+      PAINT_LAYER_GEN_DIRT_NOISE_DETAIL,
+      PAINT_LAYER_GEN_DIRT_NOISE_ROUGHNESS,
+      PAINT_LAYER_GEN_DIRT_NOISE_DISTORTION,
+      nodes_made);
+  NodeOutput patched;
+  if (cavity.socket != nullptr && noise.socket != nullptr) {
+    const NodeOutput grunge = this->generator_grunge_window_ensure(tree,
+                                                                   group,
+                                                                   layer,
+                                                                   noise,
+                                                                   PAINT_LAYER_GEN_DIRT_THRESHOLD,
+                                                                   PAINT_LAYER_GEN_DIRT_SOFTEN,
+                                                                   nodes_made);
+    if (grunge.socket != nullptr) {
+      patched = math_node_add(tree, grid_, nodes_made, NODE_MATH_MULTIPLY, cavity, grunge);
+    }
+  }
+  if (patched.socket == nullptr) {
+    return discard();
+  }
+
+  const NodeOutput factor = this->generator_levels_tail_ensure(tree,
+                                                               group,
+                                                               layer,
+                                                               patched,
+                                                               PAINT_LAYER_GEN_DIRT_CONTRAST,
+                                                               PAINT_LAYER_GEN_DIRT_BRIGHTNESS,
+                                                               PAINT_LAYER_GEN_DIRT_INVERT,
+                                                               nodes_made);
+  if (factor.socket == nullptr) {
+    return discard();
+  }
+  GeneratorFactor out;
+  out.factor = factor;
+  generator_factors_.add(&layer, out);
+  return out;
+}
+
+GeneratorFactor PaintLayersTreeBuilder::generator_edge_wear_factor_ensure(
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+{
+  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+    return *cached;
+  }
+  Vector<bNode *> nodes_made;
+  const auto discard = [&]() -> GeneratorFactor {
+    this->nodes_discard(tree, nodes_made);
+    return {};
+  };
+
+  const CompoundAtlasRead read = this->generator_compound_atlas_ensure(
+      tree, group, layer, nodes_made);
+  if (read.value.socket == nullptr || read.placed_vector.socket == nullptr) {
+    return discard();
+  }
+  const NodeOutput occlusion = read.secondary;
+  const bool occlusion_valid = read.secondary_valid;
+
+  const int mode = int(paint_layer_kind_param_get(layer, PAINT_LAYER_GEN_EDGE_WEAR_MODE));
+  const NodeOutput edge = this->generator_curvature_side_ensure(tree, nodes_made, read.value, mode);
+  if (edge.socket == nullptr) {
+    return discard();
+  }
+
+  const NodeOutput noise = this->generator_compound_noise_ensure(
+      tree,
+      group,
+      layer,
+      read.placed_vector,
+      PAINT_LAYER_GEN_EDGE_WEAR_NOISE_SCALE,
+      PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DETAIL,
+      PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROUGHNESS,
+      PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DISTORTION,
+      nodes_made);
+  NodeOutput broken = edge;
+  if (noise.socket != nullptr) {
+    const NodeOutput grunge = this->generator_grunge_window_ensure(
+        tree,
+        group,
+        layer,
+        noise,
+        PAINT_LAYER_GEN_EDGE_WEAR_THRESHOLD,
+        PAINT_LAYER_GEN_EDGE_WEAR_SOFTEN,
+        nodes_made);
+    if (grunge.socket != nullptr) {
+      /* The noise mix walks a plain edge mask to the patchy one. */
+      NodeOutput mixed = this->generator_mix_with_one_ensure(
+          tree, group, layer, grunge, PAINT_LAYER_GEN_EDGE_WEAR_NOISE_MIX, nodes_made);
+      if (mixed.socket != nullptr) {
+        broken = math_node_add(tree, grid_, nodes_made, NODE_MATH_MULTIPLY, edge, mixed);
+      }
+    }
+  }
+  if (broken.socket == nullptr) {
+    return discard();
+  }
+
+  /* The occluded edges weigh: lerp(1, 1 - occlusion, ao_mix) times the wear. A missing AO bake
+   * reads as no weight, the multiplier one -- the CPU's absent payload answers the same. */
+  NodeOutput weighted = broken;
+  if (occlusion_valid && occlusion.socket != nullptr) {
+    const NodeOutput open_side = math_node_add(tree,
+                                               grid_,
+                                               nodes_made,
+                                               NODE_MATH_SUBTRACT,
+                                               value_node_add(tree, grid_, nodes_made, 1.0f),
+                                               occlusion);
+    if (open_side.socket != nullptr) {
+      const NodeOutput ao_lerp = this->generator_mix_with_one_ensure(
+          tree, group, layer, open_side, PAINT_LAYER_GEN_EDGE_WEAR_AO_MIX, nodes_made);
+      if (ao_lerp.socket != nullptr) {
+        weighted = math_node_add(tree, grid_, nodes_made, NODE_MATH_MULTIPLY, broken, ao_lerp);
+      }
+    }
+  }
+  if (weighted.socket == nullptr) {
+    return discard();
+  }
+
+  const NodeOutput factor = this->generator_levels_tail_ensure(
+      tree,
+      group,
+      layer,
+      weighted,
+      PAINT_LAYER_GEN_EDGE_WEAR_CONTRAST,
+      PAINT_LAYER_GEN_EDGE_WEAR_BRIGHTNESS,
+      PAINT_LAYER_GEN_EDGE_WEAR_INVERT,
+      nodes_made);
+  if (factor.socket == nullptr) {
+    return discard();
+  }
+  GeneratorFactor out;
+  out.factor = factor;
+  generator_factors_.add(&layer, out);
+  return out;
+}
+
+GeneratorFactor PaintLayersTreeBuilder::generator_dust_factor_ensure(
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+{
+  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+    return *cached;
+  }
+  Vector<bNode *> nodes_made;
+  const auto discard = [&]() -> GeneratorFactor {
+    this->nodes_discard(tree, nodes_made);
+    return {};
+  };
+
+  const CompoundAtlasRead read = this->generator_compound_atlas_ensure(
+      tree, group, layer, nodes_made);
+  if (read.value.socket == nullptr || read.placed_vector.socket == nullptr ||
+      read.primary_map == nullptr)
+  {
+    return discard();
+  }
+
+  /* The facing the Dust settles on: the world normal the atlas carries, decoded and dotted with
+   * the row's normalized direction and fallen off by the alignment -- the Facing's own chain, the
+   * noise the Dust's own. */
+  const NodeOutput fallen = this->generator_facing_chain_ensure(tree,
+                                                                group,
+                                                                layer,
+                                                                *read.primary_map,
+                                                                PAINT_LAYER_GEN_DUST_DIR_X,
+                                                                PAINT_LAYER_GEN_DUST_DIR_Y,
+                                                                PAINT_LAYER_GEN_DUST_DIR_Z,
+                                                                PAINT_LAYER_GEN_DUST_ALIGN,
+                                                                nodes_made);
+  if (fallen.socket == nullptr) {
+    return discard();
+  }
+
+  const NodeOutput noise = this->generator_compound_noise_ensure(
+      tree,
+      group,
+      layer,
+      read.placed_vector,
+      PAINT_LAYER_GEN_DUST_NOISE_SCALE,
+      PAINT_LAYER_GEN_DUST_NOISE_DETAIL,
+      PAINT_LAYER_GEN_DUST_NOISE_ROUGHNESS,
+      PAINT_LAYER_GEN_DUST_NOISE_DISTORTION,
+      nodes_made);
+  NodeOutput settled = fallen;
+  if (noise.socket != nullptr) {
+    const NodeOutput grunge = this->generator_grunge_window_ensure(tree,
+                                                                   group,
+                                                                   layer,
+                                                                   noise,
+                                                                   PAINT_LAYER_GEN_DUST_THRESHOLD,
+                                                                   PAINT_LAYER_GEN_DUST_SOFTEN,
+                                                                   nodes_made);
+    if (grunge.socket != nullptr) {
+      NodeOutput mixed = this->generator_mix_with_one_ensure(
+          tree, group, layer, grunge, PAINT_LAYER_GEN_DUST_NOISE_MIX, nodes_made);
+      if (mixed.socket != nullptr) {
+        settled = math_node_add(tree, grid_, nodes_made, NODE_MATH_MULTIPLY, fallen, mixed);
+      }
+    }
+  }
+  if (settled.socket == nullptr) {
+    return discard();
+  }
+
+  const NodeOutput factor = this->generator_levels_tail_ensure(tree,
+                                                               group,
+                                                               layer,
+                                                               settled,
+                                                               PAINT_LAYER_GEN_DUST_CONTRAST,
+                                                               PAINT_LAYER_GEN_DUST_BRIGHTNESS,
+                                                               PAINT_LAYER_GEN_DUST_INVERT,
+                                                               nodes_made);
+  if (factor.socket == nullptr) {
+    return discard();
+  }
+  GeneratorFactor out;
+  out.factor = factor;
+  generator_factors_.add(&layer, out);
+  return out;
+}
+
+/** The compound emissions are the factor over the ramp tail every pattern shares. */
+static KindEmitResult generator_factor_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                const RowEmitContext &ctx,
+                                                GeneratorFactor (PaintLayersTreeBuilder::*ensure)(
+                                                    bNodeTree &, LayerGroup &,
+                                                    const MaterialPaintLayer &))
+{
+  const GeneratorFactor pattern = (builder.*ensure)(ctx.tree, ctx.group, ctx.layer);
+  if (pattern.factor.socket == nullptr) {
+    return {};
+  }
+  return builder.generator_ramp_emit(ctx, pattern);
+}
+
+KindEmitResult paint_layer_generator_dirt_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                   const RowEmitContext &ctx)
+{
+  return generator_factor_gpu_emit(
+      builder, ctx, &PaintLayersTreeBuilder::generator_dirt_factor_ensure);
+}
+
+KindEmitResult paint_layer_generator_edge_wear_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                        const RowEmitContext &ctx)
+{
+  return generator_factor_gpu_emit(
+      builder, ctx, &PaintLayersTreeBuilder::generator_edge_wear_factor_ensure);
+}
+
+KindEmitResult paint_layer_generator_dust_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                   const RowEmitContext &ctx)
+{
+  return generator_factor_gpu_emit(
+      builder, ctx, &PaintLayersTreeBuilder::generator_dust_factor_ensure);
 }
 
 /** \} */

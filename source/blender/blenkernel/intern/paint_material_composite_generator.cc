@@ -549,6 +549,132 @@ float paint_layer_generator_uv_border_cpu_factor(const PaintMaterialCompositeGra
   return generator_mesh_map_factor(gradient, coordinate, false);
 }
 
+/**
+ * The compound generators' grunge noise at the placed coordinate: the FBM the graph's own noise
+ * node evaluates, its scale a parameter of the kind's own (the placement's scale reads the
+ * atlas). The clamps are the node's own, the ones the Noise generator's factor already mirrors.
+ */
+static float generator_compound_noise(const PaintMaterialCompositeGradient &gradient,
+                                      const float3 &coordinate,
+                                      const int scale_i,
+                                      const int detail_i,
+                                      const int roughness_i,
+                                      const int distortion_i)
+{
+  const float scale = std::max(gradient.params[scale_i], 0.01f);
+  const float detail = clamp_f(gradient.params[detail_i], 0.0f, 15.0f);
+  const float roughness = std::max(gradient.params[roughness_i], 0.0f);
+  const float distortion = std::max(gradient.params[distortion_i], 0.0f);
+  return noise::perlin_fractal_distorted(float2(coordinate.x, coordinate.y) * scale,
+                                         detail,
+                                         roughness,
+                                         2.0f,
+                                         0.0f,
+                                         1.0f,
+                                         distortion,
+                                         SHD_NOISE_FBM,
+                                         true);
+}
+
+float paint_layer_generator_dirt_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                            const float3 &coordinate)
+{
+  const PaintMaterialMeshMapAtlas *atlas = gradient.mesh_map_atlas.atlas.get();
+  if (atlas == nullptr || atlas->channels.is_empty() || atlas->width <= 0 || atlas->height <= 0) {
+    return 0.0f;
+  }
+  const float occlusion = mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 0);
+  const float noise = generator_compound_noise(gradient,
+                                               coordinate,
+                                               PAINT_LAYER_GEN_DIRT_NOISE_SCALE,
+                                               PAINT_LAYER_GEN_DIRT_NOISE_DETAIL,
+                                               PAINT_LAYER_GEN_DIRT_NOISE_ROUGHNESS,
+                                               PAINT_LAYER_GEN_DIRT_NOISE_DISTORTION);
+  return paint_layer_generator_dirt_apply(
+      occlusion,
+      noise,
+      gradient.params[PAINT_LAYER_GEN_DIRT_THRESHOLD],
+      gradient.params[PAINT_LAYER_GEN_DIRT_SOFTEN],
+      gradient.params[PAINT_LAYER_GEN_DIRT_BRIGHTNESS],
+      gradient.params[PAINT_LAYER_GEN_DIRT_CONTRAST],
+      gradient.params[PAINT_LAYER_GEN_DIRT_INVERT] != 0.0f);
+}
+
+float paint_layer_generator_edge_wear_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                 const float3 &coordinate)
+{
+  const PaintMaterialMeshMapAtlas *atlas = gradient.mesh_map_atlas.atlas.get();
+  if (atlas == nullptr || atlas->channels.is_empty() || atlas->width <= 0 || atlas->height <= 0) {
+    return 0.0f;
+  }
+  const float curvature = mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 0);
+  /* The AO weight reads best-effort: a bake not laid yet is no weight at all, the graph's answer
+   * to its empty image node. */
+  float occlusion = 0.0f;
+  if (const PaintMaterialMeshMapAtlas *secondary = gradient.mesh_map_atlas_secondary.atlas.get();
+      secondary != nullptr && !secondary->channels.is_empty() && secondary->width > 0 &&
+      secondary->height > 0)
+  {
+    occlusion = mesh_map_atlas_sample(*secondary, coordinate.x, coordinate.y, 0);
+  }
+  const float noise = generator_compound_noise(gradient,
+                                               coordinate,
+                                               PAINT_LAYER_GEN_EDGE_WEAR_NOISE_SCALE,
+                                               PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DETAIL,
+                                               PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROUGHNESS,
+                                               PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DISTORTION);
+  return paint_layer_generator_edge_wear_apply(
+      curvature,
+      int(gradient.params[PAINT_LAYER_GEN_EDGE_WEAR_MODE]),
+      occlusion,
+      noise,
+      gradient.params[PAINT_LAYER_GEN_EDGE_WEAR_NOISE_MIX],
+      gradient.params[PAINT_LAYER_GEN_EDGE_WEAR_THRESHOLD],
+      gradient.params[PAINT_LAYER_GEN_EDGE_WEAR_SOFTEN],
+      gradient.params[PAINT_LAYER_GEN_EDGE_WEAR_AO_MIX],
+      gradient.params[PAINT_LAYER_GEN_EDGE_WEAR_BRIGHTNESS],
+      gradient.params[PAINT_LAYER_GEN_EDGE_WEAR_CONTRAST],
+      gradient.params[PAINT_LAYER_GEN_EDGE_WEAR_INVERT] != 0.0f);
+}
+
+float paint_layer_generator_dust_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                            const float3 &coordinate)
+{
+  const PaintMaterialMeshMapAtlas *atlas = gradient.mesh_map_atlas.atlas.get();
+  if (atlas == nullptr || atlas->channels.is_empty() || atlas->width <= 0 || atlas->height <= 0) {
+    return 0.0f;
+  }
+  /* The Dust's facing reads the same packed world normal the Facing's does, decoded the same
+   * way: two and minus one walk the stored colour back to the vector, before the dot. */
+  const float3 sampled = (float3(mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 0),
+                                 mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 1),
+                                 mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 2)) *
+                              2.0f -
+                          float3(1.0f));
+  float3 direction = float3(gradient.params[PAINT_LAYER_GEN_DUST_DIR_X],
+                            gradient.params[PAINT_LAYER_GEN_DUST_DIR_Y],
+                            gradient.params[PAINT_LAYER_GEN_DUST_DIR_Z]);
+  /* The same normalize the graph's node gives: a zero direction stays zero, the dot zero. */
+  normalize_v3(direction);
+  const float facing = dot_v3v3(sampled, direction);
+  const float noise = generator_compound_noise(gradient,
+                                               coordinate,
+                                               PAINT_LAYER_GEN_DUST_NOISE_SCALE,
+                                               PAINT_LAYER_GEN_DUST_NOISE_DETAIL,
+                                               PAINT_LAYER_GEN_DUST_NOISE_ROUGHNESS,
+                                               PAINT_LAYER_GEN_DUST_NOISE_DISTORTION);
+  return paint_layer_generator_dust_apply(
+      facing,
+      gradient.params[PAINT_LAYER_GEN_DUST_ALIGN],
+      noise,
+      gradient.params[PAINT_LAYER_GEN_DUST_NOISE_MIX],
+      gradient.params[PAINT_LAYER_GEN_DUST_THRESHOLD],
+      gradient.params[PAINT_LAYER_GEN_DUST_SOFTEN],
+      gradient.params[PAINT_LAYER_GEN_DUST_BRIGHTNESS],
+      gradient.params[PAINT_LAYER_GEN_DUST_CONTRAST],
+      gradient.params[PAINT_LAYER_GEN_DUST_INVERT] != 0.0f);
+}
+
 float paint_layer_generator_facing_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                               const float3 &coordinate)
 {

@@ -563,6 +563,95 @@ static const PaintLayerKindParam position_generator_params[] = {
 static_assert(std::size(position_generator_params) == PAINT_LAYER_GEN_POSITION_PARAM_NUM);
 static_assert(PAINT_LAYER_GEN_POSITION_RAMP == int(std::size(position_generator_params)) - 1);
 
+/* The compound generators' shared noise block: the pattern's own grunge, its scale a parameter of
+ * its own -- the placement's scale reads the atlas, not the noise's frequency. The values the
+ * noise node reads through sockets of its own, beside the Depth the row group's input carries. */
+#define GENERATOR_COMPOUND_NOISE_PARAMS(prefix, default_scale)                                 \
+  {prefix "_noise_scale", "Noise Scale", default_scale, 0.01f, 1000.0f},                       \
+      {prefix "_noise_detail", "Noise Detail", 2.0f, 0.0f, 15.0f},                             \
+      {prefix "_noise_roughness", "Noise Roughness", 0.5f, 0.0f, 1.0f},                        \
+      {prefix "_noise_distortion", "Noise Distortion", 0.0f, 0.0f, 4.0f},
+
+static const PaintLayerKindParam dirt_generator_params[] = {
+    GENERATOR_ATLAS_PLACEMENT_PARAMS()
+    GENERATOR_COMPOUND_NOISE_PARAMS("dirt", 5.0f)
+    {"threshold", "Threshold", 0.4f, 0.0f, 1.0f},
+    {"soften", "Soften", 0.2f, 0.001f, 1.0f},
+    {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
+    {"brightness", "Brightness", 0.0f, -1.0f, 1.0f},
+    {"invert",
+     "Invert",
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_ON),
+     PaintLayerKindParamType::Enum,
+     generator_switch_items,
+     int(std::size(generator_switch_items))},
+    {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
+};
+static_assert(std::size(dirt_generator_params) == PAINT_LAYER_GEN_DIRT_PARAM_NUM);
+static_assert(PAINT_LAYER_GEN_DIRT_RAMP == int(std::size(dirt_generator_params)) - 1);
+
+static const PaintLayerKindParam edge_wear_generator_params[] = {
+    GENERATOR_ATLAS_PLACEMENT_PARAMS()
+    /* Which side of the curvature the wear reads. The mode is chosen when the graph is built, so
+     * an edit of it is a shape edit, the Curvature's own. */
+    {"mode",
+     "Mode",
+     float(PAINT_LAYER_GEN_CURVATURE_MODE_EDGES),
+     0.0f,
+     float(PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED),
+     PaintLayerKindParamType::Enum,
+     curvature_mode_items,
+     int(std::size(curvature_mode_items))},
+    GENERATOR_COMPOUND_NOISE_PARAMS("edge_wear", 5.0f)
+    /* Zero reads the edge mask plain; one reads the grunge alone where the edge stands. */
+    {"noise_mix", "Noise Mix", 0.5f, 0.0f, 1.0f},
+    {"threshold", "Threshold", 0.4f, 0.0f, 1.0f},
+    {"soften", "Soften", 0.2f, 0.001f, 1.0f},
+    /* Zero ignores the baked Ambient Occlusion; one weighs the occluded edges fully. */
+    {"ao_mix", "AO Mix", 0.5f, 0.0f, 1.0f},
+    {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
+    {"brightness", "Brightness", 0.0f, -1.0f, 1.0f},
+    {"invert",
+     "Invert",
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_ON),
+     PaintLayerKindParamType::Enum,
+     generator_switch_items,
+     int(std::size(generator_switch_items))},
+    {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
+};
+static_assert(std::size(edge_wear_generator_params) == PAINT_LAYER_GEN_EDGE_WEAR_PARAM_NUM);
+static_assert(PAINT_LAYER_GEN_EDGE_WEAR_RAMP == int(std::size(edge_wear_generator_params)) - 1);
+
+static const PaintLayerKindParam dust_generator_params[] = {
+    GENERATOR_ATLAS_PLACEMENT_PARAMS()
+    /* The direction the baked world normals face toward -- the settling side. */
+    {"dir_x", "Direction X", 0.0f, -1.0f, 1.0f},
+    {"dir_y", "Direction Y", 0.0f, -1.0f, 1.0f},
+    {"dir_z", "Direction Z", 1.0f, -1.0f, 1.0f},
+    {"align", "Align", 0.5f, 0.01f, 1.0f},
+    GENERATOR_COMPOUND_NOISE_PARAMS("dust", 5.0f)
+    {"noise_mix", "Noise Mix", 0.5f, 0.0f, 1.0f},
+    {"threshold", "Threshold", 0.4f, 0.0f, 1.0f},
+    {"soften", "Soften", 0.2f, 0.001f, 1.0f},
+    {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
+    {"brightness", "Brightness", 0.0f, -1.0f, 1.0f},
+    {"invert",
+     "Invert",
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_ON),
+     PaintLayerKindParamType::Enum,
+     generator_switch_items,
+     int(std::size(generator_switch_items))},
+    {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
+};
+static_assert(std::size(dust_generator_params) == PAINT_LAYER_GEN_DUST_PARAM_NUM);
+static_assert(PAINT_LAYER_GEN_DUST_RAMP == int(std::size(dust_generator_params)) - 1);
+
 /* -------------------------------------------------------------------- */
 /** \name Generator parameters and the nodes they drive
  *
@@ -774,6 +863,34 @@ static const GeneratorSocketParam position_generator_sockets[] = {
     {PAINT_LAYER_GEN_POSITION_BRIGHTNESS, "Brightness"},
 };
 
+/* The compound generators' value inputs: the noise's own four, the grunge window's two, the two
+ * levels and the mix weights -- every float an edit syncs in place, the rule that keeps only what
+ * changes the graph's topology (the Edge Wear's mode) a shape the build holds. The macro's
+ * prefix names them so a reader can tell the three apart. */
+#define GENERATOR_COMPOUND_SOCKETS(prefix)                                                     \
+  {PAINT_LAYER_GEN_##prefix##_NOISE_SCALE, "Noise Scale"},                                     \
+      {PAINT_LAYER_GEN_##prefix##_NOISE_DETAIL, "Noise Detail"},                               \
+      {PAINT_LAYER_GEN_##prefix##_NOISE_ROUGHNESS, "Noise Roughness"},                         \
+      {PAINT_LAYER_GEN_##prefix##_NOISE_DISTORTION, "Noise Distortion"},                       \
+      {PAINT_LAYER_GEN_##prefix##_THRESHOLD, "Threshold"},                                     \
+      {PAINT_LAYER_GEN_##prefix##_SOFTEN, "Soften"},                                           \
+      {PAINT_LAYER_GEN_##prefix##_CONTRAST, "Contrast"},                                       \
+      {PAINT_LAYER_GEN_##prefix##_BRIGHTNESS, "Brightness"}
+
+static const GeneratorSocketParam dirt_generator_sockets[] = {
+    GENERATOR_COMPOUND_SOCKETS(DIRT)};
+static const GeneratorSocketParam edge_wear_generator_sockets[] = {
+    GENERATOR_COMPOUND_SOCKETS(EDGE_WEAR),
+    {PAINT_LAYER_GEN_EDGE_WEAR_NOISE_MIX, "Noise Mix"},
+    {PAINT_LAYER_GEN_EDGE_WEAR_AO_MIX, "AO Mix"}};
+static const GeneratorSocketParam dust_generator_sockets[] = {
+    GENERATOR_COMPOUND_SOCKETS(DUST),
+    {PAINT_LAYER_GEN_DUST_DIR_X, "Direction X"},
+    {PAINT_LAYER_GEN_DUST_DIR_Y, "Direction Y"},
+    {PAINT_LAYER_GEN_DUST_DIR_Z, "Direction Z"},
+    {PAINT_LAYER_GEN_DUST_ALIGN, "Align"},
+    {PAINT_LAYER_GEN_DUST_NOISE_MIX, "Noise Mix"}};
+
 /** The sockets of the pattern's node that \a kind's parameters drive, and its conditional ones. */
 static void generator_socket_tables(const int kind,
                                     Span<const GeneratorSocketParam> &r_sockets,
@@ -854,6 +971,18 @@ static void generator_socket_tables(const int kind,
     case MA_PAINT_LAYER_GENERATOR_UV_BORDER:
       r_sockets = Span<const GeneratorSocketParam>(
           uv_border_generator_sockets, std::size(uv_border_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_DIRT:
+      r_sockets = Span<const GeneratorSocketParam>(
+          dirt_generator_sockets, std::size(dirt_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_EDGE_WEAR:
+      r_sockets = Span<const GeneratorSocketParam>(
+          edge_wear_generator_sockets, std::size(edge_wear_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_DUST:
+      r_sockets = Span<const GeneratorSocketParam>(
+          dust_generator_sockets, std::size(dust_generator_sockets));
       return;
     default:
       return;
@@ -1062,6 +1191,37 @@ static const PaintLayerKindInfo generator_kinds[] = {
      paint_layer_all_roles,
      uv_border_generator_params,
      int(std::size(uv_border_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    /* The compounds: one baked atlas, one procedural noise and one grunge window, finished by
+     * the levels -- the Dirt, the Edge Wear (which weights by a second atlas beside its payload's
+     * primary) and the Dust. Their emissions and factors read the same stage the schema comments
+     * spell; the noise is the pattern's own, so its scale is a parameter beside the placement's. */
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_DIRT,
+     "Dirt",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     dirt_generator_params,
+     int(std::size(dirt_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_EDGE_WEAR,
+     "Edge Wear",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     edge_wear_generator_params,
+     int(std::size(edge_wear_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_DUST,
+     "Dust",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     dust_generator_params,
+     int(std::size(dust_generator_params)),
      PAINT_LAYER_KIND_GENERATES,
      false},
 };

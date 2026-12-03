@@ -832,7 +832,7 @@ static bool composite_generator_describe(
           return false;
         }
         out.mesh_map_atlas.key = key;
-        if (spec->primary_map == MA_MESH_MAP_CURVATURE) {
+        if (spec->kind == MA_PAINT_LAYER_GENERATOR_CURVATURE) {
           const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, spec->primary_map);
           /* The levels are one structure: a ladder that is missing, stale or of another tile set
            * is not read at all, and the factor answers every size from the atlas. */
@@ -847,7 +847,7 @@ static bool composite_generator_describe(
           }
         }
         if (spec->secondary_map >= 0 &&
-            (spec->primary_map != MA_MESH_MAP_CURVATURE ||
+            (spec->kind != MA_PAINT_LAYER_GENERATOR_CURVATURE ||
              paint_layer_kind_param_get(row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY) > 0.0f))
         {
           out.mesh_map_atlas_secondary.key = BKE_paint_material_mesh_map_atlas_key_get(
@@ -869,7 +869,7 @@ static bool composite_generator_describe(
            * the row never reads an atlas the slot no longer holds. */
           return false;
         }
-        if (spec->primary_map == MA_MESH_MAP_CURVATURE) {
+        if (spec->kind == MA_PAINT_LAYER_GENERATOR_CURVATURE) {
           /* The blurred levels the accumulation reads. They are one structure: a ladder that is
            * missing, stale or of another tile set is not read at all, and the factor answers every
            * size from the atlas rather than from a partial ladder. */
@@ -890,7 +890,7 @@ static bool composite_generator_describe(
          * with the intensity at zero the factor never reads the normals, so the tile would be
          * copied for nothing. */
         if (spec->secondary_map >= 0 &&
-            (spec->primary_map != MA_MESH_MAP_CURVATURE ||
+            (spec->kind != MA_PAINT_LAYER_GENERATOR_CURVATURE ||
              paint_layer_kind_param_get(row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY) > 0.0f))
         {
           out.mesh_map_atlas_secondary = BKE_paint_material_mesh_map_atlas_get(

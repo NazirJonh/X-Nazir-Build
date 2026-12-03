@@ -397,7 +397,7 @@ static void generator_topology_hash_mix(uint64_t &hash,
      * Texture per level it reads, so a ladder appearing (or being rebuilt into new images) has to
      * move the hash, or the group would keep reading the levels it was built against. Only a valid
      * ladder is read by the build, so only a valid one contributes its images. */
-    if (spec->primary_map == MA_MESH_MAP_CURVATURE) {
+    if (spec->kind == MA_PAINT_LAYER_GENERATOR_CURVATURE) {
       const MaterialMeshMapSlot *slot = BKE_mesh_maps_slot_find(ma, MA_MESH_MAP_CURVATURE);
       const bool levels_valid = slot != nullptr && BKE_mesh_maps_curvature_levels_valid(*slot);
       hash = topology_hash_mix(hash, levels_valid ? 1 : 0);

@@ -1233,6 +1233,23 @@ enum eMaterialPaintLayerGenerator : int16_t {
    * keep-away-from-the-seam paint needs.
    */
   MA_PAINT_LAYER_GENERATOR_UV_BORDER = 18,
+  /**
+   * Dirt in one row: the baked Ambient Occlusion's occluded side, patched by a thresholded
+   * grunge noise and finished by the levels. The compound the cavity grime needs, its two
+   * sources the AO bake and the procedural noise.
+   */
+  MA_PAINT_LAYER_GENERATOR_DIRT = 19,
+  /**
+   * Edge wear in one row: the baked Curvature's chosen side, broken up by the grunge noise and
+   * weighted toward the occluded edges by the baked Ambient Occlusion. The compound a worn edge
+   * needs, at the full recipe the Substance one carries.
+   */
+  MA_PAINT_LAYER_GENERATOR_EDGE_WEAR = 20,
+  /**
+   * Dust in one row: the baked World Space Normal's facing angle toward a direction, settled by
+   * the grunge noise. The compound dust settling upward or snow on the top faces needs.
+   */
+  MA_PAINT_LAYER_GENERATOR_DUST = 21,
 };
 
 /**

@@ -1873,6 +1873,149 @@ TEST_F(PaintLayersGraphEvalTest, position_object_space_parity)
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR);
 }
 
+TEST_F(PaintLayersGraphEvalTest, dirt_parity_over_the_noise_and_the_levels)
+{
+  MaterialPaintLayer *row = add_generator_layer("Dirt", MA_PAINT_LAYER_GENERATOR_DIRT);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma,
+                                           MA_MESH_MAP_AO,
+                                           add_curvature_atlas(*this->bmain)));
+  const float tolerance = 1e-5f;
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+
+  const struct {
+    const char *what;
+    int param;
+    float value;
+  } vectors[] = {
+      {"noise scale coarse", PAINT_LAYER_GEN_DIRT_NOISE_SCALE, 0.5f},
+      {"noise scale fine", PAINT_LAYER_GEN_DIRT_NOISE_SCALE, 20.0f},
+      {"noise detail flat", PAINT_LAYER_GEN_DIRT_NOISE_DETAIL, 0.0f},
+      {"noise detail rich", PAINT_LAYER_GEN_DIRT_NOISE_DETAIL, 15.0f},
+      {"noise roughness flat", PAINT_LAYER_GEN_DIRT_NOISE_ROUGHNESS, 0.0f},
+      {"noise distortion", PAINT_LAYER_GEN_DIRT_NOISE_DISTORTION, 4.0f},
+      {"threshold open", PAINT_LAYER_GEN_DIRT_THRESHOLD, 0.0f},
+      {"threshold closed", PAINT_LAYER_GEN_DIRT_THRESHOLD, 0.9f},
+      {"soften wide", PAINT_LAYER_GEN_DIRT_SOFTEN, 1.0f},
+      {"soften knife", PAINT_LAYER_GEN_DIRT_SOFTEN, 0.001f},
+      {"brightness full", PAINT_LAYER_GEN_DIRT_BRIGHTNESS, 1.0f},
+      {"contrast hard", PAINT_LAYER_GEN_DIRT_CONTRAST, 4.0f},
+      {"scale half", PAINT_LAYER_GEN_SCALE, 0.5f},
+  };
+  for (const auto &vector : vectors) {
+    SCOPED_TRACE(vector.what);
+    set_param(*row, vector.param, vector.value);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  set_param_int(*row, PAINT_LAYER_GEN_DIRT_INVERT, 1);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param_int(*row, PAINT_LAYER_GEN_DIRT_INVERT, 0);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
+TEST_F(PaintLayersGraphEvalTest, edge_wear_parity_over_the_mode_the_noise_and_the_weight)
+{
+  MaterialPaintLayer *row = add_generator_layer("Edge Wear", MA_PAINT_LAYER_GENERATOR_EDGE_WEAR);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma,
+                                           MA_MESH_MAP_CURVATURE,
+                                           add_curvature_atlas(*this->bmain)));
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma,
+                                           MA_MESH_MAP_AO,
+                                           add_curvature_atlas(*this->bmain)));
+  const float tolerance = 1e-5f;
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+
+  const struct {
+    const char *what;
+    int param;
+    float value;
+  } vectors[] = {
+      {"noise mix off", PAINT_LAYER_GEN_EDGE_WEAR_NOISE_MIX, 0.0f},
+      {"noise mix full", PAINT_LAYER_GEN_EDGE_WEAR_NOISE_MIX, 1.0f},
+      {"noise scale fine", PAINT_LAYER_GEN_EDGE_WEAR_NOISE_SCALE, 20.0f},
+      {"noise distortion", PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DISTORTION, 4.0f},
+      {"threshold closed", PAINT_LAYER_GEN_EDGE_WEAR_THRESHOLD, 0.9f},
+      {"soften zero", PAINT_LAYER_GEN_EDGE_WEAR_SOFTEN, 0.0f},
+      {"ao mix off", PAINT_LAYER_GEN_EDGE_WEAR_AO_MIX, 0.0f},
+      {"ao mix full", PAINT_LAYER_GEN_EDGE_WEAR_AO_MIX, 1.0f},
+      {"brightness low", PAINT_LAYER_GEN_EDGE_WEAR_BRIGHTNESS, -1.0f},
+      {"contrast hard", PAINT_LAYER_GEN_EDGE_WEAR_CONTRAST, 4.0f},
+  };
+  for (const auto &vector : vectors) {
+    SCOPED_TRACE(vector.what);
+    set_param(*row, vector.param, vector.value);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  /* The mode is an Enum the row stores as an int: the typed setter is the one the UI uses. */
+  for (const int mode : {int(PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES),
+                         int(PAINT_LAYER_GEN_CURVATURE_MODE_DUAL),
+                         int(PAINT_LAYER_GEN_CURVATURE_MODE_UNPROCESSED),
+                         int(PAINT_LAYER_GEN_CURVATURE_MODE_EDGES)})
+  {
+    SCOPED_TRACE(testing::Message() << "mode " << mode);
+    set_param_int(*row, PAINT_LAYER_GEN_EDGE_WEAR_MODE, mode);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  set_param_int(*row, PAINT_LAYER_GEN_EDGE_WEAR_INVERT, 1);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param_int(*row, PAINT_LAYER_GEN_EDGE_WEAR_INVERT, 0);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
+TEST_F(PaintLayersGraphEvalTest, dust_parity_over_the_direction_and_the_noise)
+{
+  MaterialPaintLayer *row = add_generator_layer("Dust", MA_PAINT_LAYER_GENERATOR_DUST);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma,
+                                           MA_MESH_MAP_NORMAL_WORLD,
+                                           add_world_normal_atlas(*this->bmain)));
+  const float tolerance = 1e-5f;
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+
+  const struct {
+    const char *what;
+    int param;
+    float value;
+  } vectors[] = {
+      {"align full", PAINT_LAYER_GEN_DUST_ALIGN, 1.0f},
+      {"align narrow", PAINT_LAYER_GEN_DUST_ALIGN, 0.05f},
+      {"align zero", PAINT_LAYER_GEN_DUST_ALIGN, 0.0f},
+      {"direction tilted", PAINT_LAYER_GEN_DUST_DIR_X, 0.4f},
+      {"direction down", PAINT_LAYER_GEN_DUST_DIR_Z, -1.0f},
+      {"noise mix off", PAINT_LAYER_GEN_DUST_NOISE_MIX, 0.0f},
+      {"noise mix full", PAINT_LAYER_GEN_DUST_NOISE_MIX, 1.0f},
+      {"noise scale fine", PAINT_LAYER_GEN_DUST_NOISE_SCALE, 20.0f},
+      {"noise detail rich", PAINT_LAYER_GEN_DUST_NOISE_DETAIL, 15.0f},
+      {"threshold open", PAINT_LAYER_GEN_DUST_THRESHOLD, 0.0f},
+      {"soften knife", PAINT_LAYER_GEN_DUST_SOFTEN, 0.001f},
+      {"soften zero", PAINT_LAYER_GEN_DUST_SOFTEN, 0.0f},
+      {"contrast hard", PAINT_LAYER_GEN_DUST_CONTRAST, 4.0f},
+      {"brightness full", PAINT_LAYER_GEN_DUST_BRIGHTNESS, 1.0f},
+  };
+  for (const auto &vector : vectors) {
+    SCOPED_TRACE(vector.what);
+    set_param(*row, vector.param, vector.value);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  set_param_int(*row, PAINT_LAYER_GEN_DUST_INVERT, 1);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param_int(*row, PAINT_LAYER_GEN_DUST_INVERT, 0);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
+TEST_F(PaintLayersGraphEvalTest, dirt_without_a_bake_lays_nothing)
+{
+  MaterialPaintLayer *row = add_generator_layer("Dirt", MA_PAINT_LAYER_GENERATOR_DIRT);
+  ASSERT_NE(row, nullptr);
+  Vector<PaintMaterialCompositeImageLayer> layers;
+  /* The only row lays nothing without its bake, so the channel has no participating row at all:
+   * the describe answers false with no layer, the contract the mesh-map rows share. */
+  EXPECT_FALSE(BKE_paint_layers_composite_image_layers(*this->ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR,
+                                                       layers));
+  EXPECT_TRUE(layers.is_empty());
+}
+
 /** \} */
 
 /** A 4x4 Non-Color byte atlas of one constant colour, the atlas a known-value read wants. */
@@ -2150,6 +2293,9 @@ TEST(generator_registry, matches_the_kind_schemas_and_the_rna_enum)
       {MA_PAINT_LAYER_GENERATOR_POSITION, "POSITION", "Position"},
       {MA_PAINT_LAYER_GENERATOR_THICKNESS, "THICKNESS", "Thickness"},
       {MA_PAINT_LAYER_GENERATOR_UV_BORDER, "UV_BORDER", "UV Border"},
+      {MA_PAINT_LAYER_GENERATOR_DIRT, "DIRT", "Dirt"},
+      {MA_PAINT_LAYER_GENERATOR_EDGE_WEAR, "EDGE_WEAR", "Edge Wear"},
+      {MA_PAINT_LAYER_GENERATOR_DUST, "DUST", "Dust"},
   };
 
   const Span<const PaintLayerGeneratorInfo> generators = BKE_paint_layers_generator_all();

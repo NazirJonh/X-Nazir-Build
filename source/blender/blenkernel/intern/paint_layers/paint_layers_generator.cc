@@ -69,6 +69,11 @@ static constexpr MeshMapGeneratorSpec mesh_map_generator_specs[] = {
     {MA_PAINT_LAYER_GENERATOR_THICKNESS, MA_MESH_MAP_THICKNESS, -1, false},
     /* The UV Border reads its own CPU-baked scalar distance atlas. */
     {MA_PAINT_LAYER_GENERATOR_UV_BORDER, MA_MESH_MAP_UV_BORDER, -1, false},
+    {MA_PAINT_LAYER_GENERATOR_DIRT, MA_MESH_MAP_AO, -1, false},
+    /* The Edge Wear weights its edges by the Ambient Occlusion, baked beside the Curvature its
+     * own factor reads. */
+    {MA_PAINT_LAYER_GENERATOR_EDGE_WEAR, MA_MESH_MAP_CURVATURE, MA_MESH_MAP_AO, false},
+    {MA_PAINT_LAYER_GENERATOR_DUST, MA_MESH_MAP_NORMAL_WORLD, -1, true},
 };
 
 /* The table is keyed on the subtype: two rows of one kind would silently answer the find for

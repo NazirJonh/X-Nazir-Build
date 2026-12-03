@@ -170,6 +170,25 @@ struct GeneratorFactor {
   NodeOutput color;
 };
 
+/**
+ * The atlas read a compound generator's factor starts from, the explicit outputs the readers
+ * take instead of scanning the made nodes for a Vector answer or the first image: the primary
+ * atlas' red, the placed vector its noise reads, the primary image node itself (for a vector
+ * read), and the secondary atlas' red when the kind weights by one. An empty #value is no bake of
+ * the primary map.
+ */
+struct CompoundAtlasRead {
+  /** The primary atlas' red at the placed UV. */
+  NodeOutput value;
+  /** The placed coordinate the pattern's noise reads. */
+  NodeOutput placed_vector;
+  /** The primary atlas' image node, for a vector read (the Dust's decoded RGB). */
+  bNode *primary_map = nullptr;
+  /** The secondary atlas' red; empty when the kind weights by none. */
+  NodeOutput secondary;
+  bool secondary_valid = false;
+};
+
 /* -------------------------------------------------------------------- */
 /** \name Math and Mix nodes
  *
@@ -524,6 +543,58 @@ class PaintLayersTreeBuilder {
                                              int mode);
 
   /**
+   * The side the \a mode asks for out of the baked curvature's red, before the levels: the nodes
+   * #paint_layer_generator_curvature_side spells, the exact arithmetic the Curvature schema's mode
+   * comment lays out. Empty when a node cannot be made. Defined in the generator build translation
+   * unit.
+   */
+  NodeOutput generator_curvature_side_ensure(bNodeTree &tree,
+                                             Vector<bNode *> &r_nodes,
+                                             NodeOutput red,
+                                             int mode);
+
+  /**
+   * The compound generators' grunge noise: an FBM noise node in the stack's UV over \a
+   * placed_vector, normalized, its four parameters the row group's inputs at \a scale_i,
+   * \a detail_i, \a roughness_i and \a distortion_i in the kind's schema. The node's Fac.
+   * Defined in the generator build translation unit.
+   */
+  NodeOutput generator_compound_noise_ensure(bNodeTree &tree,
+                                             LayerGroup &group,
+                                             const MaterialPaintLayer &layer,
+                                             NodeOutput placed_vector,
+                                             int scale_i,
+                                             int detail_i,
+                                             int roughness_i,
+                                             int distortion_i,
+                                             Vector<bNode *> &r_nodes);
+
+  /**
+   * The grunge window the compound generators share, in the Math nodes the fixture evaluates:
+   * the noise walked through the smoothstep from the threshold to the threshold past its soften.
+   * Defined in the generator build translation unit.
+   */
+  NodeOutput generator_grunge_window_ensure(bNodeTree &tree,
+                                            LayerGroup &group,
+                                            const MaterialPaintLayer &layer,
+                                            NodeOutput noise_fac,
+                                            int threshold_i,
+                                            int soften_i,
+                                            Vector<bNode *> &r_nodes);
+
+  /**
+   * The float mix between the constant one and \a broken by the row group's input at \a mix_i:
+   * the lerp that walks a plain mask to the patchy one. Defined in the generator build
+   * translation unit.
+   */
+  NodeOutput generator_mix_with_one_ensure(bNodeTree &tree,
+                                           LayerGroup &group,
+                                           const MaterialPaintLayer &layer,
+                                           NodeOutput broken,
+                                           int mix_i,
+                                           Vector<bNode *> &r_nodes);
+
+  /**
    * The bake the kind's atlas type names, placed into an Extend Image Texture at the row's
    * coordinate: the read every mesh-map factor starts from, the plain and the Curvature's and the
    * compounds' alike. \a r_map receives the image node (for a vector read) and \a r_placed the
@@ -571,6 +642,48 @@ class PaintLayersTreeBuilder {
                                            int dir_z_i,
                                            int align_i,
                                            Vector<bNode *> &r_nodes_made);
+
+  /**
+   * The compound generators' atlas read, the explicit outputs the readers take instead of
+   * scanning the made nodes: the primary atlas' red, the placed vector its noise reads, the
+   * primary image node itself (for a vector read), and the secondary atlas' red when the kind
+   * weights by one. An empty #value is no bake of the primary map, which is the lay-nothing the
+   * CPU's describe answers. Defined in the generator build translation unit.
+   */
+  CompoundAtlasRead generator_compound_atlas_ensure(bNodeTree &tree,
+                                                    LayerGroup &group,
+                                                    const MaterialPaintLayer &layer,
+                                                    Vector<bNode *> &nodes_made);
+
+  /**
+   * The Dirt's answer: the baked Ambient Occlusion's occluded side patched by the grunge window
+   * of the pattern's own noise, through the shared levels. Built once and shared by every
+   * channel of the row; empty when no AO bake is laid. Defined in the generator build
+   * translation unit.
+   */
+  GeneratorFactor generator_dirt_factor_ensure(bNodeTree &tree,
+                                               LayerGroup &group,
+                                               const MaterialPaintLayer &layer);
+
+  /**
+   * The Edge Wear's answer: the baked Curvature's chosen side broken up by the grunge and
+   * weighted toward the occluded edges by the secondary Ambient Occlusion, through the shared
+   * levels. Built once and shared by every channel of the row; empty when no curvature bake is
+   * laid. Defined in the generator build translation unit.
+   */
+  GeneratorFactor generator_edge_wear_factor_ensure(bNodeTree &tree,
+                                                    LayerGroup &group,
+                                                    const MaterialPaintLayer &layer);
+
+  /**
+   * The Dust's answer: the baked world normals' facing angle toward the row's direction, fallen
+   * off by the alignment and settled by the grunge, through the shared levels. Built once and
+   * shared by every channel of the row; empty when no world-normal bake is laid. Defined in the
+   * generator build translation unit.
+   */
+  GeneratorFactor generator_dust_factor_ensure(bNodeTree &tree,
+                                               LayerGroup &group,
+                                               const MaterialPaintLayer &layer);
 
   /**
    * The value the atlas read gives a plain factor: the red of the atlas, which is the whole value

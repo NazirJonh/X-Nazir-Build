@@ -774,6 +774,77 @@ enum PaintLayerGeneratorPositionParam : int {
 static_assert(PAINT_LAYER_GEN_POSITION_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
 
 /**
+ * The positions of the Dirt generator's parameters in its schema; the ramp is last. The noise is
+ * the pattern's own grunge, its scale a parameter of its own -- the placement's scale reads the
+ * atlas, not the noise's frequency.
+ */
+enum PaintLayerGeneratorDirtParam : int {
+  PAINT_LAYER_GEN_DIRT_NOISE_SCALE = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  PAINT_LAYER_GEN_DIRT_NOISE_DETAIL,
+  PAINT_LAYER_GEN_DIRT_NOISE_ROUGHNESS,
+  PAINT_LAYER_GEN_DIRT_NOISE_DISTORTION,
+  /** Where the grunge's patches start along the noise. */
+  PAINT_LAYER_GEN_DIRT_THRESHOLD,
+  /** How far past the threshold the patch fades. */
+  PAINT_LAYER_GEN_DIRT_SOFTEN,
+  PAINT_LAYER_GEN_DIRT_CONTRAST,
+  PAINT_LAYER_GEN_DIRT_BRIGHTNESS,
+  /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
+  PAINT_LAYER_GEN_DIRT_INVERT,
+  PAINT_LAYER_GEN_DIRT_RAMP,
+  PAINT_LAYER_GEN_DIRT_PARAM_NUM,
+};
+static_assert(PAINT_LAYER_GEN_DIRT_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
+
+/** The positions of the Edge Wear generator's parameters in its schema; the ramp is last. */
+enum PaintLayerGeneratorEdgeWearParam : int {
+  /** Which side of the baked curvature the wear reads, a #PaintLayerGeneratorCurvatureMode code. */
+  PAINT_LAYER_GEN_EDGE_WEAR_MODE = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_SCALE,
+  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DETAIL,
+  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_ROUGHNESS,
+  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_DISTORTION,
+  /** How strongly the grunge breaks the edge up: zero is a plain edge mask. */
+  PAINT_LAYER_GEN_EDGE_WEAR_NOISE_MIX,
+  PAINT_LAYER_GEN_EDGE_WEAR_THRESHOLD,
+  PAINT_LAYER_GEN_EDGE_WEAR_SOFTEN,
+  /** How strongly the occluded edges weigh: zero ignores the baked Ambient Occlusion. */
+  PAINT_LAYER_GEN_EDGE_WEAR_AO_MIX,
+  PAINT_LAYER_GEN_EDGE_WEAR_CONTRAST,
+  PAINT_LAYER_GEN_EDGE_WEAR_BRIGHTNESS,
+  /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
+  PAINT_LAYER_GEN_EDGE_WEAR_INVERT,
+  PAINT_LAYER_GEN_EDGE_WEAR_RAMP,
+  PAINT_LAYER_GEN_EDGE_WEAR_PARAM_NUM,
+};
+static_assert(PAINT_LAYER_GEN_EDGE_WEAR_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
+
+/** The positions of the Dust generator's parameters in its schema; the ramp is last. */
+enum PaintLayerGeneratorDustParam : int {
+  /** The direction the baked world normals face toward, its three components. */
+  PAINT_LAYER_GEN_DUST_DIR_X = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  PAINT_LAYER_GEN_DUST_DIR_Y,
+  PAINT_LAYER_GEN_DUST_DIR_Z,
+  /** How wide the facing's falloff is, the Facing generator's own alignment. */
+  PAINT_LAYER_GEN_DUST_ALIGN,
+  PAINT_LAYER_GEN_DUST_NOISE_SCALE,
+  PAINT_LAYER_GEN_DUST_NOISE_DETAIL,
+  PAINT_LAYER_GEN_DUST_NOISE_ROUGHNESS,
+  PAINT_LAYER_GEN_DUST_NOISE_DISTORTION,
+  /** How strongly the grunge breaks the settling up: zero is a plain facing mask. */
+  PAINT_LAYER_GEN_DUST_NOISE_MIX,
+  PAINT_LAYER_GEN_DUST_THRESHOLD,
+  PAINT_LAYER_GEN_DUST_SOFTEN,
+  PAINT_LAYER_GEN_DUST_CONTRAST,
+  PAINT_LAYER_GEN_DUST_BRIGHTNESS,
+  /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
+  PAINT_LAYER_GEN_DUST_INVERT,
+  PAINT_LAYER_GEN_DUST_RAMP,
+  PAINT_LAYER_GEN_DUST_PARAM_NUM,
+};
+static_assert(PAINT_LAYER_GEN_DUST_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
+
+/**
  * The levels tail every mesh-map and position generator shares: the pattern's value pushed into
  * a state by the balance, reshaped around the half by the contrast, then read through the
  * inversion. The one formula the CPU composite and the tests read; the generated graph builds
@@ -836,6 +907,107 @@ inline float paint_layer_generator_position_apply(const float coordinate_compone
                            0.0f :
                            std::clamp((coordinate_component - start) / span, 0.0f, 1.0f);
   return paint_layer_generator_levels_apply(walked, brightness, contrast, invert);
+}
+
+/**
+ * The side of the baked curvature the \a mode asks for, before the levels tail: the one formula
+ * the Curvature and the Edge Wear generators both read, and the graph builds node by node (the
+ * #PAINT_LAYER_GEN_CURVATURE_MODE schema comment spells them). A curvature of the half -- what a
+ * flat texel bakes -- is the neutral grey of every side.
+ */
+inline float paint_layer_generator_curvature_side(const float curvature, const int mode)
+{
+  switch (mode) {
+    case PAINT_LAYER_GEN_CURVATURE_MODE_EDGES:
+      return std::max((curvature - 0.5f) * 2.0f, 0.0f);
+    case PAINT_LAYER_GEN_CURVATURE_MODE_CAVITIES:
+      return std::max((0.5f - curvature) * 2.0f, 0.0f);
+    case PAINT_LAYER_GEN_CURVATURE_MODE_DUAL:
+      return std::abs(curvature - 0.5f) * 2.0f;
+    default:
+      /* Unprocessed: the baked value itself, no side taken. */
+      return curvature;
+  }
+}
+
+/**
+ * The grunge window the three compound generators share: the noise walked through a smoothstep
+ * from \a threshold to \a threshold + \a soften, the patches a dirt or a wear reads. The same
+ * smoothstep the Histogram Scan spells, over the noise instead of a channel.
+ */
+inline float paint_layer_generator_grunge_window(const float noise,
+                                                 const float threshold,
+                                                 const float soften)
+{
+  const float span = std::max(soften, 1e-4f);
+  const float t = std::clamp((noise - threshold) / span, 0.0f, 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
+
+/**
+ * One texel of the Dirt generator: the occluded side of the baked Ambient Occlusion -- what a
+ * cavity is, where grime settles -- patched by the grunge window of the row's noise, then the
+ * levels tail. The noise and the atlas read the same placed coordinate, so the patches sit where
+ * the mesh sits.
+ */
+inline float paint_layer_generator_dirt_apply(const float occlusion,
+                                              const float noise,
+                                              const float threshold,
+                                              const float soften,
+                                              const float brightness,
+                                              const float contrast,
+                                              const bool invert)
+{
+  const float cavity = 1.0f - occlusion;
+  const float grunge = paint_layer_generator_grunge_window(noise, threshold, soften);
+  return paint_layer_generator_levels_apply(cavity * grunge, brightness, contrast, invert);
+}
+
+/**
+ * One texel of the Edge Wear generator: the curvature's chosen side broken up by the grunge --
+ * the noise mix walks a plain edge mask to the patchy one -- weighted toward the occluded edges
+ * by the baked Ambient Occlusion, then the levels tail. The AO weight reads the multiplier
+ * \c lerp(1, 1 - occlusion, ao_mix), so a zero keeps the curvature alone and a missing AO bake
+ * reads as no weight at all.
+ */
+inline float paint_layer_generator_edge_wear_apply(const float curvature,
+                                                   const int mode,
+                                                   const float occlusion,
+                                                   const float noise,
+                                                   const float noise_mix,
+                                                   const float threshold,
+                                                   const float soften,
+                                                   const float ao_mix,
+                                                   const float brightness,
+                                                   const float contrast,
+                                                   const bool invert)
+{
+  const float edge = paint_layer_generator_curvature_side(curvature, mode);
+  const float grunge = paint_layer_generator_grunge_window(noise, threshold, soften);
+  const float broken = edge * ((1.0f - noise_mix) + noise_mix * grunge);
+  const float weighted = broken * ((1.0f - ao_mix) + ao_mix * (1.0f - occlusion));
+  return paint_layer_generator_levels_apply(weighted, brightness, contrast, invert);
+}
+
+/**
+ * One texel of the Dust generator: the facing's falloff toward the row's direction, settled by
+ * the grunge -- the noise mix walks a plain facing mask to the patchy one -- then the levels
+ * tail. Where the Facing is the mask, the Dust is what settles on it unevenly.
+ */
+inline float paint_layer_generator_dust_apply(const float facing_dot,
+                                              const float align,
+                                              const float noise,
+                                              const float noise_mix,
+                                              const float threshold,
+                                              const float soften,
+                                              const float brightness,
+                                              const float contrast,
+                                              const bool invert)
+{
+  const float settled = paint_layer_generator_facing_falloff(facing_dot, align) *
+                        ((1.0f - noise_mix) + noise_mix *
+                            paint_layer_generator_grunge_window(noise, threshold, soften));
+  return paint_layer_generator_levels_apply(settled, brightness, contrast, invert);
 }
 
 /**

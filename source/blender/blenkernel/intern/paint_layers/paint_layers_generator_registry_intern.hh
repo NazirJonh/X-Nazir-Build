@@ -87,6 +87,17 @@ float paint_layer_generator_thickness_cpu_factor(const PaintMaterialCompositeGra
  */
 float paint_layer_generator_uv_border_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                                  const float3 &coordinate);
+/**
+ * The compound generators' CPU factors: the baked atlas read through the kind's own stage -- the
+ * Dirt's occluded side patched by the grunge, the Edge Wear's curvature side broken and weighted,
+ * the Dust's facing settled -- each against the FBM noise the graph's own node evaluates.
+ */
+float paint_layer_generator_dirt_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                            const float3 &coordinate);
+float paint_layer_generator_edge_wear_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                 const float3 &coordinate);
+float paint_layer_generator_dust_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                            const float3 &coordinate);
 
 /**
  * The registry's #PaintLayerGeneratorInfo::own_color for the Voronoi: the cell colour the pattern
@@ -202,6 +213,13 @@ KindEmitResult paint_layer_generator_thickness_gpu_emit(PaintLayersTreeBuilder &
  */
 KindEmitResult paint_layer_generator_uv_border_gpu_emit(PaintLayersTreeBuilder &builder,
                                                         const RowEmitContext &ctx);
+
+KindEmitResult paint_layer_generator_dirt_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                   const RowEmitContext &ctx);
+KindEmitResult paint_layer_generator_edge_wear_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                        const RowEmitContext &ctx);
+KindEmitResult paint_layer_generator_dust_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                   const RowEmitContext &ctx);
 
 }  // namespace bke::paint_layers
 }  // namespace blender

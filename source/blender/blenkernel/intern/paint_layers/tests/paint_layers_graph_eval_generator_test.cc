@@ -1730,6 +1730,15 @@ TEST_F(PaintLayersGraphEvalTest, object_random_parity_over_the_levels)
                          MA_MESH_MAP_ID_OBJECT);
 }
 
+TEST_F(PaintLayersGraphEvalTest, thickness_parity_over_the_levels)
+{
+  expect_mesh_map_parity(*this,
+                         "Thickness",
+                         MA_PAINT_LAYER_GENERATOR_THICKNESS,
+                         add_curvature_atlas(*this->bmain),
+                         MA_MESH_MAP_THICKNESS);
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -2130,6 +2139,7 @@ TEST(generator_registry, matches_the_kind_schemas_and_the_rna_enum)
       {MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM, "OBJECT_RANDOM", "Object Random"},
       {MA_PAINT_LAYER_GENERATOR_FACING, "FACING", "Facing"},
       {MA_PAINT_LAYER_GENERATOR_POSITION, "POSITION", "Position"},
+      {MA_PAINT_LAYER_GENERATOR_THICKNESS, "THICKNESS", "Thickness"},
   };
 
   const Span<const PaintLayerGeneratorInfo> generators = BKE_paint_layers_generator_all();

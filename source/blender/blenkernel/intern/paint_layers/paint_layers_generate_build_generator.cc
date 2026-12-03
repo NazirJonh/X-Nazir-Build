@@ -2158,6 +2158,12 @@ KindEmitResult paint_layer_generator_position_gpu_emit(PaintLayersTreeBuilder &b
   return builder.generator_ramp_emit(ctx, pattern);
 }
 
+KindEmitResult paint_layer_generator_thickness_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                        const RowEmitContext &ctx)
+{
+  return generator_mesh_map_gpu_emit(builder, ctx);
+}
+
 /** \} */
 
 }  // namespace bke::paint_layers

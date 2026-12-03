@@ -65,6 +65,8 @@ static constexpr MeshMapGeneratorSpec mesh_map_generator_specs[] = {
      * world normals decode to the vector the Facing dots. Both atlases carry three channels. */
     {MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM, MA_MESH_MAP_ID_OBJECT, -1, true},
     {MA_PAINT_LAYER_GENERATOR_FACING, MA_MESH_MAP_NORMAL_WORLD, -1, true},
+    /* The Thickness reads its own CPU-baked scalar atlas. */
+    {MA_PAINT_LAYER_GENERATOR_THICKNESS, MA_MESH_MAP_THICKNESS, -1, false},
 };
 
 /* The table is keyed on the subtype: two rows of one kind would silently answer the find for

@@ -444,9 +444,10 @@ static const PaintLayerKindParam curvature_generator_params[] = {
 static_assert(std::size(curvature_generator_params) == PAINT_LAYER_GEN_CURVATURE_PARAM_NUM);
 static_assert(PAINT_LAYER_GEN_CURVATURE_RAMP == int(std::size(curvature_generator_params)) - 1);
 
-/* The plain mesh-map generators -- the Ambient Occlusion and the Edge share one schema: the baked
- * atlas' value through the levels, the ramp last. The invert is the graph's shape, a subtract that
- * is only built for it; the two levels ride the row group's inputs, an edit is a value edit. */
+/* The plain mesh-map generators -- the Ambient Occlusion, the Edge and the Thickness share one
+ * schema: the baked atlas' value through the levels, the ramp last. The invert is the graph's
+ * shape, a subtract that is only built for it; the two levels ride the row group's inputs, an edit
+ * is a value edit. */
 static const PaintLayerKindParam mesh_map_generator_params[] = {
     GENERATOR_ATLAS_PLACEMENT_PARAMS()
     {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
@@ -718,8 +719,9 @@ static const GeneratorSocketParam curvature_generator_sockets[] = {
     {PAINT_LAYER_GEN_CURVATURE_MICRO_SCALE, "Micro Scale"},
 };
 
-/* The plain mesh-map generators share the Curvature's shape: no pattern node, the emission's own
- * arithmetic, and the two levels as the row group's value inputs. */
+/* The plain mesh-map generators -- the Ambient Occlusion, the Edge, the Object Random and the
+ * Thickness -- share the Curvature's shape: no pattern node, the emission's own arithmetic, and
+ * the two levels as the row group's value inputs. */
 #define GENERATOR_MESH_MAP_SOCKETS()                                       \
   {PAINT_LAYER_GEN_MESH_MAP_CONTRAST, "Contrast"},                        \
       {PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS, "Brightness"}
@@ -728,6 +730,8 @@ static const GeneratorSocketParam ambient_occlusion_generator_sockets[] = {
     GENERATOR_MESH_MAP_SOCKETS()};
 static const GeneratorSocketParam edge_generator_sockets[] = {GENERATOR_MESH_MAP_SOCKETS()};
 static const GeneratorSocketParam object_random_generator_sockets[] = {
+    GENERATOR_MESH_MAP_SOCKETS()};
+static const GeneratorSocketParam thickness_generator_sockets[] = {
     GENERATOR_MESH_MAP_SOCKETS()};
 #undef GENERATOR_MESH_MAP_SOCKETS
 
@@ -819,6 +823,10 @@ static void generator_socket_tables(const int kind,
        * which component the build separates and stays out of the table. */
       r_sockets = Span<const GeneratorSocketParam>(
           position_generator_sockets, std::size(position_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_THICKNESS:
+      r_sockets = Span<const GeneratorSocketParam>(
+          thickness_generator_sockets, std::size(thickness_generator_sockets));
       return;
     default:
       return;
@@ -1005,6 +1013,17 @@ static const PaintLayerKindInfo generator_kinds[] = {
      paint_layer_all_roles,
      position_generator_params,
      int(std::size(position_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    /* The Thickness: the plain mesh-map shape again over the CPU-baked atlas its kind names --
+     * the inward ray's distance through the mesh. */
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_THICKNESS,
+     "Thickness",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     mesh_map_generator_params,
+     int(std::size(mesh_map_generator_params)),
      PAINT_LAYER_KIND_GENERATES,
      false},
 };

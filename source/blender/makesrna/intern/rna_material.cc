@@ -463,6 +463,11 @@ static const EnumPropertyItem rna_enum_material_paint_layer_generator_items[] = 
      0,
      "Position",
      "A gradient along an axis of the mesh's position, between two ends -- live, no bake"},
+    {MA_PAINT_LAYER_GENERATOR_THICKNESS,
+     "THICKNESS",
+     0,
+     "Thickness",
+     "The baked mesh thickness: a chip on thin walls or a subsurface-like shading"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 

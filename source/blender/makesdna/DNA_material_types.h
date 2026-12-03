@@ -1219,6 +1219,12 @@ enum eMaterialPaintLayerGenerator : int16_t {
    * staining upward needs, live -- no bake asks for it.
    */
   MA_PAINT_LAYER_GENERATOR_POSITION = 16,
+  /**
+   * Mesh thickness as the pattern: the baked Thickness mesh-map atlas (#MA_MESH_MAP_THICKNESS,
+   * the inward ray's distance) read at the placed UV, through a balance and a contrast. The mask
+   * a chip on thin walls or a subsurface-like shading needs.
+   */
+  MA_PAINT_LAYER_GENERATOR_THICKNESS = 17,
 };
 
 /**

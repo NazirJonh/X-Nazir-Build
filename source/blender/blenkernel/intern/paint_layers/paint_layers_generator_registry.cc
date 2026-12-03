@@ -227,6 +227,16 @@ static constexpr PaintLayerGeneratorInfo generators[] = {
      .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
      .cpu_factor = &paint_layer_generator_position_cpu_factor,
      .gpu_emit = &bke::paint_layers::paint_layer_generator_position_gpu_emit},
+    /* The Thickness: the baked interior distance read at the placed UV, the plain mesh-map shape
+     * again. A bake is what makes it lay. */
+    {.subtype = MA_PAINT_LAYER_GENERATOR_THICKNESS,
+     .name = "Thickness",
+     .identifier = "THICKNESS",
+     .menu_name = N_("Thickness Layer"),
+     .description = N_("The baked mesh thickness: a chip on thin walls or a subsurface-like shading"),
+     .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
+     .cpu_factor = &paint_layer_generator_thickness_cpu_factor,
+     .gpu_emit = &bke::paint_layers::paint_layer_generator_thickness_gpu_emit},
 };
 
 const PaintLayerGeneratorInfo *BKE_paint_layers_generator_find(const int16_t subtype)

@@ -74,6 +74,12 @@ float paint_layer_generator_facing_cpu_factor(const PaintMaterialCompositeGradie
  */
 float paint_layer_generator_position_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                                 const float3 &coordinate);
+/**
+ * The Thickness' CPU factor: the plain mesh-map read -- the baked atlas' R at the placed UV
+ * through the shared levels tail. Defined beside the other plain mesh-map factors.
+ */
+float paint_layer_generator_thickness_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                 const float3 &coordinate);
 
 /**
  * The registry's #PaintLayerGeneratorInfo::own_color for the Voronoi: the cell colour the pattern
@@ -175,6 +181,13 @@ KindEmitResult paint_layer_generator_facing_gpu_emit(PaintLayersTreeBuilder &bui
  */
 KindEmitResult paint_layer_generator_position_gpu_emit(PaintLayersTreeBuilder &builder,
                                                        const RowEmitContext &ctx);
+
+/**
+ * The GPU emission of the Thickness generator: the same plain mesh-map shape as the Ambient
+ * Occlusion and the Edge, over the baked Thickness atlas.
+ */
+KindEmitResult paint_layer_generator_thickness_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                        const RowEmitContext &ctx);
 
 }  // namespace bke::paint_layers
 }  // namespace blender

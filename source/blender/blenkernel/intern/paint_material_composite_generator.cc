@@ -534,6 +534,12 @@ float paint_layer_generator_object_random_cpu_factor(const PaintMaterialComposit
   return generator_mesh_map_factor(gradient, coordinate, true);
 }
 
+float paint_layer_generator_thickness_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                 const float3 &coordinate)
+{
+  return generator_mesh_map_factor(gradient, coordinate, false);
+}
+
 float paint_layer_generator_facing_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                               const float3 &coordinate)
 {

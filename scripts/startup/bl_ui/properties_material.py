@@ -784,6 +784,60 @@ def draw_generator_mesh_map_slots(layout, layer):
             col.label(text="A mesh map must be a data image", icon='BLANK1')
 
 
+# The two columns of the generator picker: the patterns the user places, and the masks the mesh
+# bakes or its own coordinates answer. Kept as identifiers, not names, so the labels follow the
+# RNA enum's translated item names and a renamed item can never crash the draw.
+_generator_generate_pattern_kinds = (
+    "GRADIENT",
+    "NOISE",
+    "VORONOI",
+    "CHECKER",
+    "BRICK",
+    "WAVE",
+    "SCRATCHES",
+    "WEAVE",
+    "GRUNGE",
+    "NODE_GROUP",
+    "MAGIC",
+)
+
+_generator_mask_kinds = (
+    "CURVATURE",
+    "AMBIENT_OCCLUSION",
+    "EDGE",
+    "OBJECT_RANDOM",
+    "FACING",
+    "POSITION",
+    "THICKNESS",
+    "UV_BORDER",
+    "DIRT",
+    "EDGE_WEAR",
+    "DUST",
+)
+
+
+def draw_material_generator_kind_picker(layout, layer):
+    """The generator choice as two labelled columns, the way the asset shelf groups its items.
+
+    Each button is a plain enum assignment through ``prop_enum``: no operator and no context
+    pointer, so the draw cannot fail on a row the caller already resolved. Items are looked up by
+    identifier in the property's own enum, so an identifier this build does not offer is skipped
+    instead of drawn against a stale label.
+    """
+    names = {item.identifier: item.name for item in layer.bl_rna.properties["generator"].enum_items}
+    split = layout.split(factor=0.5)
+    for column, label, identifiers in (
+        (split.column(), "Generate Patterns", _generator_generate_pattern_kinds),
+        (split.column(), "Generator Mask", _generator_mask_kinds),
+    ):
+        column.label(text=label)
+        for identifier in identifiers:
+            name = names.get(identifier)
+            if name is None:
+                continue
+            column.prop_enum(layer, "generator", identifier, text=name)
+
+
 def draw_material_generator_layer(layout, context, owner, layer, draw_channels=True,
                                   draw_channel_buttons=True):
     """The Pattern panel of a generator row: its kind, the placement and the pattern's parameters.
@@ -796,7 +850,10 @@ def draw_material_generator_layer(layout, context, owner, layer, draw_channels=T
     draw_channels=False and the ramp gets a subpanel of its own, as the Gradient's does.
     """
     # The kind selector comes first: everything below draws from the schema of the kind it shows.
-    layout.prop(layer, "generator", text="Pattern")
+    header, panel = layout.panel("material_generator_kind", default_closed=False)
+    header.label(text="Pattern Type")
+    if panel:
+        draw_material_generator_kind_picker(panel, layer)
     # A node-group pattern is the row's own definition tree: the slot names it, and the slot's
     # button opens it, the way a node-group filter's tree is edited.
     if layer.generator == 'NODE_GROUP':
@@ -806,11 +863,12 @@ def draw_material_generator_layer(layout, context, owner, layer, draw_channels=T
     # the row lays nothing until the primary one stands.
     draw_generator_mesh_map_slots(layout, layer)
 
-    layout.separator()
-    header, panel = layout.panel("material_generator_placement", default_closed=False)
-    header.label(text="Placement")
-    if panel:
-        draw_material_generator_placement(panel, layer)
+    if layer.generator_has_placement:
+        layout.separator()
+        header, panel = layout.panel("material_generator_placement", default_closed=False)
+        header.label(text="Placement")
+        if panel:
+            draw_material_generator_placement(panel, layer)
 
     layout.separator()
     header, panel = layout.panel("material_generator_pattern", default_closed=False)

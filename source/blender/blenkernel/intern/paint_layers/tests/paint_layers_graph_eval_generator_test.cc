@@ -2561,4 +2561,60 @@ TEST_F(PaintLayersGraphEvalTest, generator_kind_is_refused_on_the_mask_base)
 
 /** \} */
 
+/* -------------------------------------------------------------------- */
+/** \name The placement flag
+ *
+ * The UI hides the Placement section for the generators that read the mesh directly -- a baked
+ * atlas at the mesh's UV or a coordinate of the surface. The bit is presentation only, but it is
+ * held to exactly the eight kinds here so a renamed or added entry cannot silently move the panel.
+ * \{ */
+
+TEST(PaintLayersGeneratorRegistry, no_placement_marks_exactly_the_eight_mesh_generators)
+{
+  const char *const no_placement[] = {
+      "CURVATURE",
+      "AMBIENT_OCCLUSION",
+      "EDGE",
+      "OBJECT_RANDOM",
+      "FACING",
+      "POSITION",
+      "THICKNESS",
+      "UV_BORDER",
+  };
+  const char *const with_placement[] = {"NOISE", "MAGIC", "DIRT", "EDGE_WEAR", "DUST"};
+
+  for (const char *identifier : no_placement) {
+    bool found = false;
+    for (const PaintLayerGeneratorInfo &info : BKE_paint_layers_generator_all()) {
+      if (STREQ(info.identifier, identifier)) {
+        found = true;
+        EXPECT_NE(info.flags & PAINT_LAYER_GENERATOR_NO_PLACEMENT, 0) << identifier;
+      }
+    }
+    EXPECT_TRUE(found) << "the registry has no generator " << identifier;
+  }
+  for (const char *identifier : with_placement) {
+    bool found = false;
+    for (const PaintLayerGeneratorInfo &info : BKE_paint_layers_generator_all()) {
+      if (STREQ(info.identifier, identifier)) {
+        found = true;
+        EXPECT_EQ(info.flags & PAINT_LAYER_GENERATOR_NO_PLACEMENT, 0) << identifier;
+      }
+    }
+    EXPECT_TRUE(found) << "the registry has no generator " << identifier;
+  }
+
+  /* Exactly the eight: a new generator must say which side of the flag it lands on, and the two
+   * near neighbours that keep placement are held above. */
+  int flagged = 0;
+  for (const PaintLayerGeneratorInfo &info : BKE_paint_layers_generator_all()) {
+    if (info.flags & PAINT_LAYER_GENERATOR_NO_PLACEMENT) {
+      flagged++;
+    }
+  }
+  EXPECT_EQ(flagged, 8);
+}
+
+/** \} */
+
 }  // namespace blender::bke::tests

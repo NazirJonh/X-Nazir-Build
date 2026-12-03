@@ -82,6 +82,13 @@ enum PaintLayerGeneratorFlag : uint16_t {
    * the composite reads the bit before it calls the function.
    */
   PAINT_LAYER_GENERATOR_OWN_COLOR = 1 << 2,
+  /**
+   * The generator reads the mesh directly -- a baked atlas at the mesh's UV or a coordinate of the
+   * surface -- rather than a pattern the user places with the schema's scale, rotation and offset.
+   * The UI hides the Placement section for such a row; the schema still carries the placement
+   * prefix, so the bit is a presentation choice and changes no evaluation.
+   */
+  PAINT_LAYER_GENERATOR_NO_PLACEMENT = 1 << 3,
 };
 
 /**

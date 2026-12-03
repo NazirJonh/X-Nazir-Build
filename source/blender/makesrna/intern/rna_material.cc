@@ -872,6 +872,7 @@ static const EnumPropertyItem rna_material_paint_layer_canvas_size_all_items[] =
 #  include "BKE_paint_layers.hh"
 #  include "BKE_paint_layers_asset.hh"
 #  include "BKE_paint_layers_generator.hh"
+#  include "BKE_paint_layers_generator_registry.hh"
 #  include "BKE_paint_layers_gradient.hh"
 #  include "BKE_paint_layers_composite.hh"
 #  include "BKE_paint_layers_edit.hh"
@@ -5974,6 +5975,18 @@ static bool rna_MaterialPaintLayer_generator_supported_get(PointerRNA *ptr)
   return layer != nullptr && layer->source == MA_PAINT_LAYER_SOURCE_GENERATOR;
 }
 
+static bool rna_MaterialPaintLayer_generator_has_placement_get(PointerRNA *ptr)
+{
+  const MaterialPaintLayer *layer = static_cast<const MaterialPaintLayer *>(ptr->data);
+  if (layer == nullptr) {
+    return true;
+  }
+  const PaintLayerGeneratorInfo *info = BKE_paint_layers_generator_of(*layer);
+  /* A row the registry does not know keeps the panel: the schema still lays its placement prefix,
+   * and hiding it would strand parameters the user may still edit. */
+  return info == nullptr || (info->flags & PAINT_LAYER_GENERATOR_NO_PLACEMENT) == 0;
+}
+
 /* The baked atlas slots a mesh-map generator reads: named by the spec table through BKE, so the
  * panel draws and assigns them without a copy of the kinds' tables. */
 
@@ -9895,6 +9908,14 @@ static void rna_def_material_paint_layer(BlenderRNA *brna)
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(
       prop, "Generator Supported", "Whether the row is a procedural generator of any kind");
+
+  prop = RNA_def_property(srna, "generator_has_placement", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop, "rna_MaterialPaintLayer_generator_has_placement_get", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop,
+                           "Generator Has Placement",
+                           "Whether the generator's pattern is placed by the schema's scale, "
+                           "rotation and offset");
 
   /* The baked atlas slots the row's mesh-map generator reads, addressed through the row so the
    * panel draws and assigns them without a Python copy of the kinds' tables. A kind that reads no

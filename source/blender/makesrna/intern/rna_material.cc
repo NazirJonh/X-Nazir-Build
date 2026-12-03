@@ -448,6 +448,16 @@ static const EnumPropertyItem rna_enum_material_paint_layer_generator_items[] = 
      0,
      "Edge",
      "The baked mesh edges: the Bevel normal's break, an edge highlight or a chip"},
+    {MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM,
+     "OBJECT_RANDOM",
+     0,
+     "Object Random",
+     "A stable random grey per object, from the baked Object ID map's per-object colours"},
+    {MA_PAINT_LAYER_GENERATOR_FACING,
+     "FACING",
+     0,
+     "Facing",
+     "The baked world normals dotted with a direction: dust settling upward, snow on the top faces"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 

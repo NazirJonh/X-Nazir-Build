@@ -1091,7 +1091,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_curvature_factor_ensure(
     if (map == nullptr) {
       return {};
     }
-    const NodeOutput red = this->generator_mesh_map_value_ensure(tree, *map, nodes_made);
+    const NodeOutput red = this->generator_mesh_map_value_ensure(tree, layer, *map, nodes_made);
     if (red.socket == nullptr) {
       return {};
     }
@@ -1233,7 +1233,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_curvature_factor_ensure(
         return {};
       }
       const NodeOutput level_red = this->generator_mesh_map_value_ensure(
-          tree, *level_map, nodes_made);
+          tree, layer, *level_map, nodes_made);
       if (level_red.socket == nullptr) {
         return {};
       }
@@ -1751,15 +1751,18 @@ bool PaintLayersTreeBuilder::generator_mesh_map_read_ensure(
 }
 
 NodeOutput PaintLayersTreeBuilder::generator_mesh_map_value_ensure(
-    bNodeTree &tree, bNode &map, Vector<bNode *> &r_nodes_made)
+    bNodeTree &tree, const MaterialPaintLayer &layer, bNode &map, Vector<bNode *> &r_nodes_made)
 {
   bNodeSocket *color_out = socket_out(map, "Color");
   if (color_out == nullptr) {
     return {};
   }
-  /* The value the levels reshape: the red of the atlas read. A scalar atlas carries its whole
-   * value there, so this is the bake's curved grey. A future vector generator (the Object Random,
-   * the Facing) reads its own channels here, on the same separated outputs. */
+  /* The value the levels reshape: the scalar atlas' red (the bake mirrors it into the green and
+   * the blue, so either socket gives it), or the mean of the Object ID's per-object colour --
+   * the same grey the CPU's copy carries. */
+  if (paint_layer_generator_kind_of(layer) == MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM) {
+    return this->rgb_mean_nodes_add(tree, {&map, color_out}, r_nodes_made);
+  }
   NodeOutput xyz[3];
   if (!separate_xyz_node_add(tree, grid_, r_nodes_made, {&map, color_out}, xyz)) {
     return {};
@@ -1792,7 +1795,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_mesh_map_factor_ensure(
   if (!this->generator_mesh_map_read_ensure(tree, group, layer, nodes_made, map, placed)) {
     return discard();
   }
-  const NodeOutput value = this->generator_mesh_map_value_ensure(tree, *map, nodes_made);
+  const NodeOutput value = this->generator_mesh_map_value_ensure(tree, layer, *map, nodes_made);
   if (value.socket == nullptr) {
     return discard();
   }
@@ -1804,6 +1807,183 @@ GeneratorFactor PaintLayersTreeBuilder::generator_mesh_map_factor_ensure(
                                                                PAINT_LAYER_GEN_MESH_MAP_CONTRAST,
                                                                PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS,
                                                                PAINT_LAYER_GEN_MESH_MAP_INVERT,
+                                                               nodes_made);
+  if (factor.socket == nullptr) {
+    return discard();
+  }
+
+  GeneratorFactor out;
+  out.factor = factor;
+  generator_factors_.add(&layer, out);
+  return out;
+}
+
+/** The baked normal atlas read back to the vector it stores: the bake packs 0.5 n + 0.5 a
+ * component, so each read walks two and minus one, the decode the CPU's sampler spells before it
+ * dots the row's direction. False, with the caller's discard cleaning the made nodes, when one
+ * cannot be made. */
+static bool generator_normal_decode_nodes_add(bNodeTree &tree,
+                                              layout::LayoutGrid &grid,
+                                              Vector<bNode *> &r_nodes,
+                                              const NodeOutput xyz[3],
+                                              NodeOutput r_decoded[3])
+{
+  for (const int c : IndexRange(3)) {
+    if (xyz[c].socket == nullptr) {
+      return false;
+    }
+    bNode *doubled = math_constant_node_add(
+        tree, grid, r_nodes, NODE_MATH_MULTIPLY, xyz[c], 2.0f);
+    bNode *decoded = (doubled != nullptr) ?
+                         math_constant_node_add(tree,
+                                                grid,
+                                                r_nodes,
+                                                NODE_MATH_SUBTRACT,
+                                                {doubled, socket_out(*doubled, "Value")},
+                                                1.0f) :
+                         nullptr;
+    r_decoded[c] = (decoded != nullptr) ? NodeOutput{decoded, socket_out(*decoded, "Value")} :
+                                          NodeOutput{};
+    if (r_decoded[c].socket == nullptr) {
+      return false;
+    }
+  }
+  return true;
+}
+
+NodeOutput PaintLayersTreeBuilder::generator_facing_chain_ensure(bNodeTree &tree,
+                                                                 LayerGroup &group,
+                                                                 const MaterialPaintLayer &layer,
+                                                                 bNode &map,
+                                                                 const int dir_x_i,
+                                                                 const int dir_y_i,
+                                                                 const int dir_z_i,
+                                                                 const int align_i,
+                                                                 Vector<bNode *> &r_nodes_made)
+{
+  /* The baked world normal at the placed UV, packed 0.5 n + 0.5 a component: decoded back to the
+   * vector, dotted with the row's normalized direction -- its length is not a width the user
+   * tunes, the falloff is, so the graph normalizes as the CPU does -- and fallen off by the
+   * alignment. Neither side renormalizes the decoded vector, so the bilinear drift the
+   * interpolation makes is the same on both. The chain the Facing and the Dust share, the one the
+   * CPU's facing stage spells. */
+  bNodeSocket *color_out = socket_out(map, "Color");
+  if (color_out == nullptr) {
+    return {};
+  }
+  NodeOutput xyz[3];
+  if (!separate_xyz_node_add(tree, grid_, r_nodes_made, {&map, color_out}, xyz)) {
+    return {};
+  }
+  NodeOutput decoded[3];
+  if (!generator_normal_decode_nodes_add(tree, grid_, r_nodes_made, xyz, decoded)) {
+    return {};
+  }
+  const NodeOutput sampled = combine_xyz_node_add(tree, grid_, r_nodes_made, decoded);
+  if (sampled.socket == nullptr) {
+    return {};
+  }
+  bNodeSocket *dir_x = this->generator_param_input(group, layer, dir_x_i);
+  bNodeSocket *dir_y = this->generator_param_input(group, layer, dir_y_i);
+  bNodeSocket *dir_z = this->generator_param_input(group, layer, dir_z_i);
+  if (dir_x == nullptr || dir_y == nullptr || dir_z == nullptr) {
+    return {};
+  }
+  const NodeOutput dir_xyz[3] = {
+      {group.group_input, dir_x}, {group.group_input, dir_y}, {group.group_input, dir_z}};
+  const NodeOutput direction = combine_xyz_node_add(tree, grid_, r_nodes_made, dir_xyz);
+  if (direction.socket == nullptr) {
+    return {};
+  }
+  bNode *normalized = vector_math_node_add(
+      tree, grid_, r_nodes_made, NODE_VECTOR_MATH_NORMALIZE, direction, {});
+  const NodeOutput unit = (normalized != nullptr) ?
+                              NodeOutput{normalized, socket_out(*normalized, "Vector")} :
+                              NodeOutput{};
+  if (unit.socket == nullptr) {
+    return {};
+  }
+  bNode *dot = vector_math_node_add(
+      tree, grid_, r_nodes_made, NODE_VECTOR_MATH_DOT_PRODUCT, sampled, unit);
+  const NodeOutput facing = (dot != nullptr) ? NodeOutput{dot, socket_out(*dot, "Value")} :
+                                              NodeOutput{};
+  if (facing.socket == nullptr) {
+    return {};
+  }
+
+  /* The alignment's falloff, the window the CPU's facing stage spells: the dot walked from the
+   * alignment's low edge (one minus the falloff) to the perfect alignment, clamped. The falloff
+   * itself is the alignment floored at 1e-4, the CPU's own clamp, so a zero alignment walks the
+   * same window on both sides instead of asking the divide for an infinity. */
+  NodeOutput fallen = facing;
+  if (bNodeSocket *align = this->generator_param_input(group, layer, align_i)) {
+    bNode *falloff = math_constant_node_add(
+        tree, grid_, r_nodes_made, NODE_MATH_MAXIMUM, {group.group_input, align}, 1e-4f);
+    NodeOutput falloff_out = (falloff != nullptr) ?
+                                 NodeOutput{falloff, socket_out(*falloff, "Value")} :
+                                 NodeOutput{};
+    NodeOutput span = (falloff_out.socket != nullptr) ?
+                          math_node_add(tree,
+                                        grid_,
+                                        r_nodes_made,
+                                        NODE_MATH_SUBTRACT,
+                                        value_node_add(tree, grid_, r_nodes_made, 1.0f),
+                                        falloff_out) :
+                          NodeOutput{};
+    NodeOutput walked = (span.socket != nullptr) ?
+                            math_node_add(tree,
+                                          grid_,
+                                          r_nodes_made,
+                                          NODE_MATH_DIVIDE,
+                                          math_node_add(
+                                              tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, facing, span),
+                                          falloff_out) :
+                            NodeOutput{};
+    if (walked.socket != nullptr) {
+      walked.node->custom2 = SHD_MATH_CLAMP;
+    }
+    fallen = walked;
+  }
+  return fallen;
+}
+
+GeneratorFactor PaintLayersTreeBuilder::generator_facing_factor_ensure(
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+{
+  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+    return *cached;
+  }
+  Vector<bNode *> nodes_made;
+  const auto discard = [&]() -> GeneratorFactor {
+    this->nodes_discard(tree, nodes_made);
+    return {};
+  };
+
+  bNode *map = nullptr;
+  NodeOutput placed;
+  if (!this->generator_mesh_map_read_ensure(tree, group, layer, nodes_made, map, placed)) {
+    return discard();
+  }
+  const NodeOutput fallen = this->generator_facing_chain_ensure(tree,
+                                                                group,
+                                                                layer,
+                                                                *map,
+                                                                PAINT_LAYER_GEN_FACING_DIR_X,
+                                                                PAINT_LAYER_GEN_FACING_DIR_Y,
+                                                                PAINT_LAYER_GEN_FACING_DIR_Z,
+                                                                PAINT_LAYER_GEN_FACING_ALIGN,
+                                                                nodes_made);
+  if (fallen.socket == nullptr) {
+    return discard();
+  }
+
+  const NodeOutput factor = this->generator_levels_tail_ensure(tree,
+                                                               group,
+                                                               layer,
+                                                               fallen,
+                                                               PAINT_LAYER_GEN_FACING_CONTRAST,
+                                                               PAINT_LAYER_GEN_FACING_BRIGHTNESS,
+                                                               PAINT_LAYER_GEN_FACING_INVERT,
                                                                nodes_made);
   if (factor.socket == nullptr) {
     return discard();
@@ -1837,6 +2017,23 @@ KindEmitResult paint_layer_generator_edge_gpu_emit(PaintLayersTreeBuilder &build
                                                    const RowEmitContext &ctx)
 {
   return generator_mesh_map_gpu_emit(builder, ctx);
+}
+
+KindEmitResult paint_layer_generator_object_random_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                            const RowEmitContext &ctx)
+{
+  return generator_mesh_map_gpu_emit(builder, ctx);
+}
+
+KindEmitResult paint_layer_generator_facing_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                     const RowEmitContext &ctx)
+{
+  const GeneratorFactor pattern = builder.generator_facing_factor_ensure(
+      ctx.tree, ctx.group, ctx.layer);
+  if (pattern.factor.socket == nullptr) {
+    return {};
+  }
+  return builder.generator_ramp_emit(ctx, pattern);
 }
 
 /** \} */

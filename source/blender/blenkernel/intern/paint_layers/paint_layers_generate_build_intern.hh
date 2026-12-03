@@ -464,6 +464,16 @@ class PaintLayersTreeBuilder {
                                                    const MaterialPaintLayer &layer);
 
   /**
+   * The Facing's answer: the baked world normals read at the placed UV, dotted with the row's
+   * direction through a Normalize and a Dot Product, fallen off by the alignment, through the
+   * shared levels. Built once and shared by every channel of the row; empty when no atlas is
+   * baked. Defined in the generator build translation unit.
+   */
+  GeneratorFactor generator_facing_factor_ensure(bNodeTree &tree,
+                                                 LayerGroup &group,
+                                                 const MaterialPaintLayer &layer);
+
+  /**
    * The levels tail the mesh-map generators share: \a value pushed into a state by the balance
    * (a clamped Add), reshaped around the half by the contrast (a clamped subtract-multiply-add),
    * then read through the inversion -- a subtract that is only built for it, the shape parameter
@@ -536,12 +546,29 @@ class PaintLayersTreeBuilder {
                                           bNode *&r_map);
 
   /**
-   * The value the atlas read gives a plain factor: the red of the atlas, which is the whole value
-   * of a scalar one. A future vector generator (the Object Random, the Facing) reads its own
-   * channels from the same separated outputs. Empty when a node cannot be made. Defined in the
+   * The facing a Facing row and the Dust share: the packed normal the atlas read carries decoded
+   * back to the vector, dotted with the row's normalized direction, fallen off by the alignment's
+   * floored window. Empty when a node or a direction input cannot be had. Defined in the
    * generator build translation unit.
    */
+  NodeOutput generator_facing_chain_ensure(bNodeTree &tree,
+                                           LayerGroup &group,
+                                           const MaterialPaintLayer &layer,
+                                           bNode &map,
+                                           int dir_x_i,
+                                           int dir_y_i,
+                                           int dir_z_i,
+                                           int align_i,
+                                           Vector<bNode *> &r_nodes_made);
+
+  /**
+   * The value the atlas read gives a plain factor: the red of the atlas, which is the whole value
+   * of a scalar one, or the mean of the Object ID's per-object colour -- the same grey the CPU's
+   * copy carries. The Object Random's \a layer decides which. Empty when a node cannot be made.
+   * Defined in the generator build translation unit.
+   */
   NodeOutput generator_mesh_map_value_ensure(bNodeTree &tree,
+                                             const MaterialPaintLayer &layer,
                                              bNode &map,
                                              Vector<bNode *> &r_nodes_made);
 

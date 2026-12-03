@@ -56,6 +56,18 @@ float paint_layer_generator_ambient_occlusion_cpu_factor(
     const PaintMaterialCompositeGradient &gradient, const float3 &coordinate);
 float paint_layer_generator_edge_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                             const float3 &coordinate);
+/**
+ * The Object Random's CPU factor: the baked Object ID atlas read at the placed UV, its per-object
+ * RGB averaged to the stable grey, then the shared levels tail.
+ */
+float paint_layer_generator_object_random_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                     const float3 &coordinate);
+/**
+ * The Facing's CPU factor: the baked world normal at the placed UV dotted with the row's
+ * normalized direction, fallen off by the alignment, then the levels tail.
+ */
+float paint_layer_generator_facing_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                              const float3 &coordinate);
 
 /**
  * The registry's #PaintLayerGeneratorInfo::own_color for the Voronoi: the cell colour the pattern
@@ -146,6 +158,10 @@ KindEmitResult paint_layer_generator_ambient_occlusion_gpu_emit(PaintLayersTreeB
                                                                const RowEmitContext &ctx);
 KindEmitResult paint_layer_generator_edge_gpu_emit(PaintLayersTreeBuilder &builder,
                                                    const RowEmitContext &ctx);
+KindEmitResult paint_layer_generator_object_random_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                            const RowEmitContext &ctx);
+KindEmitResult paint_layer_generator_facing_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                     const RowEmitContext &ctx);
 
 }  // namespace bke::paint_layers
 }  // namespace blender

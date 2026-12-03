@@ -61,6 +61,10 @@ static constexpr MeshMapGeneratorSpec mesh_map_generator_specs[] = {
     /* The plain mesh-map generators: one scalar atlas each, no secondary map. */
     {MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION, MA_MESH_MAP_AO, -1, false},
     {MA_PAINT_LAYER_GENERATOR_EDGE, MA_MESH_MAP_EDGE, -1, false},
+    /* The vector readers: the Object ID's per-object RGB means to the grey the row lays, the
+     * world normals decode to the vector the Facing dots. Both atlases carry three channels. */
+    {MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM, MA_MESH_MAP_ID_OBJECT, -1, true},
+    {MA_PAINT_LAYER_GENERATOR_FACING, MA_MESH_MAP_NORMAL_WORLD, -1, true},
 };
 
 /* The table is keyed on the subtype: two rows of one kind would silently answer the find for

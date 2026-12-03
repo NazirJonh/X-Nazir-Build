@@ -456,6 +456,30 @@ static const PaintLayerKindParam mesh_map_generator_params[] = {
 static_assert(std::size(mesh_map_generator_params) == PAINT_LAYER_GEN_MESH_MAP_PARAM_NUM);
 static_assert(PAINT_LAYER_GEN_MESH_MAP_RAMP == int(std::size(mesh_map_generator_params)) - 1);
 
+/* The Facing's own parameters: the direction the baked world normals are dotted with (three value
+ * inputs), the alignment's falloff, then the levels. */
+static const PaintLayerKindParam facing_generator_params[] = {
+    GENERATOR_ATLAS_PLACEMENT_PARAMS()
+    {"dir_x", "Direction X", 0.0f, -1.0f, 1.0f},
+    {"dir_y", "Direction Y", 0.0f, -1.0f, 1.0f},
+    {"dir_z", "Direction Z", 1.0f, -1.0f, 1.0f},
+    /* One reads the dot as it is; zero asks for the perfect alignment only. */
+    {"align", "Align", 0.5f, 0.01f, 1.0f},
+    {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
+    {"brightness", "Brightness", 0.0f, -1.0f, 1.0f},
+    {"invert",
+     "Invert",
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_ON),
+     PaintLayerKindParamType::Enum,
+     generator_switch_items,
+     int(std::size(generator_switch_items))},
+    {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
+};
+static_assert(std::size(facing_generator_params) == PAINT_LAYER_GEN_FACING_PARAM_NUM);
+static_assert(PAINT_LAYER_GEN_FACING_RAMP == int(std::size(facing_generator_params)) - 1);
+
 /* -------------------------------------------------------------------- */
 /** \name Generator parameters and the nodes they drive
  *
@@ -642,7 +666,18 @@ static const GeneratorSocketParam curvature_generator_sockets[] = {
 static const GeneratorSocketParam ambient_occlusion_generator_sockets[] = {
     GENERATOR_MESH_MAP_SOCKETS()};
 static const GeneratorSocketParam edge_generator_sockets[] = {GENERATOR_MESH_MAP_SOCKETS()};
+static const GeneratorSocketParam object_random_generator_sockets[] = {
+    GENERATOR_MESH_MAP_SOCKETS()};
 #undef GENERATOR_MESH_MAP_SOCKETS
+
+static const GeneratorSocketParam facing_generator_sockets[] = {
+    {PAINT_LAYER_GEN_FACING_DIR_X, "Direction X"},
+    {PAINT_LAYER_GEN_FACING_DIR_Y, "Direction Y"},
+    {PAINT_LAYER_GEN_FACING_DIR_Z, "Direction Z"},
+    {PAINT_LAYER_GEN_FACING_ALIGN, "Align"},
+    {PAINT_LAYER_GEN_FACING_CONTRAST, "Contrast"},
+    {PAINT_LAYER_GEN_FACING_BRIGHTNESS, "Brightness"},
+};
 
 /** The sockets of the pattern's node that \a kind's parameters drive, and its conditional ones. */
 static void generator_socket_tables(const int kind,
@@ -700,6 +735,16 @@ static void generator_socket_tables(const int kind,
     case MA_PAINT_LAYER_GENERATOR_EDGE:
       r_sockets = Span<const GeneratorSocketParam>(
           edge_generator_sockets, std::size(edge_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM:
+      r_sockets = Span<const GeneratorSocketParam>(object_random_generator_sockets,
+                                                   std::size(object_random_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_FACING:
+      /* The direction's three components and the falloff ride the row group's inputs beside the
+       * levels; the inversion decides the tail's subtract and stays out of the table. */
+      r_sockets = Span<const GeneratorSocketParam>(
+          facing_generator_sockets, std::size(facing_generator_sockets));
       return;
     default:
       return;
@@ -854,6 +899,26 @@ static const PaintLayerKindInfo generator_kinds[] = {
      paint_layer_all_roles,
      mesh_map_generator_params,
      int(std::size(mesh_map_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM,
+     "Object Random",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     mesh_map_generator_params,
+     int(std::size(mesh_map_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    /* The Facing: the baked world normals dotted with a direction, fallen off by the alignment.
+     * A vector atlas' read, its own arithmetic, the same ramp tail. */
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_FACING,
+     "Facing",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     facing_generator_params,
+     int(std::size(facing_generator_params)),
      PAINT_LAYER_KIND_GENERATES,
      false},
 };

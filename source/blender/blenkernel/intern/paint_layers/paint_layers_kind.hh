@@ -730,6 +730,24 @@ enum PaintLayerGeneratorMeshMapParam : int {
 };
 static_assert(PAINT_LAYER_GEN_MESH_MAP_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
 
+/** The positions of the Facing generator's parameters in its schema; the ramp is last. */
+enum PaintLayerGeneratorFacingParam : int {
+  /** The direction the baked world normals are dotted with, its three components. */
+  PAINT_LAYER_GEN_FACING_DIR_X = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  PAINT_LAYER_GEN_FACING_DIR_Y,
+  PAINT_LAYER_GEN_FACING_DIR_Z,
+  /** How wide the alignment's falloff is: one reads the dot as it is, zero only the perfect. */
+  PAINT_LAYER_GEN_FACING_ALIGN,
+  PAINT_LAYER_GEN_FACING_CONTRAST,
+  PAINT_LAYER_GEN_FACING_BRIGHTNESS,
+  /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
+  PAINT_LAYER_GEN_FACING_INVERT,
+  /** The colour ramp of a colour channel, in #MaterialPaintLayer::ramp. */
+  PAINT_LAYER_GEN_FACING_RAMP,
+  PAINT_LAYER_GEN_FACING_PARAM_NUM,
+};
+static_assert(PAINT_LAYER_GEN_FACING_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
+
 /**
  * The levels tail every mesh-map and position generator shares: the pattern's value pushed into
  * a state by the balance, reshaped around the half by the contrast, then read through the
@@ -745,6 +763,33 @@ inline float paint_layer_generator_levels_apply(const float value,
   float shaped = std::clamp(value + brightness, 0.0f, 1.0f);
   shaped = std::clamp((shaped - 0.5f) * contrast + 0.5f, 0.0f, 1.0f);
   return invert ? 1.0f - shaped : shaped;
+}
+
+/**
+ * The facing's own falloff, without the levels: the dot walked from the alignment's low edge to
+ * the perfect alignment, the window the Facing generator and the Dust share. One at \a align of
+ * one, which is what the dot itself is.
+ */
+inline float paint_layer_generator_facing_falloff(const float facing_dot, const float align)
+{
+  const float falloff = std::max(align, 1e-4f);
+  return std::clamp((facing_dot - (1.0f - falloff)) / falloff, 0.0f, 1.0f);
+}
+
+/**
+ * One texel of the Facing generator: the dot of the baked world normal with the row's (already
+ * normalized) direction, fallen off by \a align -- one reads the dot as it is, zero asks for the
+ * perfect alignment only -- then the levels tail. A back-facing texel, its dot negative, stays
+ * at zero while \a align keeps to its range.
+ */
+inline float paint_layer_generator_facing_apply(const float facing_dot,
+                                                const float align,
+                                                const float brightness,
+                                                const float contrast,
+                                                const bool invert)
+{
+  return paint_layer_generator_levels_apply(
+      paint_layer_generator_facing_falloff(facing_dot, align), brightness, contrast, invert);
 }
 
 /**

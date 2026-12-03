@@ -1201,6 +1201,18 @@ enum eMaterialPaintLayerGenerator : int16_t {
    * along the crease than the Pointiness curvature is.
    */
   MA_PAINT_LAYER_GENERATOR_EDGE = 13,
+  /**
+   * A stable random grey per object: the baked Object ID atlas (#MA_MESH_MAP_ID_OBJECT) read at
+   * the placed UV, its per-object colours averaged to greys that differ from one object to the
+   * next. The mask a per-instance variation of wear or tint needs.
+   */
+  MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM = 14,
+  /**
+   * The facing angle as the pattern: the baked World Space Normal atlas (#MA_MESH_MAP_NORMAL_WORLD)
+   * dotted, at the placed UV, with a chosen direction and fallen off by a width. The mask dust
+   * settling upward or snow on the top faces needs.
+   */
+  MA_PAINT_LAYER_GENERATOR_FACING = 15,
 };
 
 /**

@@ -201,6 +201,22 @@ static constexpr PaintLayerGeneratorInfo generators[] = {
      .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
      .cpu_factor = &paint_layer_generator_edge_cpu_factor,
      .gpu_emit = &bke::paint_layers::paint_layer_generator_edge_gpu_emit},
+    {.subtype = MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM,
+     .name = "Object Random",
+     .identifier = "OBJECT_RANDOM",
+     .menu_name = N_("Object Random Layer"),
+     .description = N_("A stable random grey per object, from the baked Object ID map's per-object colours"),
+     .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
+     .cpu_factor = &paint_layer_generator_object_random_cpu_factor,
+     .gpu_emit = &bke::paint_layers::paint_layer_generator_object_random_gpu_emit},
+    {.subtype = MA_PAINT_LAYER_GENERATOR_FACING,
+     .name = "Facing",
+     .identifier = "FACING",
+     .menu_name = N_("Facing Layer"),
+     .description = N_("The baked world normals dotted with a direction: dust settling upward, snow on the top faces"),
+     .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
+     .cpu_factor = &paint_layer_generator_facing_cpu_factor,
+     .gpu_emit = &bke::paint_layers::paint_layer_generator_facing_gpu_emit},
 };
 
 const PaintLayerGeneratorInfo *BKE_paint_layers_generator_find(const int16_t subtype)

@@ -611,6 +611,22 @@ static Image *add_curvature_atlas(Main &bmain)
   return add_byte_atlas(bmain, "CurvatureAtlas", grey);
 }
 
+/** A 4x4 Non-Color byte atlas of distinct per-texel colours, the Object ID map's per-object
+ * colours it stands for. */
+static Image *add_object_id_atlas(Main &bmain)
+{
+  const float colored[4] = {1.0f, 0.6f, 0.9f, 0.0f};
+  return add_byte_atlas(bmain, "ObjectIDAtlas", colored);
+}
+
+/** A 4x4 Non-Color byte atlas of world normals leaning up: the Z carries the ramp the R and the
+ * G stay near the half of, so the Facing's dot reads the lean. */
+static Image *add_world_normal_atlas(Main &bmain)
+{
+  const float up[4] = {0.5f, 0.5f, 1.0f, 0.0f};
+  return add_byte_atlas(bmain, "WorldNormalAtlas", up);
+}
+
 /**
  * A \a size-square Non-Color byte world-normal atlas with a real gradient over both axes: R grows
  * with x and G with y, B and A stay full. The micro detail reads central differences of the taps
@@ -1610,6 +1626,25 @@ TEST_F(PaintLayersGraphEvalTest, float_atlas_parity_over_the_levels)
   }
 }
 
+TEST_F(PaintLayersGraphEvalTest, object_random_vector_atlas_parity)
+{
+  /* The Object Random reads three channels of its atlas and means them: a vector read, whose
+   * sampler walks the buffer's own stride -- the read that must not write three floats into the
+   * one the caller holds. */
+  const float colored[4] = {0.3f, 0.6f, 0.9f, 1.0f};
+  MaterialPaintLayer *row = add_generator_layer("Object Random",
+                                                MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(
+      *this->ma, MA_MESH_MAP_ID_OBJECT, add_float_atlas(*this->bmain, "FloatObjectID", colored)));
+  const float tolerance = 1e-5f;
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param(*row, PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS, -0.2f);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param(*row, PAINT_LAYER_GEN_MESH_MAP_CONTRAST, 3.0f);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
 /* -------------------------------------------------------------------- */
 /** \name Ambient Occlusion and Edge
  *
@@ -1676,6 +1711,149 @@ TEST_F(PaintLayersGraphEvalTest, edge_parity_over_the_levels)
                          MA_PAINT_LAYER_GENERATOR_EDGE,
                          add_curvature_atlas(*this->bmain),
                          MA_MESH_MAP_EDGE);
+}
+
+/* -------------------------------------------------------------------- */
+/** \name Object Random
+ *
+ * The pattern of the objects: the baked Object ID atlas, its per-object colours averaged to the
+ * greys the row lays. The map is a vector one, so the copy carries three channels and the graph
+ * means the RGB of its read -- the one arithmetic the CPU's copy and the graph share.
+ * \{ */
+
+TEST_F(PaintLayersGraphEvalTest, object_random_parity_over_the_levels)
+{
+  expect_mesh_map_parity(*this,
+                         "Object Random",
+                         MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM,
+                         add_object_id_atlas(*this->bmain),
+                         MA_MESH_MAP_ID_OBJECT);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Facing
+ *
+ * The pattern of the normals: the baked World Space Normal atlas decoded from its packed storage
+ * and dotted with the row's direction, the alignment's falloff, then the levels. The atlas is a
+ * vector one, so a read that takes only its red would not be the dot the CPU makes.
+ * \{ */
+
+TEST_F(PaintLayersGraphEvalTest, facing_parity_over_the_direction_and_the_levels)
+{
+  /* The row first: its Add creates the bake maps, and a generated atlas written before that setup
+   * can be regenerated from its blank colour. */
+  MaterialPaintLayer *row = add_generator_layer("Facing", MA_PAINT_LAYER_GENERATOR_FACING);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*this->ma,
+                                           MA_MESH_MAP_NORMAL_WORLD,
+                                           add_world_normal_atlas(*this->bmain)));
+  const float tolerance = 1e-5f;
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+
+  const struct {
+    const char *what;
+    int param;
+    float value;
+  } vectors[] = {
+      {"align full", PAINT_LAYER_GEN_FACING_ALIGN, 1.0f},
+      {"align narrow", PAINT_LAYER_GEN_FACING_ALIGN, 0.05f},
+      {"brightness full", PAINT_LAYER_GEN_FACING_BRIGHTNESS, 1.0f},
+      {"brightness low", PAINT_LAYER_GEN_FACING_BRIGHTNESS, -1.0f},
+      {"contrast flat", PAINT_LAYER_GEN_FACING_CONTRAST, 0.0f},
+      {"contrast hard", PAINT_LAYER_GEN_FACING_CONTRAST, 4.0f},
+      /* The direction leaning away: the dot narrows, the falloff reshapes what is left. */
+      {"direction tilted", PAINT_LAYER_GEN_FACING_DIR_X, 0.4f},
+      {"direction down", PAINT_LAYER_GEN_FACING_DIR_Z, -1.0f},
+      {"scale half", PAINT_LAYER_GEN_SCALE, 0.5f},
+  };
+  for (const auto &vector : vectors) {
+    SCOPED_TRACE(vector.what);
+    set_param(*row, vector.param, vector.value);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  set_param_int(*row, PAINT_LAYER_GEN_FACING_INVERT, 1);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param_int(*row, PAINT_LAYER_GEN_FACING_INVERT, 0);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
+TEST_F(PaintLayersGraphEvalTest, facing_without_a_bake_lays_nothing)
+{
+  MaterialPaintLayer *row = add_generator_layer("Facing", MA_PAINT_LAYER_GENERATOR_FACING);
+  ASSERT_NE(row, nullptr);
+  Vector<PaintMaterialCompositeImageLayer> layers;
+  /* The only row lays nothing without its bake, so the channel has no participating row at all:
+   * the describe answers false with no layer, the contract the mesh-map rows share. */
+  EXPECT_FALSE(BKE_paint_layers_composite_image_layers(*this->ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR,
+                                                       layers));
+  EXPECT_TRUE(layers.is_empty());
+}
+
+/** A 4x4 Non-Color byte atlas of one constant colour, the atlas a known-value read wants. */
+static Image *add_flat_byte_atlas(Main &bmain, const char *name, const float fill[4])
+{
+  const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  Image *image = BKE_image_add_generated(
+      &bmain, 4, 4, name, 32, false, IMA_GENTYPE_BLANK, black, false, true, false);
+  if (image != nullptr) {
+    /* The atlas is read Extend and raw, so it must carry the data role the fixture's raw path
+     * keys on. The mark regenerates the generated buffer, hence the write below comes after. */
+    PaintLayersGraphEvalTest::make_image_data(image);
+    image->alpha_mode = IMA_ALPHA_STRAIGHT;
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+    if (ibuf != nullptr) {
+      if (ibuf->byte_data() != nullptr) {
+        uchar *pixels = ibuf->byte_data_for_write();
+        for (const int64_t i : IndexRange(int64_t(4) * 4)) {
+          for (const int c : IndexRange(4)) {
+            pixels[i * 4 + c] = uchar(clamp_f(fill[c], 0.0f, 1.0f) * 255.0f + 0.5f);
+          }
+        }
+      }
+      BKE_image_release_ibuf(image, ibuf, lock);
+    }
+  }
+  return image;
+}
+
+TEST_F(PaintLayersGraphEvalTest, facing_diagonal_direction_decodes_the_normal)
+{
+  /* The packed (1,1,1) unit normal: 0.5 n + 0.5 a component rounds to the byte 201, so the read
+   * carries 201/255 and the decode walks it back to just under the unit diagonal. A read that
+   * takes the packed colour for the vector dots 0.789 with the direction and lands far off the
+   * answer -- which is what the value below holds the decode to. */
+  const float packed_normal[4] = {201.0f / 255.0f, 201.0f / 255.0f, 201.0f / 255.0f, 1.0f};
+  MaterialPaintLayer *row = add_generator_layer("Facing", MA_PAINT_LAYER_GENERATOR_FACING);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(
+      *this->ma,
+      MA_MESH_MAP_NORMAL_WORLD,
+      add_flat_byte_atlas(*this->bmain, "DiagonalNormal", packed_normal)));
+  set_param(*row, PAINT_LAYER_GEN_FACING_DIR_X, 1.0f);
+  set_param(*row, PAINT_LAYER_GEN_FACING_DIR_Y, 1.0f);
+  set_param(*row, PAINT_LAYER_GEN_FACING_DIR_Z, 1.0f);
+  set_param(*row, PAINT_LAYER_GEN_FACING_ALIGN, 1.0f);
+
+  /* The alignment of one reads the dot as it is and the levels' defaults leave it alone: the
+   * factor is the dot of the decoded diagonal with the normalized one, within the byte's own
+   * rounding and the normalize's. */
+  const float decoded = 2.0f * (201.0f / 255.0f) - 1.0f;
+  const float expected = decoded * 3.0f / sqrtf(3.0f);
+  Vector<PaintMaterialCompositeImageLayer> layers;
+  ASSERT_TRUE(BKE_paint_layers_composite_image_layers(
+      *this->ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, layers));
+  ASSERT_FALSE(layers.is_empty());
+  ASSERT_TRUE(layers[0].gradient.enabled);
+  float rgba[4];
+  ASSERT_TRUE(BKE_paint_material_generator_sample(layers[0].gradient, 1, 1, 4, 4, rgba));
+  EXPECT_NEAR(rgba[0], expected, 1e-4f) << "the packed colour dotted as it is would read "
+                                        << (201.0f / 255.0f * 3.0f / sqrtf(3.0f));
+  EXPECT_NEAR(rgba[1], rgba[0], 1e-5f);
+  EXPECT_NEAR(rgba[2], rgba[0], 1e-5f);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, 1e-5f);
 }
 
 /** \} */
@@ -1883,6 +2061,8 @@ TEST(generator_registry, matches_the_kind_schemas_and_the_rna_enum)
       {MA_PAINT_LAYER_GENERATOR_CURVATURE, "CURVATURE", "Curvature"},
       {MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION, "AMBIENT_OCCLUSION", "Ambient Occlusion"},
       {MA_PAINT_LAYER_GENERATOR_EDGE, "EDGE", "Edge"},
+      {MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM, "OBJECT_RANDOM", "Object Random"},
+      {MA_PAINT_LAYER_GENERATOR_FACING, "FACING", "Facing"},
   };
 
   const Span<const PaintLayerGeneratorInfo> generators = BKE_paint_layers_generator_all();

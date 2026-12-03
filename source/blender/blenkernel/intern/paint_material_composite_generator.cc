@@ -528,6 +528,46 @@ float paint_layer_generator_edge_cpu_factor(const PaintMaterialCompositeGradient
   return generator_mesh_map_factor(gradient, coordinate, false);
 }
 
+float paint_layer_generator_object_random_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                                     const float3 &coordinate)
+{
+  return generator_mesh_map_factor(gradient, coordinate, true);
+}
+
+float paint_layer_generator_facing_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                              const float3 &coordinate)
+{
+  const PaintMaterialMeshMapAtlas *atlas = gradient.mesh_map_atlas.atlas.get();
+  if (atlas == nullptr || atlas->channels.is_empty() || atlas->width <= 0 || atlas->height <= 0) {
+    return 0.0f;
+  }
+  /* The baked world normal at the placed UV, dotted with the row's direction. The bake stores
+   * the normal packed, 0.5 n + 0.5 a component, so the read walks two and minus one back to the
+   * vector before the dot -- the packed colour dotted as it is would carry the offset the
+   * packing adds, and only a straight-down axis would land near the truth by accident. A
+   * bilinear read of unit normals drifts below unit, and the graph's Dot Product reads the same
+   * interpolated vector, so neither side renormalizes it. The direction is normalized on both
+   * sides: its length is not a width the user tunes, the falloff is. */
+  const float3 sampled = (float3(mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 0),
+                                 mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 1),
+                                 mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 2)) *
+                              2.0f -
+                          float3(1.0f));
+  float3 direction = float3(gradient.params[PAINT_LAYER_GEN_FACING_DIR_X],
+                            gradient.params[PAINT_LAYER_GEN_FACING_DIR_Y],
+                            gradient.params[PAINT_LAYER_GEN_FACING_DIR_Z]);
+  /* A zero direction stays zero through the normalize, the graph's Normalize the same, and the
+   * dot of it asks nothing of the faces -- the levels tail reads the zero like any other dot. */
+  normalize_v3(direction);
+  const float facing = dot_v3v3(sampled, direction);
+  return paint_layer_generator_facing_apply(
+      facing,
+      gradient.params[PAINT_LAYER_GEN_FACING_ALIGN],
+      gradient.params[PAINT_LAYER_GEN_FACING_BRIGHTNESS],
+      gradient.params[PAINT_LAYER_GEN_FACING_CONTRAST],
+      gradient.params[PAINT_LAYER_GEN_FACING_INVERT] != 0.0f);
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */

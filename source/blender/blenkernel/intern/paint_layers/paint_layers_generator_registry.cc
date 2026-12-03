@@ -273,6 +273,16 @@ static constexpr PaintLayerGeneratorInfo generators[] = {
      .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
      .cpu_factor = &paint_layer_generator_dust_cpu_factor,
      .gpu_emit = &bke::paint_layers::paint_layer_generator_dust_gpu_emit},
+    {.subtype = MA_PAINT_LAYER_GENERATOR_MAGIC,
+     .name = "Magic",
+     .identifier = "MAGIC",
+     .menu_name = N_("Magic Layer"),
+     .description = N_("The Magic texture's own psychedelic colour, its mean through the ramp"),
+     .flags = PAINT_LAYER_GENERATOR_NO_NORMAL,
+     .cpu_factor = &paint_layer_generator_magic_cpu_factor,
+     .shader_node_type = SH_NODE_TEX_MAGIC,
+     .node_storage_init = &bke::paint_layers::paint_layer_generator_magic_storage_init,
+     .gpu_emit = &bke::paint_layers::paint_layer_generator_magic_gpu_emit},
 };
 
 const PaintLayerGeneratorInfo *BKE_paint_layers_generator_find(const int16_t subtype)

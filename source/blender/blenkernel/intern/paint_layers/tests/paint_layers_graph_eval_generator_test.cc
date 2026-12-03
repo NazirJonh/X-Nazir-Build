@@ -2016,6 +2016,45 @@ TEST_F(PaintLayersGraphEvalTest, dirt_without_a_bake_lays_nothing)
   EXPECT_TRUE(layers.is_empty());
 }
 
+TEST_F(PaintLayersGraphEvalTest, magic_parity_over_the_depth_and_the_distortion)
+{
+  MaterialPaintLayer *row = add_generator_layer("Magic", MA_PAINT_LAYER_GENERATOR_MAGIC);
+  ASSERT_NE(row, nullptr);
+  /* The pyramid is the library's own body both sides call, the placement the chain both apply:
+   * the parity is exact down to the float rounding of the same statements. */
+  const float tolerance = 1e-6f;
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+
+  const struct {
+    const char *what;
+    int param;
+    float value;
+  } vectors[] = {
+      {"depth flat", PAINT_LAYER_GEN_MAGIC_DEPTH, 0.0f},
+      {"depth deep", PAINT_LAYER_GEN_MAGIC_DEPTH, 10.0f},
+      {"distortion none", PAINT_LAYER_GEN_MAGIC_DISTORTION, 0.0f},
+      {"distortion wide", PAINT_LAYER_GEN_MAGIC_DISTORTION, 10.0f},
+      {"scale fine", PAINT_LAYER_GEN_SCALE, 0.5f},
+      {"scale coarse", PAINT_LAYER_GEN_SCALE, 20.0f},
+      {"offset", PAINT_LAYER_GEN_OFFSET_X, 0.25f},
+  };
+  for (const auto &vector : vectors) {
+    SCOPED_TRACE(vector.what);
+    /* The depth is an Int parameter of the schema, not a slider. */
+    if (vector.param == PAINT_LAYER_GEN_MAGIC_DEPTH) {
+      set_param_int(*row, vector.param, int(vector.value));
+    }
+    else {
+      set_param(*row, vector.param, vector.value);
+    }
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  set_param_int(*row, PAINT_LAYER_GEN_SEED, 1234);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param_int(*row, PAINT_LAYER_GEN_SPACE, PAINT_LAYER_GEN_SPACE_OBJECT);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
 /** \} */
 
 /** A 4x4 Non-Color byte atlas of one constant colour, the atlas a known-value read wants. */
@@ -2296,6 +2335,7 @@ TEST(generator_registry, matches_the_kind_schemas_and_the_rna_enum)
       {MA_PAINT_LAYER_GENERATOR_DIRT, "DIRT", "Dirt"},
       {MA_PAINT_LAYER_GENERATOR_EDGE_WEAR, "EDGE_WEAR", "Edge Wear"},
       {MA_PAINT_LAYER_GENERATOR_DUST, "DUST", "Dust"},
+      {MA_PAINT_LAYER_GENERATOR_MAGIC, "MAGIC", "Magic"},
   };
 
   const Span<const PaintLayerGeneratorInfo> generators = BKE_paint_layers_generator_all();

@@ -8,8 +8,8 @@
  * The scalar math of the procedural textures the shader nodes generate, moved out of the nodes'
  * multi-functions so that a second consumer -- the Paint Layers CPU composite -- reads the same
  * statements the generated shader tree does. A formula copied into the composite is a formula that
- * can drift from the node, and the two then disagree texel by texel; the Checker, Brick and Wave
- * patterns live here for that reason.
+ * can drift from the node, and the two then disagree texel by texel; the Checker, Brick, Magic and
+ * Wave patterns live here for that reason.
  *
  * The enumerations repeat the codes of #eNodeWave_Type and its friends, because this library does
  * not read DNA. The node files hold the `static_assert` that ties the two spellings of each code
@@ -96,6 +96,13 @@ float procedural_brick_factor(float3 vector,
                               int offset_frequency,
                               float squash_amount,
                               int squash_frequency);
+
+/**
+ * The Magic texture's per-texel colour: the sin/cos pyramid the node's multi-function walks, at
+ * \a vector already scaled -- the colour the Color socket shows and the Fac's mean of. The depth
+ * is the node's own \a depth storage, 0..10.
+ */
+float3 procedural_magic_color(float3 vector, float distortion, int depth);
 
 /**
  * The Wave texture's factor: the coordinate's distance along the bands (or from the rings' centre),

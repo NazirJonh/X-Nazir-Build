@@ -442,6 +442,23 @@ class GraphInterpreter {
                 (float(y) + 0.5f) / kGridSize + uv_offset_y,
                 0.0f,
                 1.0f};
+      case SH_NODE_TEX_MAGIC: {
+        /* The library's own pyramid -- the body the node's multi-function and the CPU composite
+         * both read -- at the wired vector, the scale and the distortion the row group carries. */
+        const NodeTexMagic *tex = static_cast<const NodeTexMagic *>(node.storage);
+        const RGBA vector = eval_socket(
+            *bke::node_find_socket(mutable_node, SOCK_IN, "Vector"_ustr));
+        const RGBA scale = eval_socket(*bke::node_find_socket(mutable_node, SOCK_IN, "Scale"_ustr));
+        const RGBA distortion = eval_socket(
+            *bke::node_find_socket(mutable_node, SOCK_IN, "Distortion"_ustr));
+        const float3 color = procedural_magic_color(
+            float3(vector.r, vector.g, vector.b) * scale.r, distortion.r, tex->depth);
+        if (STREQ(out_identifier, "Fac")) {
+          const float fac = (color.x + color.y + color.z) / 3.0f;
+          return {fac, fac, fac, fac};
+        }
+        return {color.x, color.y, color.z, 1.0f};
+      }
       case SH_NODE_TEX_WHITE_NOISE: {
         /* The deband's hash family at the reference texel, the W carrying which pass reads: a
          * noise stable for the texel, of the same shape the CPU composite lays. The shader itself

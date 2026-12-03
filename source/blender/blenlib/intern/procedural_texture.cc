@@ -114,6 +114,75 @@ float procedural_brick_factor(float3 vector,
   return (1.0f - tint_and_mortar.x) * (1.0f - tint_and_mortar.y);
 }
 
+float3 procedural_magic_color(float3 vector, float distortion, int depth)
+{
+  float x = std::sin((vector.x + vector.y + vector.z) * 5.0f);
+  float y = std::cos((-vector.x + vector.y - vector.z) * 5.0f);
+  float z = -std::cos((-vector.x - vector.y + vector.z) * 5.0f);
+
+  if (depth > 0) {
+    x *= distortion;
+    y *= distortion;
+    z *= distortion;
+    y = -std::cos(x - y + z);
+    y *= distortion;
+
+    if (depth > 1) {
+      x = std::cos(x - y - z);
+      x *= distortion;
+
+      if (depth > 2) {
+        z = std::sin(-x - y - z);
+        z *= distortion;
+
+        if (depth > 3) {
+          x = -std::cos(-x + y - z);
+          x *= distortion;
+
+          if (depth > 4) {
+            y = -std::sin(-x + y + z);
+            y *= distortion;
+
+            if (depth > 5) {
+              y = -std::cos(-x + y + z);
+              y *= distortion;
+
+              if (depth > 6) {
+                x = std::cos(x + y + z);
+                x *= distortion;
+
+                if (depth > 7) {
+                  z = std::sin(x + y - z);
+                  z *= distortion;
+
+                  if (depth > 8) {
+                    x = -std::cos(-x - y + z);
+                    x *= distortion;
+
+                    if (depth > 9) {
+                      y = -std::sin(x - y + z);
+                      y *= distortion;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (distortion != 0.0f) {
+    const float d = distortion * 2.0f;
+    x /= d;
+    y /= d;
+    z /= d;
+  }
+
+  return float3(0.5f - x, 0.5f - y, 0.5f - z);
+}
+
 float procedural_wave_factor(float3 vector,
                              float scale,
                              float distortion,

@@ -98,6 +98,12 @@ float paint_layer_generator_edge_wear_cpu_factor(const PaintMaterialCompositeGra
                                                  const float3 &coordinate);
 float paint_layer_generator_dust_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                             const float3 &coordinate);
+/**
+ * The Magic's CPU factor: the shared pyramid's colour's mean, the Fac the node's own socket
+ * gives, at the placed coordinate and the row's depth and distortion.
+ */
+float paint_layer_generator_magic_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                             const float3 &coordinate);
 
 /**
  * The registry's #PaintLayerGeneratorInfo::own_color for the Voronoi: the cell colour the pattern
@@ -113,8 +119,8 @@ namespace bke::paint_layers {
 /**
  * The storage of the one shader node a single-node pattern is, from the row's schema: the node's
  * own switches (the noise type, the Voronoi feature and metric, the brick's offsets, the wave's
- * directions and profile) that are storage rather than socket values. Defined in
- * `paint_layers_generate_build_generator.cc`, beside the node's creation; the registry's
+ * directions and profile, the Magic's depth) that are storage rather than socket values. Defined
+ * in `paint_layers_generate_build_generator.cc`, beside the node's creation; the registry's
  * #PaintLayerGeneratorInfo::node_storage_init entries point here.
  */
 void paint_layer_generator_noise_storage_init(bNode &pattern,
@@ -138,7 +144,7 @@ KindEmitResult paint_layer_generator_gradient_gpu_emit(PaintLayersTreeBuilder &b
                                                        const RowEmitContext &ctx);
 
 /**
- * The GPU emissions of the five single-node patterns: each table entry names its own, and each
+ * The GPU emissions of the six single-node patterns: each table entry names its own, and each
  * builds the placement chain and the one texture node its kind is, answering the ramp tail the
  * emissions share. A pattern is a height field like the Gradient, so every entry carries
  * #PAINT_LAYER_GENERATOR_NO_NORMAL the dispatch reads.
@@ -220,6 +226,15 @@ KindEmitResult paint_layer_generator_edge_wear_gpu_emit(PaintLayersTreeBuilder &
                                                         const RowEmitContext &ctx);
 KindEmitResult paint_layer_generator_dust_gpu_emit(PaintLayersTreeBuilder &builder,
                                                    const RowEmitContext &ctx);
+/**
+ * The Magic's storage: the pyramid's depth, the node's own switch. And the emission: the
+ * single-node pattern's Fac over the ramp tail, the Noise's own shape.
+ */
+void paint_layer_generator_magic_storage_init(bNode &pattern,
+                                              const MaterialPaintLayer &layer,
+                                              bool is_2d);
+KindEmitResult paint_layer_generator_magic_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                    const RowEmitContext &ctx);
 
 }  // namespace bke::paint_layers
 }  // namespace blender

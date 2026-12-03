@@ -1250,6 +1250,11 @@ enum eMaterialPaintLayerGenerator : int16_t {
    * the grunge noise. The compound dust settling upward or snow on the top faces needs.
    */
   MA_PAINT_LAYER_GENERATOR_DUST = 21,
+  /**
+   * The Magic texture's own psychedelic colour, read as the factor its Fac socket gives -- the
+   * mean of the colour -- through the ramp. A single texture node, like the Noise.
+   */
+  MA_PAINT_LAYER_GENERATOR_MAGIC = 22,
 };
 
 /**

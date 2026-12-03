@@ -7,6 +7,8 @@
 
 #include "BKE_texture.h"
 
+#include "BLI_procedural_texture.hh"
+
 #include "NOD_multi_function.hh"
 
 #include "UI_interface_layout.hh"
@@ -103,73 +105,10 @@ class MagicFunction : public mf::MultiFunction {
     const bool compute_factor = !r_fac.is_empty();
 
     mask.foreach_index([&](const int64_t i) {
-      const float3 co = vector[i] * scale[i];
-      const float distort = distortion[i];
-      float x = sinf((co[0] + co[1] + co[2]) * 5.0f);
-      float y = cosf((-co[0] + co[1] - co[2]) * 5.0f);
-      float z = -cosf((-co[0] - co[1] + co[2]) * 5.0f);
-
-      if (depth_ > 0) {
-        x *= distort;
-        y *= distort;
-        z *= distort;
-        y = -cosf(x - y + z);
-        y *= distort;
-
-        if (depth_ > 1) {
-          x = cosf(x - y - z);
-          x *= distort;
-
-          if (depth_ > 2) {
-            z = sinf(-x - y - z);
-            z *= distort;
-
-            if (depth_ > 3) {
-              x = -cosf(-x + y - z);
-              x *= distort;
-
-              if (depth_ > 4) {
-                y = -sinf(-x + y + z);
-                y *= distort;
-
-                if (depth_ > 5) {
-                  y = -cosf(-x + y + z);
-                  y *= distort;
-
-                  if (depth_ > 6) {
-                    x = cosf(x + y + z);
-                    x *= distort;
-
-                    if (depth_ > 7) {
-                      z = sinf(x + y - z);
-                      z *= distort;
-
-                      if (depth_ > 8) {
-                        x = -cosf(-x - y + z);
-                        x *= distort;
-
-                        if (depth_ > 9) {
-                          y = -sinf(x - y + z);
-                          y *= distort;
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (distort != 0.0f) {
-        const float d = distort * 2.0f;
-        x /= d;
-        y /= d;
-        z /= d;
-      }
-
-      r_color[i] = ColorGeometry4f(0.5f - x, 0.5f - y, 0.5f - z, 1.0f);
+      /* The pyramid is the library's own body -- the Paint Layers composite and the graph-eval
+       * fixture read the same statements, so the three cannot drift. */
+      const float3 color = procedural_magic_color(vector[i] * scale[i], distortion[i], depth_);
+      r_color[i] = ColorGeometry4f(color.x, color.y, color.z, 1.0f);
     });
     if (compute_factor) {
       mask.foreach_index_optimized<int64_t>([&](const int64_t i) {

@@ -844,6 +844,17 @@ enum PaintLayerGeneratorDustParam : int {
 };
 static_assert(PAINT_LAYER_GEN_DUST_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
 
+/** The positions of the Magic generator's parameters in its schema; the ramp is last. */
+enum PaintLayerGeneratorMagicParam : int {
+  /** The pyramid's depth, the node's own #NodeTexMagic::depth storage. */
+  PAINT_LAYER_GEN_MAGIC_DEPTH = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  /** The node's own Distortion input, the twist of the pyramid. */
+  PAINT_LAYER_GEN_MAGIC_DISTORTION,
+  PAINT_LAYER_GEN_MAGIC_RAMP,
+  PAINT_LAYER_GEN_MAGIC_PARAM_NUM,
+};
+static_assert(PAINT_LAYER_GEN_MAGIC_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
+
 /**
  * The levels tail every mesh-map and position generator shares: the pattern's value pushed into
  * a state by the balance, reshaped around the half by the contrast, then read through the

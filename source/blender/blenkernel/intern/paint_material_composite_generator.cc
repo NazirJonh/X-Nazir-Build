@@ -675,6 +675,18 @@ float paint_layer_generator_dust_cpu_factor(const PaintMaterialCompositeGradient
       gradient.params[PAINT_LAYER_GEN_DUST_INVERT] != 0.0f);
 }
 
+float paint_layer_generator_magic_cpu_factor(const PaintMaterialCompositeGradient &gradient,
+                                             const float3 &coordinate)
+{
+  const int depth = clamp_i(int(gradient.params[PAINT_LAYER_GEN_MAGIC_DEPTH]), 0, 10);
+  /* The Fac the node's own socket gives: the mean of the pyramid's colour. */
+  const float3 color = procedural_magic_color(
+      coordinate * gradient.params[PAINT_LAYER_GEN_SCALE],
+      gradient.params[PAINT_LAYER_GEN_MAGIC_DISTORTION],
+      depth);
+  return (color.x + color.y + color.z) / 3.0f;
+}
+
 float paint_layer_generator_facing_cpu_factor(const PaintMaterialCompositeGradient &gradient,
                                               const float3 &coordinate)
 {

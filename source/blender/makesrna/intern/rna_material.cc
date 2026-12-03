@@ -488,6 +488,11 @@ static const EnumPropertyItem rna_enum_material_paint_layer_generator_items[] = 
      0,
      "Dust",
      "The baked normals' facing settled by a grunge: dust upward, snow on the top faces"},
+    {MA_PAINT_LAYER_GENERATOR_MAGIC,
+     "MAGIC",
+     0,
+     "Magic",
+     "The Magic texture's own psychedelic colour, its mean through the ramp"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 

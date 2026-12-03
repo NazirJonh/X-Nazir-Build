@@ -652,6 +652,22 @@ static const PaintLayerKindParam dust_generator_params[] = {
 static_assert(std::size(dust_generator_params) == PAINT_LAYER_GEN_DUST_PARAM_NUM);
 static_assert(PAINT_LAYER_GEN_DUST_RAMP == int(std::size(dust_generator_params)) - 1);
 
+/* The Magic: the node's own depth storage, the node's own Distortion input, the ramp. The depth is
+ * chosen when the graph is built, so an edit of it is a shape edit. */
+static const PaintLayerKindParam magic_generator_params[] = {
+    GENERATOR_PLACEMENT_PARAMS(5.0f)
+    {"magic_depth",
+     "Depth",
+     2.0f,
+     0.0f,
+     10.0f,
+     PaintLayerKindParamType::Int},
+    {"magic_distortion", "Distortion", 1.0f, 0.0f, 10.0f},
+    {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
+};
+static_assert(std::size(magic_generator_params) == PAINT_LAYER_GEN_MAGIC_PARAM_NUM);
+static_assert(PAINT_LAYER_GEN_MAGIC_RAMP == int(std::size(magic_generator_params)) - 1);
+
 /* -------------------------------------------------------------------- */
 /** \name Generator parameters and the nodes they drive
  *
@@ -891,6 +907,11 @@ static const GeneratorSocketParam dust_generator_sockets[] = {
     {PAINT_LAYER_GEN_DUST_ALIGN, "Align"},
     {PAINT_LAYER_GEN_DUST_NOISE_MIX, "Noise Mix"}};
 
+static const GeneratorSocketParam magic_generator_sockets[] = {
+    {PAINT_LAYER_GEN_SCALE, "Scale"},
+    {PAINT_LAYER_GEN_MAGIC_DISTORTION, "Distortion"},
+};
+
 /** The sockets of the pattern's node that \a kind's parameters drive, and its conditional ones. */
 static void generator_socket_tables(const int kind,
                                     Span<const GeneratorSocketParam> &r_sockets,
@@ -983,6 +1004,11 @@ static void generator_socket_tables(const int kind,
     case MA_PAINT_LAYER_GENERATOR_DUST:
       r_sockets = Span<const GeneratorSocketParam>(
           dust_generator_sockets, std::size(dust_generator_sockets));
+      return;
+    case MA_PAINT_LAYER_GENERATOR_MAGIC:
+      /* The node's own Scale and Distortion inputs, the placement's scale driving the first. */
+      r_sockets = Span<const GeneratorSocketParam>(
+          magic_generator_sockets, std::size(magic_generator_sockets));
       return;
     default:
       return;
@@ -1222,6 +1248,17 @@ static const PaintLayerKindInfo generator_kinds[] = {
      paint_layer_all_roles,
      dust_generator_params,
      int(std::size(dust_generator_params)),
+     PAINT_LAYER_KIND_GENERATES,
+     false},
+    /* The Magic: the one texture node the single-node build answers with, its Fac -- the mean of
+     * the psychedelic colour -- through the ramp, like the Noise's own. */
+    {MA_PAINT_LAYER_SOURCE_GENERATOR,
+     MA_PAINT_LAYER_GENERATOR_MAGIC,
+     "Magic",
+     PaintLayerKindCategory::Source,
+     paint_layer_all_roles,
+     magic_generator_params,
+     int(std::size(magic_generator_params)),
      PAINT_LAYER_KIND_GENERATES,
      false},
 };

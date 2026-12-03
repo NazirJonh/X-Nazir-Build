@@ -94,7 +94,7 @@ KindEmitResult paint_layer_generator_gradient_gpu_emit(PaintLayersTreeBuilder &b
   return builder.gradient_source_emit(ctx);
 }
 
-/* The five single-node patterns: each entry of the table names its own emission, and the five
+/* The six single-node patterns: each entry of the table names its own emission, and the six
  * share the shape of one -- the pattern's factor over the ramp the channel reads -- with only the
  * answer the pattern's own node gives differing. The Voronoi branches once more, for the cell
  * colour it lays instead of an index into the band. */
@@ -126,6 +126,12 @@ KindEmitResult paint_layer_generator_checker_gpu_emit(PaintLayersTreeBuilder &bu
 
 KindEmitResult paint_layer_generator_wave_gpu_emit(PaintLayersTreeBuilder &builder,
                                                    const RowEmitContext &ctx)
+{
+  return generator_fac_pattern_gpu_emit(builder, ctx);
+}
+
+KindEmitResult paint_layer_generator_magic_gpu_emit(PaintLayersTreeBuilder &builder,
+                                                    const RowEmitContext &ctx)
 {
   return generator_fac_pattern_gpu_emit(builder, ctx);
 }
@@ -457,6 +463,14 @@ void paint_layer_generator_wave_storage_init(bNode &pattern,
   tex.rings_direction = int(
       paint_layer_kind_param_get(layer, PAINT_LAYER_GEN_WAVE_RINGS_DIRECTION));
   tex.wave_profile = int(paint_layer_kind_param_get(layer, PAINT_LAYER_GEN_WAVE_PROFILE));
+}
+
+void paint_layer_generator_magic_storage_init(bNode &pattern,
+                                              const MaterialPaintLayer &layer,
+                                              const bool /*is_2d*/)
+{
+  NodeTexMagic &tex = *static_cast<NodeTexMagic *>(pattern.storage);
+  tex.depth = clamp_i(int(paint_layer_kind_param_get(layer, PAINT_LAYER_GEN_MAGIC_DEPTH)), 0, 10);
 }
 
 /**

@@ -460,7 +460,7 @@ function(blender_add_lib__impl
 
   # Blender's dependency loops are longer than cmake expects and we need additional loops to
   # properly link.
-  set_property(TARGET ${name} APPEND PROPERTY LINK_INTERFACE_MULTIPLICITY 3)
+  set_property(TARGET ${name} APPEND PROPERTY LINK_INTERFACE_MULTIPLICITY 5)
 endfunction()
 
 

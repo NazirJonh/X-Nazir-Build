@@ -11,7 +11,15 @@ set(INC
   ..
 )
 
+# The Cycles modules have circular static-library dependencies (for example
+# `cycles_scene` and `cycles_bvh` call into `cycles_integrator` for shader
+# evaluation, while `cycles_integrator` depends on `cycles_scene`/`cycles_device`).
+# Wrap them in a linker rescan group so the cycle resolves regardless of ordering.
+# Without this the full Cycles test executables fail to link with undefined
+# `ccl::ShaderEval` (and friends). This mirrors the ordering already used for the
+# main `blender` executable.
 set(LIB
+  -Wl,--start-group
   cycles_kernel
   cycles_integrator
   cycles_scene
@@ -21,6 +29,7 @@ set(LIB
   cycles_subd
   cycles_device
   cycles_util
+  -Wl,--end-group
 )
 cycles_external_libraries_append(LIB)
 

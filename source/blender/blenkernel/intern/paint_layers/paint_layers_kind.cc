@@ -2033,6 +2033,80 @@ void paint_layer_kind_params_init(MaterialPaintLayer &row)
   }
 }
 
+void BKE_paint_layers_generator_global_params_migrate(MaterialPaintLayer &row)
+{
+  if (row.source != MA_PAINT_LAYER_SOURCE_GENERATOR) {
+    return;
+  }
+  const PaintLayerKindInfo *info = paint_layer_kind_of(row);
+  if (info == nullptr) {
+    return;
+  }
+  /* Only a kind carrying the current Global block needs the migration: a kind without
+   * `global_invert` predates the block or has none, and its other parameters are unchanged. */
+  bool has_global_invert = false;
+  for (const int i : IndexRange(info->params_num)) {
+    if (STREQ(info->params[i].name, "global_invert")) {
+      has_global_invert = true;
+      break;
+    }
+  }
+  if (!has_global_invert) {
+    return;
+  }
+  IDProperty *group = row.system_properties;
+  if (group != nullptr && group->type == IDP_GROUP &&
+      IDP_GetPropertyFromGroup(group, "global_invert") != nullptr)
+  {
+    /* A row that already carries the new parameter was written by the current schema. */
+    return;
+  }
+
+  const int kind = paint_layer_generator_kind_of(row);
+  if (kind == MA_PAINT_LAYER_GENERATOR_CURVATURE) {
+    /* The old Curvature slider ran -1..1 with zero neutral; the SP one runs 0..1 with 0.5
+     * neutral. The affine move keeps the old value's meaning (0 -> 0.5, 1 -> 1, -1 -> 0). */
+    const IDProperty *balance = (group != nullptr && group->type == IDP_GROUP) ?
+                                    IDP_GetPropertyFromGroup(group, "global_balance") :
+                                    nullptr;
+    if (balance != nullptr && balance->type == IDP_FLOAT) {
+      const float old_balance = IDP_float_get(balance);
+      paint_layer_kind_param_set(row,
+                                 PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE,
+                                 clamp_f(0.5f + 0.5f * old_balance, 0.0f, 1.0f));
+    }
+  }
+  else if (ELEM(kind,
+                MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION,
+                MA_PAINT_LAYER_GENERATOR_EDGE,
+                MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM,
+                MA_PAINT_LAYER_GENERATOR_THICKNESS,
+                MA_PAINT_LAYER_GENERATOR_UV_BORDER))
+  {
+    /* The map family's old tail was additive `brightness` (0 neutral) plus `contrast` around the
+     * half with one neutral. The SP tail is the 0.5-neutral balance and the 0-neutral contrast. */
+    const IDProperty *brightness = (group != nullptr && group->type == IDP_GROUP) ?
+                                       IDP_GetPropertyFromGroup(group, "brightness") :
+                                       nullptr;
+    if (brightness != nullptr && brightness->type == IDP_FLOAT) {
+      paint_layer_kind_param_set(row,
+                                 PAINT_LAYER_GEN_MESH_MAP_BALANCE,
+                                 clamp_f(0.5f + 0.5f * IDP_float_get(brightness), 0.0f, 1.0f));
+    }
+    const IDProperty *contrast = (group != nullptr && group->type == IDP_GROUP) ?
+                                     IDP_GetPropertyFromGroup(group, "contrast") :
+                                     nullptr;
+    if (contrast != nullptr && contrast->type == IDP_FLOAT) {
+      paint_layer_kind_param_set(row,
+                                 PAINT_LAYER_GEN_MESH_MAP_CONTRAST,
+                                 clamp_f((IDP_float_get(contrast) - 1.0f) / 3.0f, 0.0f, 1.0f));
+    }
+  }
+
+  /* Seed every parameter the current schema added -- `global_invert` marks the row as migrated. */
+  paint_layer_kind_params_init(row);
+}
+
 bool paint_layer_kind_param_set(MaterialPaintLayer &row, const int index, const float value)
 {
   const PaintLayerKindParam *param = kind_param_find(row, index);

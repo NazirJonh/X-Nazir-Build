@@ -1104,12 +1104,12 @@ TEST_F(PaintLayersGraphEvalTest, curvature_parity_without_levels_falls_back_to_t
     set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, blur);
     expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
   }
-  for (const float balance : {0.5f, -0.5f, 1.0f, -1.0f}) {
+  for (const float balance : {0.5f, 0.25f, 1.0f, 0.0f}) {
     SCOPED_TRACE(testing::Message() << "balance " << balance);
     set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, balance);
     expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
   }
-  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.0f);
+  set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.5f);
   set_param(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST, 1.0f);
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
 }
@@ -1199,10 +1199,10 @@ TEST_F(PaintLayersGraphEvalTest, curvature_parity_over_the_global_blur_balance_a
       {"blur half", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 0.5f},
       {"blur full", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 1.0f},
       {"blur off", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR, 0.0f},
-      {"balance +0.5", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.5f},
-      {"balance -0.5", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, -0.5f},
-      {"balance +1", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 1.0f},
-      {"balance -1", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, -1.0f},
+      {"balance 0.75", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.75f},
+      {"balance 0.25", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.25f},
+      {"balance 1", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 1.0f},
+      {"balance 0", PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.0f},
       {"contrast 0.5", PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST, 0.5f},
       {"contrast 1", PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST, 1.0f},
   };
@@ -1353,7 +1353,7 @@ TEST_F(PaintLayersGraphEvalTest, curvature_defaults_match_the_bake)
   ASSERT_EQ(int(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MODE)),
             int(PAINT_LAYER_GEN_CURVATURE_MODE_EDGES));
   ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR), 0.0f);
-  ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE), 0.0f);
+  ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE), 0.5f);
   ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST), 0.0f);
   ASSERT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY),
                   0.0f);
@@ -1365,6 +1365,8 @@ TEST_F(PaintLayersGraphEvalTest, curvature_defaults_match_the_bake)
   const float global_contrast = paint_layer_kind_param_get(
       *row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST);
   const bool invert = paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_INVERT) != 0.0f;
+  const bool global_invert = paint_layer_kind_param_get(
+                                 *row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_INVERT) != 0.0f;
   float weights[PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM];
   for (const int i : IndexRange(PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM)) {
     weights[i] = paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_SHARP + i);
@@ -1382,14 +1384,15 @@ TEST_F(PaintLayersGraphEvalTest, curvature_defaults_match_the_bake)
       for (float &value : responses) {
         value = response;
       }
-      const float expected = paint_layer_generator_curvature_range_remap(
+      const float expected = paint_layer_generator_global_apply(
           paint_layer_generator_levels_apply(paint_layer_generator_curvature_factor(
                                                  responses, weights, mode),
                                              brightness,
                                              contrast,
                                              invert),
           balance,
-          global_contrast);
+          global_contrast,
+          global_invert);
       float rgba[4];
       ASSERT_TRUE(sample_cpu_factor(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, x, y, rgba));
       EXPECT_NEAR(rgba[0], expected, 1e-5f) << "texel " << x << "," << y;
@@ -1498,7 +1501,7 @@ TEST_F(PaintLayersGraphEvalTest, curvature_new_params_are_value_inputs)
   EXPECT_EQ(int(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MODE)),
             int(PAINT_LAYER_GEN_CURVATURE_MODE_EDGES));
   EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR), 0.0f);
-  EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE), 0.0f);
+  EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE), 0.5f);
   EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST), 0.0f);
   EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY), 0.0f);
   EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_MICRO_RADIUS), 0.005f);
@@ -1639,9 +1642,9 @@ TEST_F(PaintLayersGraphEvalTest, object_random_vector_atlas_parity)
       *this->ma, MA_MESH_MAP_ID_OBJECT, add_float_atlas(*this->bmain, "FloatObjectID", colored)));
   const float tolerance = 1e-5f;
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
-  set_param(*row, PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS, -0.2f);
+  set_param(*row, PAINT_LAYER_GEN_MESH_MAP_BALANCE, 0.3f);
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
-  set_param(*row, PAINT_LAYER_GEN_MESH_MAP_CONTRAST, 3.0f);
+  set_param(*row, PAINT_LAYER_GEN_MESH_MAP_CONTRAST, 0.5f);
   expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
 }
 
@@ -1675,10 +1678,14 @@ static void expect_mesh_map_parity(PaintLayersGraphEvalTest &fixture,
     int param;
     float value;
   } vectors[] = {
-      {"brightness full", PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS, 1.0f},
-      {"brightness low", PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS, -1.0f},
+      {"balance high", PAINT_LAYER_GEN_MESH_MAP_BALANCE, 1.0f},
+      {"balance low", PAINT_LAYER_GEN_MESH_MAP_BALANCE, 0.0f},
       {"contrast flat", PAINT_LAYER_GEN_MESH_MAP_CONTRAST, 0.0f},
-      {"contrast hard", PAINT_LAYER_GEN_MESH_MAP_CONTRAST, 4.0f},
+      {"contrast hard", PAINT_LAYER_GEN_MESH_MAP_CONTRAST, 1.0f},
+      {"local blur half", PAINT_LAYER_GEN_MESH_MAP_BLUR, 2.0f},
+      {"global blur half", PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BLUR, 0.5f},
+      {"global balance high", PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BALANCE, 1.0f},
+      {"global contrast hard", PAINT_LAYER_GEN_MESH_MAP_GLOBAL_CONTRAST, 1.0f},
       {"scale half", PAINT_LAYER_GEN_SCALE, 0.5f},
       {"offset", PAINT_LAYER_GEN_OFFSET_X, 0.25f},
   };
@@ -1688,6 +1695,10 @@ static void expect_mesh_map_parity(PaintLayersGraphEvalTest &fixture,
     expect_parity(fixture, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
   }
   fixture.set_param_int(*row, PAINT_LAYER_GEN_MESH_MAP_INVERT, 1);
+  expect_parity(fixture, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  fixture.set_param_int(*row, PAINT_LAYER_GEN_MESH_MAP_GLOBAL_INVERT, 1);
+  expect_parity(fixture, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  fixture.set_param_int(*row, PAINT_LAYER_GEN_MESH_MAP_GLOBAL_INVERT, 0);
   expect_parity(fixture, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
   fixture.set_param_int(*row, PAINT_LAYER_GEN_SEED, 1234);
   expect_parity(fixture, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
@@ -1711,6 +1722,56 @@ TEST_F(PaintLayersGraphEvalTest, edge_parity_over_the_levels)
                          MA_PAINT_LAYER_GENERATOR_EDGE,
                          add_curvature_atlas(*this->bmain),
                          MA_MESH_MAP_EDGE);
+}
+
+/** The global range remap and inversion over a mesh-map kind: the CPU and the graph have to agree
+ * on both the 0.5-neutral balance and the extreme ranges. */
+TEST_F(PaintLayersGraphEvalTest, generator_global_balance_contrast_parity)
+{
+  MaterialPaintLayer *row = add_generator_layer("AO", MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(
+      *this->ma, MA_MESH_MAP_AO, add_curvature_atlas(*this->bmain)));
+  const float tolerance = 1e-5f;
+  for (const float balance : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f}) {
+    SCOPED_TRACE(testing::Message() << "global balance " << balance);
+    set_param(*row, PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BALANCE, balance);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+  set_param(*row, PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BALANCE, 0.5f);
+  for (const float contrast : {0.0f, 0.5f, 1.0f}) {
+    SCOPED_TRACE(testing::Message() << "global contrast " << contrast);
+    set_param(*row, PAINT_LAYER_GEN_MESH_MAP_GLOBAL_CONTRAST, contrast);
+    expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  }
+}
+
+TEST_F(PaintLayersGraphEvalTest, generator_global_invert_parity)
+{
+  MaterialPaintLayer *row = add_generator_layer("AO", MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION);
+  ASSERT_NE(row, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(
+      *this->ma, MA_MESH_MAP_AO, add_curvature_atlas(*this->bmain)));
+  const float tolerance = 1e-5f;
+  set_param_int(*row, PAINT_LAYER_GEN_MESH_MAP_GLOBAL_INVERT, 1);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param_int(*row, PAINT_LAYER_GEN_MESH_MAP_GLOBAL_INVERT, 0);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+}
+
+/** The same global tail on a procedural kind: the 9-tap blur shifts the pattern coordinate before
+ * placement, so a non-zero blur has to match the CPU factor there too. */
+TEST_F(PaintLayersGraphEvalTest, generator_global_blur_parity_on_a_procedural_kind)
+{
+  MaterialPaintLayer *row = add_generator_layer("Noise", MA_PAINT_LAYER_GENERATOR_NOISE);
+  ASSERT_NE(row, nullptr);
+  const float tolerance = 1e-5f;
+  set_param(*row, PAINT_LAYER_GEN_NOISE_GLOBAL_BLUR, 0.5f);
+  set_param(*row, PAINT_LAYER_GEN_NOISE_GLOBAL_BALANCE, 0.75f);
+  set_param(*row, PAINT_LAYER_GEN_NOISE_GLOBAL_CONTRAST, 0.5f);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
+  set_param_int(*row, PAINT_LAYER_GEN_NOISE_GLOBAL_INVERT, 1);
+  expect_parity(*this, PAINT_MATERIAL_CHANNEL_BASE_COLOR, tolerance);
 }
 
 /* -------------------------------------------------------------------- */

@@ -477,10 +477,11 @@ float paint_layer_generator_curvature_cpu_factor(const PaintMaterialCompositeGra
   else {
     curvature = curvature_factor_at(gradient, coordinate);
   }
-  return paint_layer_generator_curvature_range_remap(
+  return paint_layer_generator_global_apply(
       curvature,
       gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE],
-      gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST]);
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_INVERT] != 0.0f);
 }
 
 /**
@@ -499,21 +500,40 @@ static float generator_mesh_map_factor(const PaintMaterialCompositeGradient &gra
   if (atlas == nullptr || atlas->channels.is_empty() || atlas->width <= 0 || atlas->height <= 0) {
     return 0.0f;
   }
+  const auto sample_value = [&](const float u, const float v) -> float {
+    if (mean_rgb) {
+      const float r = mesh_map_atlas_sample(*atlas, u, v, 0);
+      const float g = mesh_map_atlas_sample(*atlas, u, v, 1);
+      const float b = mesh_map_atlas_sample(*atlas, u, v, 2);
+      return (r + g + b) / 3.0f;
+    }
+    return mesh_map_atlas_sample(*atlas, u, v, 0);
+  };
+
+  /* The local blur: a 3x3 average of the atlas read, one local radius/2 apart, before the local
+   * balance/contrast remap. At zero the texel is read once. */
+  const float blur = gradient.params[PAINT_LAYER_GEN_MESH_MAP_BLUR];
   float value;
-  if (mean_rgb) {
-    const float r = mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 0);
-    const float g = mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 1);
-    const float b = mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 2);
-    value = (r + g + b) / 3.0f;
+  if (blur > 0.0f) {
+    const float step = paint_layer_generator_local_blur_radius(blur) * 0.5f;
+    float sum = 0.0f;
+    for (const int dy : {-1, 0, 1}) {
+      for (const int dx : {-1, 0, 1}) {
+        sum += sample_value(coordinate.x + float(dx) * step, coordinate.y + float(dy) * step);
+      }
+    }
+    value = sum / 9.0f;
   }
   else {
-    value = mesh_map_atlas_sample(*atlas, coordinate.x, coordinate.y, 0);
+    value = sample_value(coordinate.x, coordinate.y);
   }
-  return paint_layer_generator_levels_apply(
+
+  value = paint_layer_generator_curvature_range_remap(
       value,
-      gradient.params[PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS],
-      gradient.params[PAINT_LAYER_GEN_MESH_MAP_CONTRAST],
-      gradient.params[PAINT_LAYER_GEN_MESH_MAP_INVERT] != 0.0f);
+      paint_layer_generator_balance01_to_remap(
+          gradient.params[PAINT_LAYER_GEN_MESH_MAP_BALANCE]),
+      gradient.params[PAINT_LAYER_GEN_MESH_MAP_CONTRAST]);
+  return (gradient.params[PAINT_LAYER_GEN_MESH_MAP_INVERT] != 0.0f) ? 1.0f - value : value;
 }
 
 float paint_layer_generator_ambient_occlusion_cpu_factor(
@@ -1052,6 +1072,47 @@ bool BKE_paint_material_generator_sample(const PaintMaterialCompositeGradient &g
   return BKE_paint_material_generator_sample_coordinate(generator, coordinate, r_rgba);
 }
 
+/**
+ * The factor before the ramp at \a coordinate: the placement chain and the kind's own CPU formula,
+ * without the shared global tail. The 9-tap global blur calls this at its shifted raw
+ * coordinates, so the offset lands before placement and the pattern moves in its own space.
+ */
+static float generator_factor_at(const PaintMaterialCompositeGradient &generator,
+                                 const float3 &coordinate)
+{
+  const bool is_gradient = generator.subtype == MA_PAINT_LAYER_GENERATOR_GRADIENT;
+  const PaintLayerGeneratorInfo *entry = BKE_paint_layers_generator_find(generator.subtype);
+  const bool placed_by_kind = entry != nullptr &&
+                              (entry->flags & PAINT_LAYER_GENERATOR_NO_PLACEMENT) == 0;
+  const float3 placed = (is_gradient || !placed_by_kind) ?
+                            coordinate :
+                            paint_layer_generator_coordinate(
+                                coordinate,
+                                paint_layer_generator_scale_y_ratio(
+                                    generator.params[PAINT_LAYER_GEN_SCALE],
+                                    generator.params[PAINT_LAYER_GEN_SCALE_Y],
+                                    generator.params[PAINT_LAYER_GEN_SCALE_LOCK] != 0.0f),
+                                generator.params[PAINT_LAYER_GEN_ROTATION],
+                                generator.params[PAINT_LAYER_GEN_OFFSET_X],
+                                generator.params[PAINT_LAYER_GEN_OFFSET_Y],
+                                int(generator.params[PAINT_LAYER_GEN_SEED]));
+  float t;
+  if (entry != nullptr && entry->cpu_factor != nullptr) {
+    t = entry->cpu_factor(generator, placed);
+    if (!is_gradient) {
+      t = clamp_f(t, 0.0f, 1.0f);
+    }
+  }
+  else if (entry != nullptr) {
+    t = 0.0f;
+  }
+  else {
+    BLI_assert_msg(false, "Unknown paint layer generator subtype");
+    t = BKE_paint_layers_gradient_factor(generator.payload, coordinate);
+  }
+  return t;
+}
+
 bool BKE_paint_material_generator_sample_coordinate(const PaintMaterialCompositeGradient &generator,
                                                     const float3 &coordinate,
                                                     float r_rgba[4])
@@ -1082,7 +1143,43 @@ bool BKE_paint_material_generator_sample_coordinate(const PaintMaterialComposite
                                 int(generator.params[PAINT_LAYER_GEN_SEED]));
   float t;
   if (entry != nullptr && entry->cpu_factor != nullptr) {
-    t = entry->cpu_factor(generator, placed);
+    const int kind = int(generator.subtype);
+    /* The Curvature factors its own global tail in its CPU formula; every other pattern gets the
+     * shared one around the raw factor here, so the 9-tap blur shifts the coordinate before
+     * placement and the range remap and inversion read the finished factor. */
+    if (!is_gradient && kind != MA_PAINT_LAYER_GENERATOR_CURVATURE) {
+      const PaintLayerGeneratorGlobalParamIndices global =
+          paint_layer_generator_global_param_indices(kind);
+      if (global.blur >= 0) {
+        const float blur = std::clamp(generator.params[global.blur], 0.0f, 1.0f);
+        if (blur > 0.0f) {
+          const float step = blur * PAINT_LAYER_GEN_GLOBAL_BLUR_RADIUS_UV * 0.5f;
+          float sum = 0.0f;
+          for (const int dy : {-1, 0, 1}) {
+            for (const int dx : {-1, 0, 1}) {
+              sum += generator_factor_at(
+                  generator,
+                  coordinate + float3(float(dx) * step, float(dy) * step, 0.0f));
+            }
+          }
+          t = sum / 9.0f;
+        }
+        else {
+          t = generator_factor_at(generator, coordinate);
+        }
+        t = paint_layer_generator_global_apply(
+            t,
+            generator.params[global.balance],
+            generator.params[global.contrast],
+            generator.params[global.invert] != 0.0f);
+      }
+      else {
+        t = entry->cpu_factor(generator, placed);
+      }
+    }
+    else {
+      t = entry->cpu_factor(generator, placed);
+    }
     if (!is_gradient) {
       /* A pattern's factor is a ramp position, and the ramp reads 0..1; the Gradient's line is
        * left alone, its own ramp lays the whole of it. */

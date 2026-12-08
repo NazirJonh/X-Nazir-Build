@@ -94,6 +94,35 @@ KindEmitResult paint_layer_generator_gradient_gpu_emit(PaintLayersTreeBuilder &b
   return builder.gradient_source_emit(ctx);
 }
 
+/**
+ * The ramp emission of a pattern wrapped in the shared global tail: \a factor_at rebuilds the
+ * pattern factor at a raw-coordinate offset for the 9-tap blur, and the finished factor is
+ * range-remapped and inverted before the ramp. At a zero blur the helper reads \a pattern as it is
+ * and lays no tap nodes.
+ */
+static KindEmitResult generator_global_emit(
+    PaintLayersTreeBuilder &builder,
+    const RowEmitContext &ctx,
+    const GeneratorFactor &pattern,
+    FunctionRef<GeneratorFactor(const NodeOutput &offset)> factor_at)
+{
+  Vector<bNode *> nodes_made;
+  const NodeOutput factor = builder.generator_global_tail_ensure(
+      ctx.tree,
+      ctx.group,
+      ctx.layer,
+      pattern.factor,
+      [&](const NodeOutput &offset) -> NodeOutput { return factor_at(offset).factor; },
+      nodes_made);
+  if (factor.socket == nullptr) {
+    return {};
+  }
+  GeneratorFactor wrapped;
+  wrapped.factor = factor;
+  wrapped.color = pattern.color;
+  return builder.generator_ramp_emit(ctx, wrapped);
+}
+
 /* The six single-node patterns: each entry of the table names its own emission, and the six
  * share the shape of one -- the pattern's factor over the ramp the channel reads -- with only the
  * answer the pattern's own node gives differing. The Voronoi branches once more, for the cell
@@ -109,7 +138,14 @@ static KindEmitResult generator_fac_pattern_gpu_emit(PaintLayersTreeBuilder &bui
   if (pattern.factor.socket == nullptr) {
     return {};
   }
-  return builder.generator_ramp_emit(ctx, pattern);
+  return generator_global_emit(
+      builder,
+      ctx,
+      pattern,
+      [&](const NodeOutput &offset) {
+        return builder.generator_pattern_factor_ensure(
+            ctx.tree, ctx.group, ctx.layer, "Fac", &offset);
+      });
 }
 
 KindEmitResult paint_layer_generator_noise_gpu_emit(PaintLayersTreeBuilder &builder,
@@ -145,7 +181,13 @@ KindEmitResult paint_layer_generator_brick_gpu_emit(PaintLayersTreeBuilder &buil
   if (pattern.factor.socket == nullptr) {
     return {};
   }
-  return builder.generator_ramp_emit(ctx, pattern);
+  return generator_global_emit(builder,
+                               ctx,
+                               pattern,
+                               [&](const NodeOutput &offset) {
+                                 return builder.generator_brick_factor_ensure(
+                                     ctx.tree, ctx.group, ctx.layer, &offset);
+                               });
 }
 
 KindEmitResult paint_layer_generator_voronoi_gpu_emit(PaintLayersTreeBuilder &builder,
@@ -164,7 +206,13 @@ KindEmitResult paint_layer_generator_voronoi_gpu_emit(PaintLayersTreeBuilder &bu
   {
     return builder.generator_own_color_emit(ctx, pattern);
   }
-  return builder.generator_ramp_emit(ctx, pattern);
+  return generator_global_emit(builder,
+                               ctx,
+                               pattern,
+                               [&](const NodeOutput &offset) {
+                                 return builder.generator_voronoi_factor_ensure(
+                                     ctx.tree, ctx.group, ctx.layer, &offset);
+                               });
 }
 
 /** \} */
@@ -550,7 +598,8 @@ bNode *PaintLayersTreeBuilder::generator_placed_coordinate_ensure(
     LayerGroup &group,
     const MaterialPaintLayer &layer,
     const int space,
-    Vector<bNode *> &r_nodes_made)
+    Vector<bNode *> &r_nodes_made,
+    const NodeOutput *raw_offset)
 {
   /* A kind that does not place reads its raw coordinate: the atlas lives in the stack's UV and the
    * pattern's own transform applies its sliders itself. The pass-through keeps the Vector output
@@ -564,12 +613,14 @@ bNode *PaintLayersTreeBuilder::generator_placed_coordinate_ensure(
     if (coordinate == nullptr) {
       return nullptr;
     }
+    /* A global-blur tap shifts the raw coordinate before the pattern's own transform, so the
+     * atlas/UV read and the compound noise both move with it. */
     return vector_math_node_add(tree,
                                 grid_,
                                 r_nodes_made,
                                 NODE_VECTOR_MATH_ADD,
                                 {coord, coordinate},
-                                {});
+                                (raw_offset != nullptr) ? *raw_offset : NodeOutput{});
   }
   const auto placement_socket = [&](const Map<const MaterialPaintLayer *,
                                               bNodeTreeInterfaceSocket *> &inputs) -> bNodeSocket *
@@ -594,8 +645,22 @@ bNode *PaintLayersTreeBuilder::generator_placed_coordinate_ensure(
   {
     return nullptr;
   }
+  /* A global-blur tap shifts the raw coordinate before the placement, so the pattern is sampled at
+   * the offset in its own space rather than at a moved placed point. */
+  bNode *raw_node = coord;
+  bNodeSocket *raw_socket = coordinate;
+  if (raw_offset != nullptr && raw_offset->socket != nullptr) {
+    bNode *shifted = vector_math_node_add(
+        tree, grid_, r_nodes_made, NODE_VECTOR_MATH_ADD, {coord, coordinate}, *raw_offset);
+    bNodeSocket *shifted_out = (shifted != nullptr) ? socket_out(*shifted, "Vector") : nullptr;
+    if (shifted_out == nullptr) {
+      return nullptr;
+    }
+    raw_node = shifted;
+    raw_socket = shifted_out;
+  }
   const MappingChain chain = mapping_chain_add(
-      tree, *coord, *coordinate, group.group_input, offset, scale, rotation);
+      tree, *raw_node, *raw_socket, group.group_input, offset, scale, rotation);
   if (chain.rotate == nullptr || chain.mapping == nullptr) {
     return nullptr;
   }
@@ -627,7 +692,8 @@ bNode *PaintLayersTreeBuilder::generator_placed_coordinate_ensure(
 bNode *PaintLayersTreeBuilder::generator_pattern_build(bNodeTree &tree,
                                                        LayerGroup &group,
                                                        const MaterialPaintLayer &layer,
-                                                       Vector<bNode *> &r_nodes_made)
+                                                       Vector<bNode *> &r_nodes_made,
+                                                       const NodeOutput *raw_offset)
 {
   /* A row whose kind schema this build does not know has no pattern to make: the same skip the
    * composite applies, and the same "visible but empty" state. */
@@ -639,7 +705,7 @@ bNode *PaintLayersTreeBuilder::generator_pattern_build(bNodeTree &tree,
   const int space = paint_layer_generator_space_of(layer);
 
   bNode *placed_node = this->generator_placed_coordinate_ensure(
-      tree, group, layer, space, r_nodes_made);
+      tree, group, layer, space, r_nodes_made, raw_offset);
   bNodeSocket *placed = (placed_node != nullptr) ? socket_out(*placed_node, "Vector") : nullptr;
   if (placed == nullptr) {
     return nullptr;
@@ -679,10 +745,16 @@ bNode *PaintLayersTreeBuilder::generator_pattern_build(bNodeTree &tree,
 }
 
 GeneratorFactor PaintLayersTreeBuilder::generator_pattern_factor_ensure(
-    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer, const char *factor_socket)
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    const char *factor_socket,
+    const NodeOutput *raw_offset)
 {
-  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
-    return *cached;
+  if (raw_offset == nullptr) {
+    if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+      return *cached;
+    }
   }
   Vector<bNode *> nodes_made;
   const auto discard = [&]() -> GeneratorFactor {
@@ -690,7 +762,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_pattern_factor_ensure(
     return {};
   };
 
-  bNode *pattern = this->generator_pattern_build(tree, group, layer, nodes_made);
+  bNode *pattern = this->generator_pattern_build(tree, group, layer, nodes_made, raw_offset);
   if (pattern == nullptr) {
     return discard();
   }
@@ -699,17 +771,19 @@ GeneratorFactor PaintLayersTreeBuilder::generator_pattern_factor_ensure(
   if (out.factor.socket == nullptr) {
     return discard();
   }
-  generator_factors_.add(&layer, out);
+  if (raw_offset == nullptr) {
+    generator_factors_.add(&layer, out);
+  }
   return out;
 }
 
-GeneratorFactor PaintLayersTreeBuilder::generator_brick_factor_ensure(bNodeTree &tree,
-                                                                      LayerGroup &group,
-                                                                      const MaterialPaintLayer
-                                                                          &layer)
+GeneratorFactor PaintLayersTreeBuilder::generator_brick_factor_ensure(
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer, const NodeOutput *raw_offset)
 {
-  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
-    return *cached;
+  if (raw_offset == nullptr) {
+    if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+      return *cached;
+    }
   }
   Vector<bNode *> nodes_made;
   const auto discard = [&]() -> GeneratorFactor {
@@ -717,7 +791,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_brick_factor_ensure(bNodeTree 
     return {};
   };
 
-  bNode *pattern = this->generator_pattern_build(tree, group, layer, nodes_made);
+  bNode *pattern = this->generator_pattern_build(tree, group, layer, nodes_made, raw_offset);
   if (pattern == nullptr) {
     return discard();
   }
@@ -747,15 +821,19 @@ GeneratorFactor PaintLayersTreeBuilder::generator_brick_factor_ensure(bNodeTree 
   if (out.factor.socket == nullptr) {
     return discard();
   }
-  generator_factors_.add(&layer, out);
+  if (raw_offset == nullptr) {
+    generator_factors_.add(&layer, out);
+  }
   return out;
 }
 
 GeneratorFactor PaintLayersTreeBuilder::generator_voronoi_factor_ensure(
-    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer, const NodeOutput *raw_offset)
 {
-  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
-    return *cached;
+  if (raw_offset == nullptr) {
+    if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+      return *cached;
+    }
   }
   Vector<bNode *> nodes_made;
   const auto discard = [&]() -> GeneratorFactor {
@@ -763,7 +841,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_voronoi_factor_ensure(
     return {};
   };
 
-  bNode *pattern = this->generator_pattern_build(tree, group, layer, nodes_made);
+  bNode *pattern = this->generator_pattern_build(tree, group, layer, nodes_made, raw_offset);
   if (pattern == nullptr) {
     return discard();
   }
@@ -799,7 +877,9 @@ GeneratorFactor PaintLayersTreeBuilder::generator_voronoi_factor_ensure(
   if (out.factor.socket == nullptr) {
     return discard();
   }
-  generator_factors_.add(&layer, out);
+  if (raw_offset == nullptr) {
+    generator_factors_.add(&layer, out);
+  }
   return out;
 }
 
@@ -854,14 +934,19 @@ KindEmitResult PaintLayersTreeBuilder::generator_own_color_emit(const RowEmitCon
 /** \} */
 
 GeneratorFactor PaintLayersTreeBuilder::generator_compound_factor_ensure(
-    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    const NodeOutput *raw_offset)
 {
   const PaintLayerGeneratorInfo *info = BKE_paint_layers_generator_of(layer);
   if (info == nullptr || !paint_layer_generator_is_compound(info->subtype)) {
     return {};
   }
-  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
-    return *cached;
+  if (raw_offset == nullptr) {
+    if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+      return *cached;
+    }
   }
   const int space = paint_layer_generator_space_of(layer);
   const bool is_2d = space == MA_PAINT_LAYER_GRADIENT_SPACE_UV;
@@ -907,7 +992,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_compound_factor_ensure(
    * the pattern's Vector socket would have been, so a row of a compound kind and a row of a node
    * kind stand in the same place in the row's graph. */
   bNode *placed_node = this->generator_placed_coordinate_ensure(
-      tree, group, layer, space, nodes_made);
+      tree, group, layer, space, nodes_made, raw_offset);
   bNodeSocket *placed = (placed_node != nullptr) ? socket_out(*placed_node, "Vector") : nullptr;
   if (placed == nullptr) {
     return discard();
@@ -988,7 +1073,9 @@ GeneratorFactor PaintLayersTreeBuilder::generator_compound_factor_ensure(
       out.color = {instance, color};
     }
   }
-  generator_factors_.add(&layer, out);
+  if (raw_offset == nullptr) {
+    generator_factors_.add(&layer, out);
+  }
   return out;
 }
 
@@ -1002,7 +1089,13 @@ static KindEmitResult generator_group_gpu_emit(PaintLayersTreeBuilder &builder,
   if (pattern.factor.socket == nullptr) {
     return {};
   }
-  return builder.generator_ramp_emit(ctx, pattern);
+  return generator_global_emit(builder,
+                               ctx,
+                               pattern,
+                               [&](const NodeOutput &offset) {
+                                 return builder.generator_compound_factor_ensure(
+                                     ctx.tree, ctx.group, ctx.layer, &offset);
+                               });
 }
 
 KindEmitResult paint_layer_generator_scratches_gpu_emit(PaintLayersTreeBuilder &builder,
@@ -1040,7 +1133,13 @@ KindEmitResult paint_layer_generator_node_group_gpu_emit(PaintLayersTreeBuilder 
   if (pattern.color.socket != nullptr) {
     return builder.generator_own_color_emit(ctx, pattern);
   }
-  return builder.generator_ramp_emit(ctx, pattern);
+  return generator_global_emit(builder,
+                               ctx,
+                               pattern,
+                               [&](const NodeOutput &offset) {
+                                 return builder.generator_compound_factor_ensure(
+                                     ctx.tree, ctx.group, ctx.layer, &offset);
+                               });
 }
 
 /* -------------------------------------------------------------------- */
@@ -1455,104 +1554,19 @@ GeneratorFactor PaintLayersTreeBuilder::generator_curvature_factor_ensure(
     }
   }
 
-  /* The global balance and contrast: the finished mask remapped through the range the balance
-   * keeps, then narrowed around that range's middle. The nodes spell the CPU's
-   * #paint_layer_generator_curvature_range_remap. */
-  const NodeOutput balance = param(PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE);
-  const NodeOutput contrast = param(PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST);
-  if (balance.socket == nullptr || contrast.socket == nullptr) {
-    return discard();
-  }
-  const NodeOutput one = value_node_add(tree, grid_, nodes_made, 1.0f);
-  const NodeOutput two = value_node_add(tree, grid_, nodes_made, 2.0f);
-  if (one.socket == nullptr || two.socket == nullptr) {
-    return discard();
-  }
-
-  /* b01 = clamp(0.5 + 0.5 * balance, 0, 1). */
-  const NodeOutput half_balance = constant(NODE_MATH_MULTIPLY, balance, 0.5f);
-  if (half_balance.socket == nullptr) {
-    return discard();
-  }
-  NodeOutput balance01 = constant(NODE_MATH_ADD, half_balance, 0.5f);
-  if (balance01.socket == nullptr) {
-    return discard();
-  }
-  balance01.node->custom2 = SHD_MATH_CLAMP;
-
-  /* low = max(1 - 2 * b01, 0), high = min(2 - 2 * b01, 1), middle = (low + high) / 2. */
-  const NodeOutput twice_balance01 = constant(NODE_MATH_MULTIPLY, balance01, 2.0f);
-  if (twice_balance01.socket == nullptr) {
-    return discard();
-  }
-  const NodeOutput low_raw = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, twice_balance01);
-  const NodeOutput low = constant(NODE_MATH_MAXIMUM, low_raw, 0.0f);
-  const NodeOutput high_raw = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, two, twice_balance01);
-  const NodeOutput high = constant(NODE_MATH_MINIMUM, high_raw, 1.0f);
-  const NodeOutput low_plus_high = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_ADD, low, high);
-  const NodeOutput middle = constant(NODE_MATH_MULTIPLY, low_plus_high, 0.5f);
-  if (low.socket == nullptr || high.socket == nullptr || middle.socket == nullptr) {
-    return discard();
-  }
-
-  /* keep = 1 - clamp(contrast, 0, 1). */
-  const NodeOutput contrast_low = constant(NODE_MATH_MAXIMUM, contrast, 0.0f);
-  const NodeOutput contrast_high = constant(NODE_MATH_MINIMUM, contrast_low, 1.0f);
-  const NodeOutput keep = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, contrast_high);
-  if (keep.socket == nullptr) {
-    return discard();
-  }
-
-  /* first = middle - (middle - low) * keep, last = middle + (high - middle) * keep. */
-  const NodeOutput middle_low = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, middle, low);
-  const NodeOutput first_gap = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_MULTIPLY, middle_low, keep);
-  const NodeOutput first = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, middle, first_gap);
-  const NodeOutput high_middle = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, high, middle);
-  const NodeOutput last_gap = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_MULTIPLY, high_middle, keep);
-  const NodeOutput last = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_ADD, middle, last_gap);
-  if (first.socket == nullptr || last.socket == nullptr) {
-    return discard();
-  }
-
-  /* span = last - first; mapped = clamp((value - first) / max(span, 1e-6), 0, 1). */
-  const NodeOutput span = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, last, first);
-  const NodeOutput safe_span = constant(NODE_MATH_MAXIMUM, span, 1e-6f);
-  const NodeOutput shifted = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, factor, first);
-  NodeOutput mapped = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_DIVIDE, shifted, safe_span);
-  if (mapped.socket == nullptr) {
-    return discard();
-  }
-  mapped.node->custom2 = SHD_MATH_CLAMP;
-
-  /* A collapsed span reads the step around the middle: white at or above it, black below. The
-   * tiny weight picks that answer without dividing by zero. */
-  const NodeOutput below_middle = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_LESS_THAN, factor, middle);
-  const NodeOutput step = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, one, below_middle);
-  const NodeOutput collapsed = constant(NODE_MATH_LESS_THAN, span, 1e-6f);
-  const NodeOutput delta = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_SUBTRACT, step, mapped);
-  const NodeOutput pick = math_node_add(
-      tree, grid_, nodes_made, NODE_MATH_MULTIPLY, delta, collapsed);
-  factor = math_node_add(tree, grid_, nodes_made, NODE_MATH_ADD, mapped, pick);
+  /* The global range remap and inversion, the same helper every other pattern reads. */
+  factor = this->generator_global_range_remap_ensure(
+      tree,
+      group,
+      layer,
+      factor,
+      PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE,
+      PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST,
+      PAINT_LAYER_GEN_CURVATURE_GLOBAL_INVERT,
+      nodes_made);
   if (factor.socket == nullptr) {
     return discard();
   }
-  factor.node->custom2 = SHD_MATH_CLAMP;
 
   GeneratorFactor out;
   out.factor = factor;
@@ -1681,6 +1695,215 @@ NodeOutput PaintLayersTreeBuilder::generator_levels_tail_ensure(bNodeTree &tree,
   return inverted;
 }
 
+NodeOutput PaintLayersTreeBuilder::generator_global_range_remap_ensure(
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    NodeOutput factor,
+    const int balance_i,
+    const int contrast_i,
+    const int invert_i,
+    Vector<bNode *> &r_nodes_made)
+{
+  /* A value parameter: the row group's input, or the schema's value as a constant. */
+  const auto param = [&](const int index) -> NodeOutput {
+    if (bNodeSocket *socket = this->generator_param_input(group, layer, index)) {
+      return {group.group_input, socket};
+    }
+    return value_node_add(tree, grid_, r_nodes_made, paint_layer_kind_param_get(layer, index));
+  };
+  const auto constant = [&](const int operation, const NodeOutput input, const float value) ->
+      NodeOutput {
+    return generator_math_out(
+        math_constant_node_add(tree, grid_, r_nodes_made, operation, input, value));
+  };
+
+  const NodeOutput balance = param(balance_i);
+  const NodeOutput contrast = param(contrast_i);
+  if (balance.socket == nullptr || contrast.socket == nullptr || factor.socket == nullptr) {
+    return {};
+  }
+  const NodeOutput one = value_node_add(tree, grid_, r_nodes_made, 1.0f);
+  const NodeOutput two = value_node_add(tree, grid_, r_nodes_made, 2.0f);
+  if (one.socket == nullptr || two.socket == nullptr) {
+    return {};
+  }
+
+  /* b01 = clamp(balance, 0, 1): the slider is already the 0..1 SP balance. */
+  NodeOutput balance01 = constant(NODE_MATH_MULTIPLY, balance, 1.0f);
+  if (balance01.socket == nullptr) {
+    return {};
+  }
+  balance01.node->custom2 = SHD_MATH_CLAMP;
+
+  /* low = max(1 - 2 * b01, 0), high = min(2 - 2 * b01, 1), middle = (low + high) / 2. */
+  const NodeOutput twice_balance01 = constant(NODE_MATH_MULTIPLY, balance01, 2.0f);
+  if (twice_balance01.socket == nullptr) {
+    return {};
+  }
+  const NodeOutput low_raw = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, one, twice_balance01);
+  const NodeOutput low = constant(NODE_MATH_MAXIMUM, low_raw, 0.0f);
+  const NodeOutput high_raw = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, two, twice_balance01);
+  const NodeOutput high = constant(NODE_MATH_MINIMUM, high_raw, 1.0f);
+  const NodeOutput low_plus_high = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_ADD, low, high);
+  const NodeOutput middle = constant(NODE_MATH_MULTIPLY, low_plus_high, 0.5f);
+  if (low.socket == nullptr || high.socket == nullptr || middle.socket == nullptr) {
+    return {};
+  }
+
+  /* keep = 1 - clamp(contrast, 0, 1). */
+  const NodeOutput contrast_low = constant(NODE_MATH_MAXIMUM, contrast, 0.0f);
+  const NodeOutput contrast_high = constant(NODE_MATH_MINIMUM, contrast_low, 1.0f);
+  const NodeOutput keep = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, one, contrast_high);
+  if (keep.socket == nullptr) {
+    return {};
+  }
+
+  /* first = middle - (middle - low) * keep, last = middle + (high - middle) * keep. */
+  const NodeOutput middle_low = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, middle, low);
+  const NodeOutput first_gap = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_MULTIPLY, middle_low, keep);
+  const NodeOutput first = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, middle, first_gap);
+  const NodeOutput high_middle = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, high, middle);
+  const NodeOutput last_gap = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_MULTIPLY, high_middle, keep);
+  const NodeOutput last = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_ADD, middle, last_gap);
+  if (first.socket == nullptr || last.socket == nullptr) {
+    return {};
+  }
+
+  /* span = last - first; mapped = clamp((value - first) / max(span, 1e-6), 0, 1). */
+  const NodeOutput span = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, last, first);
+  const NodeOutput safe_span = constant(NODE_MATH_MAXIMUM, span, 1e-6f);
+  const NodeOutput shifted = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, factor, first);
+  NodeOutput mapped = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_DIVIDE, shifted, safe_span);
+  if (mapped.socket == nullptr) {
+    return {};
+  }
+  mapped.node->custom2 = SHD_MATH_CLAMP;
+
+  /* A collapsed span reads the step around the middle: white at or above it, black below. */
+  const NodeOutput below_middle = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_LESS_THAN, factor, middle);
+  const NodeOutput step = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, one, below_middle);
+  const NodeOutput collapsed = constant(NODE_MATH_LESS_THAN, span, 1e-6f);
+  const NodeOutput delta = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_SUBTRACT, step, mapped);
+  const NodeOutput pick = math_node_add(
+      tree, grid_, r_nodes_made, NODE_MATH_MULTIPLY, delta, collapsed);
+  NodeOutput result = math_node_add(tree, grid_, r_nodes_made, NODE_MATH_ADD, mapped, pick);
+  if (result.socket == nullptr) {
+    return {};
+  }
+  result.node->custom2 = SHD_MATH_CLAMP;
+
+  /* The inversion is the graph's shape, read at build time like the pattern's own. */
+  if (paint_layer_kind_param_get(layer, invert_i) != 0.0f) {
+    result = math_node_add(tree,
+                           grid_,
+                           r_nodes_made,
+                           NODE_MATH_SUBTRACT,
+                           value_node_add(tree, grid_, r_nodes_made, 1.0f),
+                           result);
+  }
+  return result;
+}
+
+NodeOutput PaintLayersTreeBuilder::generator_global_tail_ensure(
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    NodeOutput factor,
+    FunctionRef<NodeOutput(const NodeOutput &offset)> factor_at,
+    Vector<bNode *> &r_nodes_made)
+{
+  const int blur_i = paint_layer_kind_param_index(layer, "global_blur");
+  const int balance_i = paint_layer_kind_param_index(layer, "global_balance");
+  const int contrast_i = paint_layer_kind_param_index(layer, "global_contrast");
+  const int invert_i = paint_layer_kind_param_index(layer, "global_invert");
+  if (blur_i < 0 || balance_i < 0 || contrast_i < 0 || invert_i < 0) {
+    return factor;
+  }
+
+  NodeOutput tail = factor;
+  const float blur = paint_layer_kind_param_get(layer, blur_i);
+  if (blur > 0.0f) {
+    const auto param = [&](const int index) -> NodeOutput {
+      if (bNodeSocket *socket = this->generator_param_input(group, layer, index)) {
+        return {group.group_input, socket};
+      }
+      return value_node_add(tree, grid_, r_nodes_made, paint_layer_kind_param_get(layer, index));
+    };
+    const auto constant = [&](const int operation, const NodeOutput input, const float value) ->
+        NodeOutput {
+      return generator_math_out(
+          math_constant_node_add(tree, grid_, r_nodes_made, operation, input, value));
+    };
+    const NodeOutput blur_input = param(blur_i);
+    const NodeOutput radius = constant(
+        NODE_MATH_MULTIPLY, blur_input, PAINT_LAYER_GEN_GLOBAL_BLUR_RADIUS_UV);
+    const NodeOutput zero = value_node_add(tree, grid_, r_nodes_made, 0.0f);
+    if (radius.socket == nullptr || zero.socket == nullptr) {
+      return {};
+    }
+    NodeOutput sum;
+    bool have_sum = false;
+    for (const int dy : {-1, 0, 1}) {
+      for (const int dx : {-1, 0, 1}) {
+        const NodeOutput offset_x = (dx == 0) ? zero :
+                                              constant(NODE_MATH_MULTIPLY,
+                                                       radius,
+                                                       float(dx) * 0.5f);
+        const NodeOutput offset_y = (dy == 0) ? zero :
+                                              constant(NODE_MATH_MULTIPLY,
+                                                       radius,
+                                                       float(dy) * 0.5f);
+        if (offset_x.socket == nullptr || offset_y.socket == nullptr) {
+          return {};
+        }
+        const NodeOutput offset_xyz[3] = {offset_x, offset_y, zero};
+        const NodeOutput offset = combine_xyz_node_add(tree, grid_, r_nodes_made, offset_xyz);
+        if (offset.socket == nullptr) {
+          return {};
+        }
+        const NodeOutput tap = factor_at(offset);
+        if (tap.socket == nullptr) {
+          return {};
+        }
+        if (!have_sum) {
+          sum = tap;
+          have_sum = true;
+        }
+        else {
+          sum = math_node_add(tree, grid_, r_nodes_made, NODE_MATH_ADD, sum, tap);
+          if (sum.socket == nullptr) {
+            return {};
+          }
+        }
+      }
+    }
+    tail = constant(NODE_MATH_MULTIPLY, sum, 1.0f / 9.0f);
+    if (tail.socket == nullptr) {
+      return {};
+    }
+  }
+
+  return this->generator_global_range_remap_ensure(
+      tree, group, layer, tail, balance_i, contrast_i, invert_i, r_nodes_made);
+}
+
 NodeOutput PaintLayersTreeBuilder::generator_curvature_mode_ensure(
     bNodeTree &tree,
     Vector<bNode *> &r_nodes,
@@ -1805,7 +2028,8 @@ bool PaintLayersTreeBuilder::generator_mesh_map_read_ensure(
     const MaterialPaintLayer &layer,
     Vector<bNode *> &r_nodes_made,
     bNode *&r_map,
-    NodeOutput &r_placed)
+    NodeOutput &r_placed,
+    const NodeOutput *raw_offset)
 {
   r_map = nullptr;
   r_placed = {};
@@ -1819,7 +2043,7 @@ bool PaintLayersTreeBuilder::generator_mesh_map_read_ensure(
   }
   const int space = paint_layer_generator_space_of(layer);
   bNode *placed_node = this->generator_placed_coordinate_ensure(
-      tree, group, layer, space, r_nodes_made);
+      tree, group, layer, space, r_nodes_made, raw_offset);
   bNodeSocket *placed = (placed_node != nullptr) ? socket_out(*placed_node, "Vector") : nullptr;
   if (placed == nullptr) {
     return false;
@@ -1858,10 +2082,15 @@ NodeOutput PaintLayersTreeBuilder::generator_mesh_map_value_ensure(
  * \{ */
 
 GeneratorFactor PaintLayersTreeBuilder::generator_mesh_map_factor_ensure(
-    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+    bNodeTree &tree,
+    LayerGroup &group,
+    const MaterialPaintLayer &layer,
+    const NodeOutput *raw_offset)
 {
-  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
-    return *cached;
+  if (raw_offset == nullptr) {
+    if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+      return *cached;
+    }
   }
   Vector<bNode *> nodes_made;
   const auto discard = [&]() -> GeneratorFactor {
@@ -1869,31 +2098,115 @@ GeneratorFactor PaintLayersTreeBuilder::generator_mesh_map_factor_ensure(
     return {};
   };
 
-  bNode *map = nullptr;
-  NodeOutput placed;
-  if (!this->generator_mesh_map_read_ensure(tree, group, layer, nodes_made, map, placed)) {
-    return discard();
+  /* The local blur: a 3x3 average of the atlas reads, one local radius/2 apart, before the local
+   * balance/contrast remap. At a zero blur the atlas is read once. */
+  NodeOutput value;
+  const float blur = paint_layer_kind_param_get(layer, PAINT_LAYER_GEN_MESH_MAP_BLUR);
+  if (blur > 0.0f) {
+    bNodeSocket *blur_socket = this->generator_param_input(
+        group, layer, PAINT_LAYER_GEN_MESH_MAP_BLUR);
+    if (blur_socket == nullptr) {
+      return discard();
+    }
+    const NodeOutput radius = generator_math_out(math_constant_node_add(
+        tree,
+        grid_,
+        nodes_made,
+        NODE_MATH_MULTIPLY,
+        {group.group_input, blur_socket},
+        PAINT_LAYER_GEN_LOCAL_BLUR_RADIUS_UV / 4.0f));
+    const NodeOutput zero = value_node_add(tree, grid_, nodes_made, 0.0f);
+    if (radius.socket == nullptr || zero.socket == nullptr) {
+      return discard();
+    }
+    NodeOutput sum;
+    bool have_sum = false;
+    for (const int dy : {-1, 0, 1}) {
+      for (const int dx : {-1, 0, 1}) {
+        const auto axis_offset = [&](const int d) -> NodeOutput {
+          return (d == 0) ? zero :
+                            generator_math_out(math_constant_node_add(
+                                tree, grid_, nodes_made, NODE_MATH_MULTIPLY, radius, float(d) * 0.5f));
+        };
+        const NodeOutput offset_x = axis_offset(dx);
+        const NodeOutput offset_y = axis_offset(dy);
+        if (offset_x.socket == nullptr || offset_y.socket == nullptr) {
+          return discard();
+        }
+        const NodeOutput offset_xyz[3] = {offset_x, offset_y, zero};
+        NodeOutput tap_offset = combine_xyz_node_add(tree, grid_, nodes_made, offset_xyz);
+        if (tap_offset.socket == nullptr) {
+          return discard();
+        }
+        if (raw_offset != nullptr && raw_offset->socket != nullptr) {
+          bNode *combined = vector_math_node_add(
+              tree, grid_, nodes_made, NODE_VECTOR_MATH_ADD, tap_offset, *raw_offset);
+          tap_offset = (combined != nullptr) ? NodeOutput{combined, socket_out(*combined, "Vector")} :
+                                               NodeOutput{};
+          if (tap_offset.socket == nullptr) {
+            return discard();
+          }
+        }
+        bNode *map = nullptr;
+        NodeOutput placed;
+        if (!this->generator_mesh_map_read_ensure(
+                tree, group, layer, nodes_made, map, placed, &tap_offset))
+        {
+          return discard();
+        }
+        const NodeOutput tap = this->generator_mesh_map_value_ensure(
+            tree, layer, *map, nodes_made);
+        if (tap.socket == nullptr) {
+          return discard();
+        }
+        if (!have_sum) {
+          sum = tap;
+          have_sum = true;
+        }
+        else {
+          sum = math_node_add(tree, grid_, nodes_made, NODE_MATH_ADD, sum, tap);
+          if (sum.socket == nullptr) {
+            return discard();
+          }
+        }
+      }
+    }
+    value = generator_math_out(
+        math_constant_node_add(tree, grid_, nodes_made, NODE_MATH_MULTIPLY, sum, 1.0f / 9.0f));
   }
-  const NodeOutput value = this->generator_mesh_map_value_ensure(tree, layer, *map, nodes_made);
+  else {
+    bNode *map = nullptr;
+    NodeOutput placed;
+    if (!this->generator_mesh_map_read_ensure(
+            tree, group, layer, nodes_made, map, placed, raw_offset))
+    {
+      return discard();
+    }
+    value = this->generator_mesh_map_value_ensure(tree, layer, *map, nodes_made);
+  }
   if (value.socket == nullptr) {
     return discard();
   }
 
-  const NodeOutput factor = this->generator_levels_tail_ensure(tree,
-                                                               group,
-                                                               layer,
-                                                               value,
-                                                               PAINT_LAYER_GEN_MESH_MAP_CONTRAST,
-                                                               PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS,
-                                                               PAINT_LAYER_GEN_MESH_MAP_INVERT,
-                                                               nodes_made);
+  /* The SP local tail: Balance -> Contrast -> Invert, the range remap every global tail uses. */
+  const NodeOutput factor = this->generator_global_range_remap_ensure(
+      tree,
+      group,
+      layer,
+      value,
+      PAINT_LAYER_GEN_MESH_MAP_BALANCE,
+      PAINT_LAYER_GEN_MESH_MAP_CONTRAST,
+      PAINT_LAYER_GEN_MESH_MAP_INVERT,
+      nodes_made);
   if (factor.socket == nullptr) {
     return discard();
   }
 
   GeneratorFactor out;
   out.factor = factor;
-  generator_factors_.add(&layer, out);
+  if (raw_offset == nullptr) {
+    generator_factors_.add(&layer, out);
+  }
   return out;
 }
 
@@ -2027,10 +2340,12 @@ NodeOutput PaintLayersTreeBuilder::generator_facing_chain_ensure(bNodeTree &tree
 }
 
 GeneratorFactor PaintLayersTreeBuilder::generator_facing_factor_ensure(
-    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer, const NodeOutput *raw_offset)
 {
-  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
-    return *cached;
+  if (raw_offset == nullptr) {
+    if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+      return *cached;
+    }
   }
   Vector<bNode *> nodes_made;
   const auto discard = [&]() -> GeneratorFactor {
@@ -2040,7 +2355,9 @@ GeneratorFactor PaintLayersTreeBuilder::generator_facing_factor_ensure(
 
   bNode *map = nullptr;
   NodeOutput placed;
-  if (!this->generator_mesh_map_read_ensure(tree, group, layer, nodes_made, map, placed)) {
+  if (!this->generator_mesh_map_read_ensure(
+          tree, group, layer, nodes_made, map, placed, raw_offset))
+  {
     return discard();
   }
   const NodeOutput fallen = this->generator_facing_chain_ensure(tree,
@@ -2070,15 +2387,19 @@ GeneratorFactor PaintLayersTreeBuilder::generator_facing_factor_ensure(
 
   GeneratorFactor out;
   out.factor = factor;
-  generator_factors_.add(&layer, out);
+  if (raw_offset == nullptr) {
+    generator_factors_.add(&layer, out);
+  }
   return out;
 }
 
 GeneratorFactor PaintLayersTreeBuilder::generator_position_factor_ensure(
-    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer, const NodeOutput *raw_offset)
 {
-  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
-    return *cached;
+  if (raw_offset == nullptr) {
+    if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+      return *cached;
+    }
   }
   Vector<bNode *> nodes_made;
   const auto discard = [&]() -> GeneratorFactor {
@@ -2090,7 +2411,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_position_factor_ensure(
    * like every pattern's. */
   const int space = paint_layer_generator_space_of(layer);
   bNode *placed_node = this->generator_placed_coordinate_ensure(
-      tree, group, layer, space, nodes_made);
+      tree, group, layer, space, nodes_made, raw_offset);
   bNodeSocket *placed = (placed_node != nullptr) ? socket_out(*placed_node, "Vector") : nullptr;
   if (placed == nullptr) {
     return discard();
@@ -2180,7 +2501,9 @@ GeneratorFactor PaintLayersTreeBuilder::generator_position_factor_ensure(
 
   GeneratorFactor out;
   out.factor = factor;
-  generator_factors_.add(&layer, out);
+  if (raw_offset == nullptr) {
+    generator_factors_.add(&layer, out);
+  }
   return out;
 }
 
@@ -2193,7 +2516,13 @@ static KindEmitResult generator_mesh_map_gpu_emit(PaintLayersTreeBuilder &builde
   if (pattern.factor.socket == nullptr) {
     return {};
   }
-  return builder.generator_ramp_emit(ctx, pattern);
+  return generator_global_emit(builder,
+                               ctx,
+                               pattern,
+                               [&](const NodeOutput &offset) {
+                                 return builder.generator_mesh_map_factor_ensure(
+                                     ctx.tree, ctx.group, ctx.layer, &offset);
+                               });
 }
 
 KindEmitResult paint_layer_generator_ambient_occlusion_gpu_emit(PaintLayersTreeBuilder &builder,
@@ -2222,7 +2551,13 @@ KindEmitResult paint_layer_generator_facing_gpu_emit(PaintLayersTreeBuilder &bui
   if (pattern.factor.socket == nullptr) {
     return {};
   }
-  return builder.generator_ramp_emit(ctx, pattern);
+  return generator_global_emit(builder,
+                               ctx,
+                               pattern,
+                               [&](const NodeOutput &offset) {
+                                 return builder.generator_facing_factor_ensure(
+                                     ctx.tree, ctx.group, ctx.layer, &offset);
+                               });
 }
 
 KindEmitResult paint_layer_generator_position_gpu_emit(PaintLayersTreeBuilder &builder,
@@ -2233,7 +2568,13 @@ KindEmitResult paint_layer_generator_position_gpu_emit(PaintLayersTreeBuilder &b
   if (pattern.factor.socket == nullptr) {
     return {};
   }
-  return builder.generator_ramp_emit(ctx, pattern);
+  return generator_global_emit(builder,
+                               ctx,
+                               pattern,
+                               [&](const NodeOutput &offset) {
+                                 return builder.generator_position_factor_ensure(
+                                     ctx.tree, ctx.group, ctx.layer, &offset);
+                               });
 }
 
 KindEmitResult paint_layer_generator_thickness_gpu_emit(PaintLayersTreeBuilder &builder,
@@ -2505,12 +2846,13 @@ CompoundAtlasRead PaintLayersTreeBuilder::generator_compound_atlas_ensure(
     bNodeTree &tree,
     LayerGroup &group,
     const MaterialPaintLayer &layer,
-    Vector<bNode *> &nodes_made)
+    Vector<bNode *> &nodes_made,
+    const NodeOutput *raw_offset)
 {
   CompoundAtlasRead read;
   bNode *map = nullptr;
   if (!this->generator_mesh_map_read_ensure(
-          tree, group, layer, nodes_made, map, read.placed_vector))
+          tree, group, layer, nodes_made, map, read.placed_vector, raw_offset))
   {
     return read;
   }
@@ -2561,10 +2903,12 @@ CompoundAtlasRead PaintLayersTreeBuilder::generator_compound_atlas_ensure(
 }
 
 GeneratorFactor PaintLayersTreeBuilder::generator_dirt_factor_ensure(
-    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer, const NodeOutput *raw_offset)
 {
-  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
-    return *cached;
+  if (raw_offset == nullptr) {
+    if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+      return *cached;
+    }
   }
   Vector<bNode *> nodes_made;
   const auto discard = [&]() -> GeneratorFactor {
@@ -2573,7 +2917,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_dirt_factor_ensure(
   };
 
   const CompoundAtlasRead read = this->generator_compound_atlas_ensure(
-      tree, group, layer, nodes_made);
+      tree, group, layer, nodes_made, raw_offset);
   if (read.value.socket == nullptr || read.placed_vector.socket == nullptr) {
     return discard();
   }
@@ -2630,15 +2974,19 @@ GeneratorFactor PaintLayersTreeBuilder::generator_dirt_factor_ensure(
   }
   GeneratorFactor out;
   out.factor = factor;
-  generator_factors_.add(&layer, out);
+  if (raw_offset == nullptr) {
+    generator_factors_.add(&layer, out);
+  }
   return out;
 }
 
 GeneratorFactor PaintLayersTreeBuilder::generator_edge_wear_factor_ensure(
-    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer, const NodeOutput *raw_offset)
 {
-  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
-    return *cached;
+  if (raw_offset == nullptr) {
+    if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+      return *cached;
+    }
   }
   Vector<bNode *> nodes_made;
   const auto discard = [&]() -> GeneratorFactor {
@@ -2647,7 +2995,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_edge_wear_factor_ensure(
   };
 
   const CompoundAtlasRead read = this->generator_compound_atlas_ensure(
-      tree, group, layer, nodes_made);
+      tree, group, layer, nodes_made, raw_offset);
   if (read.value.socket == nullptr || read.placed_vector.socket == nullptr) {
     return discard();
   }
@@ -2733,15 +3081,19 @@ GeneratorFactor PaintLayersTreeBuilder::generator_edge_wear_factor_ensure(
   }
   GeneratorFactor out;
   out.factor = factor;
-  generator_factors_.add(&layer, out);
+  if (raw_offset == nullptr) {
+    generator_factors_.add(&layer, out);
+  }
   return out;
 }
 
 GeneratorFactor PaintLayersTreeBuilder::generator_dust_factor_ensure(
-    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer)
+    bNodeTree &tree, LayerGroup &group, const MaterialPaintLayer &layer, const NodeOutput *raw_offset)
 {
-  if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
-    return *cached;
+  if (raw_offset == nullptr) {
+    if (const GeneratorFactor *cached = generator_factors_.lookup_ptr(&layer)) {
+      return *cached;
+    }
   }
   Vector<bNode *> nodes_made;
   const auto discard = [&]() -> GeneratorFactor {
@@ -2750,7 +3102,7 @@ GeneratorFactor PaintLayersTreeBuilder::generator_dust_factor_ensure(
   };
 
   const CompoundAtlasRead read = this->generator_compound_atlas_ensure(
-      tree, group, layer, nodes_made);
+      tree, group, layer, nodes_made, raw_offset);
   if (read.value.socket == nullptr || read.placed_vector.socket == nullptr ||
       read.primary_map == nullptr)
   {
@@ -2821,22 +3173,32 @@ GeneratorFactor PaintLayersTreeBuilder::generator_dust_factor_ensure(
   }
   GeneratorFactor out;
   out.factor = factor;
-  generator_factors_.add(&layer, out);
+  if (raw_offset == nullptr) {
+    generator_factors_.add(&layer, out);
+  }
   return out;
 }
 
 /** The compound emissions are the factor over the ramp tail every pattern shares. */
-static KindEmitResult generator_factor_gpu_emit(PaintLayersTreeBuilder &builder,
-                                                const RowEmitContext &ctx,
-                                                GeneratorFactor (PaintLayersTreeBuilder::*ensure)(
-                                                    bNodeTree &, LayerGroup &,
-                                                    const MaterialPaintLayer &))
+static KindEmitResult generator_factor_gpu_emit(
+    PaintLayersTreeBuilder &builder,
+    const RowEmitContext &ctx,
+    GeneratorFactor (PaintLayersTreeBuilder::*ensure)(bNodeTree &,
+                                                      LayerGroup &,
+                                                      const MaterialPaintLayer &,
+                                                      const NodeOutput *))
 {
-  const GeneratorFactor pattern = (builder.*ensure)(ctx.tree, ctx.group, ctx.layer);
+  const GeneratorFactor pattern = (builder.*ensure)(ctx.tree, ctx.group, ctx.layer, nullptr);
   if (pattern.factor.socket == nullptr) {
     return {};
   }
-  return builder.generator_ramp_emit(ctx, pattern);
+  return generator_global_emit(builder,
+                               ctx,
+                               pattern,
+                               [&](const NodeOutput &offset) {
+                                 return (builder.*ensure)(
+                                     ctx.tree, ctx.group, ctx.layer, &offset);
+                               });
 }
 
 KindEmitResult paint_layer_generator_dirt_gpu_emit(PaintLayersTreeBuilder &builder,

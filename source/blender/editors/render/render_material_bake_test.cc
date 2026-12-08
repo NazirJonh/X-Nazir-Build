@@ -7,6 +7,7 @@
 #include "BKE_gtest_base.hh"
 #include "BKE_attribute.hh"
 #include "BKE_global.hh"
+#include "BKE_idprop.hh"
 #include "BKE_image.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
@@ -1019,11 +1020,183 @@ TEST_F(MaterialBakeTest, node_group_filter_wires_the_convention_by_name)
 }
 
 /**
- * The Fill Area's label field is a 2D coordinate, so its pair is RG32F: two components instead of
- * the reduction pyramid's four, and half the bytes. A 4K field pair (two canvas halves) drops from
- * 2 x 256 MiB to 2 x 128 MiB. The format is a named constant the dispatcher allocates through, so
- * this pins what the accounting above claims.
+ * The node-group generator's global tail in the bake: the CPU-preview material reads the same
+ * `global_blur / global_balance / global_contrast / global_invert` the viewport graph does. With a
+ * blur the ask builds nine instances (the main tap plus a 3x3 ring), averages their `Fac`, remaps
+ * it and -- with the invert on -- flips it before the channel's ramp tail. With the neutral
+ * defaults only the main instance is built and the tail reads its `Fac` straight.
  */
+TEST_F(MaterialBakeTest, node_group_generator_applies_the_global_tail)
+{
+  bNodeTree *tree = bke::node_tree_add_tree(bmain, "NG Generator Bake", "ShaderNodeTree");
+  ASSERT_NE(tree, nullptr);
+  tree->tree_interface.add_socket(
+      "Coordinate", "", "NodeSocketVector", NODE_INTERFACE_SOCKET_INPUT, nullptr);
+  tree->tree_interface.add_socket(
+      "Fac", "", "NodeSocketFloat", NODE_INTERFACE_SOCKET_OUTPUT, nullptr);
+
+  const auto add_float = [](IDProperty *group, const char *name, const float value) {
+    IDPropertyTemplate template_value{};
+    template_value.f = value;
+    IDP_AddToGroup(group, IDP_New(IDP_FLOAT, &template_value, name));
+  };
+  const auto add_bool = [](IDProperty *group, const char *name, const bool value) {
+    IDPropertyTemplate template_value{};
+    template_value.i = value ? 1 : 0;
+    IDP_AddToGroup(group, IDP_New(IDP_BOOLEAN, &template_value, name));
+  };
+  const auto source_node = [](const bNodeSocket &socket) -> const bNode * {
+    if (!socket.is_directly_linked()) {
+      return nullptr;
+    }
+    return socket.directly_linked_links()[0]->fromnode;
+  };
+
+  IDPropertyTemplate group_template{};
+  IDProperty *parameters = IDP_New(IDP_GROUP, &group_template, "parameters");
+  ASSERT_NE(parameters, nullptr);
+  add_float(parameters, "global_blur", 0.5f);
+  add_float(parameters, "global_balance", 0.75f);
+  add_float(parameters, "global_contrast", 0.5f);
+  add_bool(parameters, "global_invert", true);
+
+  float pixels[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  PaintLayerShaderBakeOutput output;
+  output.channel = PAINT_MATERIAL_CHANNEL_BASE_COLOR;
+  output.pixels = pixels;
+
+  PaintLayerShaderBakeRequest request;
+  request.tree = tree;
+  request.parameters = parameters;
+  request.generator = true;
+
+  Material *built = blender::ed::render::paint_layers_shader_bake_backend_material_build(
+      *bmain, request, nullptr, Span<const PaintLayerShaderBakeOutput>(&output, 1));
+  ASSERT_NE(built, nullptr);
+  ASSERT_NE(built->nodetree, nullptr);
+  built->nodetree->ensure_topology_cache();
+
+  /* Nine taps: the main instance and the eight neighbours. */
+  int group_instances = 0;
+  int math_add = 0;
+  int math_divide = 0;
+  int math_subtract = 0;
+  const bNode *principled = nullptr;
+  for (const bNode &node : built->nodetree->nodes) {
+    if (node.is_group()) {
+      group_instances++;
+    }
+    if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+      principled = &node;
+    }
+    if (node.type_legacy == SH_NODE_MATH) {
+      if (node.custom1 == NODE_MATH_ADD) {
+        math_add++;
+      }
+      else if (node.custom1 == NODE_MATH_DIVIDE) {
+        math_divide++;
+      }
+      else if (node.custom1 == NODE_MATH_SUBTRACT) {
+        math_subtract++;
+      }
+    }
+  }
+  EXPECT_EQ(group_instances, 9);
+  EXPECT_GT(math_add, 0) << "the nine taps are summed with Math Add nodes";
+  EXPECT_GT(math_divide, 0) << "the range remap divides by the span";
+  EXPECT_GT(math_subtract, 0);
+
+  ASSERT_NE(principled, nullptr);
+  const bNodeSocket *base_color = bke::node_find_socket(*principled, SOCK_IN, "Base Color"_ustr);
+  ASSERT_NE(base_color, nullptr);
+  ASSERT_TRUE(base_color->is_directly_linked());
+
+  /* Base Color rides the colour channel's Compose carrier, whose colour is the channel's ramp
+   * tail, whose Value is the final global result: the invert is the last Math Subtract on the
+   * way, not the instance's raw Fac. */
+  const bNode *compose = source_node(*base_color);
+  ASSERT_NE(compose, nullptr);
+  ASSERT_EQ(compose->type_legacy, SH_NODE_COMPOSE_COLOR_ALPHA);
+  const bNodeSocket *compose_color =
+      bke::node_find_socket(*compose, SOCK_IN, "Color"_ustr);
+  ASSERT_NE(compose_color, nullptr);
+  const bNode *tail = source_node(*compose_color);
+  ASSERT_NE(tail, nullptr);
+  ASSERT_EQ(tail->type_legacy, SH_NODE_MAP_RANGE);
+  const bNodeSocket *tail_value = bke::node_find_socket(*tail, SOCK_IN, "Value"_ustr);
+  ASSERT_NE(tail_value, nullptr);
+  const bNode *tail_source = source_node(*tail_value);
+  ASSERT_NE(tail_source, nullptr);
+  EXPECT_FALSE(tail_source->is_group()) << "the raw instance Fac must not feed the tail";
+  ASSERT_EQ(tail_source->type_legacy, SH_NODE_MATH);
+  EXPECT_EQ(tail_source->custom1, NODE_MATH_SUBTRACT) << "the final invert step";
+  const bNodeSocket *invert_input = bke::node_find_socket(*tail_source, SOCK_IN, "Value"_ustr);
+  ASSERT_NE(invert_input, nullptr);
+  const bNode *invert_one = source_node(*invert_input);
+  ASSERT_NE(invert_one, nullptr);
+  ASSERT_EQ(invert_one->type_legacy, SH_NODE_VALUE);
+  EXPECT_FLOAT_EQ(
+      static_cast<const bNodeSocketValueFloat *>(
+          bke::node_find_socket(*invert_one, SOCK_OUT, "Value"_ustr)->default_value)->value,
+      1.0f);
+
+  BKE_id_free(bmain, built);
+
+  /* The neutral tail: only the main instance, no extra nodes, and the ramp tail reads its Fac
+   * directly. */
+  IDProperty *neutral = IDP_New(IDP_GROUP, &group_template, "parameters");
+  ASSERT_NE(neutral, nullptr);
+  add_float(neutral, "global_blur", 0.0f);
+  add_float(neutral, "global_balance", 0.5f);
+  add_float(neutral, "global_contrast", 0.0f);
+  add_bool(neutral, "global_invert", false);
+  request.parameters = neutral;
+
+  Material *neutral_built = blender::ed::render::paint_layers_shader_bake_backend_material_build(
+      *bmain, request, nullptr, Span<const PaintLayerShaderBakeOutput>(&output, 1));
+  ASSERT_NE(neutral_built, nullptr);
+  ASSERT_NE(neutral_built->nodetree, nullptr);
+  neutral_built->nodetree->ensure_topology_cache();
+
+  int neutral_groups = 0;
+  const bNode *neutral_principled = nullptr;
+  for (const bNode &node : neutral_built->nodetree->nodes) {
+    if (node.is_group()) {
+      neutral_groups++;
+    }
+    if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+      neutral_principled = &node;
+    }
+  }
+  EXPECT_EQ(neutral_groups, 1) << "a neutral tail builds no blur taps";
+
+  ASSERT_NE(neutral_principled, nullptr);
+  const bNodeSocket *neutral_base = bke::node_find_socket(
+      *neutral_principled, SOCK_IN, "Base Color"_ustr);
+  ASSERT_NE(neutral_base, nullptr);
+  ASSERT_TRUE(neutral_base->is_directly_linked());
+  const bNode *neutral_compose = source_node(*neutral_base);
+  ASSERT_NE(neutral_compose, nullptr);
+  ASSERT_EQ(neutral_compose->type_legacy, SH_NODE_COMPOSE_COLOR_ALPHA);
+  const bNodeSocket *neutral_compose_color = bke::node_find_socket(
+      *neutral_compose, SOCK_IN, "Color"_ustr);
+  ASSERT_NE(neutral_compose_color, nullptr);
+  const bNode *neutral_tail = source_node(*neutral_compose_color);
+  ASSERT_NE(neutral_tail, nullptr);
+  ASSERT_EQ(neutral_tail->type_legacy, SH_NODE_MAP_RANGE);
+  const bNodeSocket *neutral_tail_value = bke::node_find_socket(
+      *neutral_tail, SOCK_IN, "Value"_ustr);
+  ASSERT_NE(neutral_tail_value, nullptr);
+  const bNode *neutral_tail_source = source_node(*neutral_tail_value);
+  ASSERT_NE(neutral_tail_source, nullptr);
+  EXPECT_TRUE(neutral_tail_source->is_group())
+      << "the neutral tail reads the instance's Fac directly";
+
+  BKE_id_free(bmain, neutral_built);
+  IDP_FreeProperty(neutral);
+  IDP_FreeProperty(parameters);
+}
+
 TEST(EffectFieldFormatTest, field_pair_is_rg32f_half_of_rgba32f)
 {
   using namespace blender::ed::material_combined;

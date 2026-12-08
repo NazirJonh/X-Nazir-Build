@@ -28,6 +28,7 @@ from bl_ui.properties_material_paint_layers import (
     draw_material_channel_set,
     draw_material_color_balance,
     draw_material_color_match,
+    draw_material_generator_global_params,
     draw_material_generator_pattern_params,
     draw_material_generator_placement,
     draw_material_kind_params,
@@ -887,6 +888,11 @@ def draw_material_generator_layer(layout, context, owner, layer, draw_channels=T
         header.label(text="Placement")
         if panel:
             draw_material_generator_placement(panel, layer)
+
+    # The Global post controls are a sibling of the Pattern panel, drawn above it: they reshape the
+    # finished pattern rather than its own parameters.
+    layout.separator()
+    draw_material_generator_global_params(layout, layer)
 
     layout.separator()
     header, panel = layout.panel("material_generator_pattern", default_closed=False)

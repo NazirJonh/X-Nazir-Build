@@ -418,6 +418,23 @@ static void generator_topology_hash_mix(uint64_t &hash,
           (paint_layer_kind_param_get(row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR) > 0.0f) ? 1 : 0);
     }
   }
+  /* Every generator's shared global blur is the same shape gate: at zero the build lays no blur
+   * nodes, above it it lays nine tap copies. The crossing alone is structure; the radius rides the
+   * row group's value input. */
+  {
+    const int blur_i = paint_layer_kind_param_index(row, "global_blur");
+    if (blur_i >= 0) {
+      hash = topology_hash_mix(
+          hash, (paint_layer_kind_param_get(row, blur_i) > 0.0f) ? 1 : 0);
+    }
+    /* The map generators' local blur is the same gate: zero reads one atlas texel, above it the
+     * build lays nine reads. */
+    const int local_blur_i = paint_layer_kind_param_index(row, "blur");
+    if (local_blur_i >= 0) {
+      hash = topology_hash_mix(
+          hash, (paint_layer_kind_param_get(row, local_blur_i) > 0.0f) ? 1 : 0);
+    }
+  }
   for (const int i : IndexRange(info->params_num)) {
     if (!paint_layer_generator_param_is_value(row, i) &&
         !paint_layer_generator_param_is_dormant(row, i))

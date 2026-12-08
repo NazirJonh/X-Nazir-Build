@@ -515,6 +515,11 @@ enum PaintLayerGeneratorNoiseParam : int {
   PAINT_LAYER_GEN_NOISE_OFFSET,
   /** The extra multiplier the ridged and hybrid sums read. */
   PAINT_LAYER_GEN_NOISE_GAIN,
+  /** The shared global post controls, before the ramp. */
+  PAINT_LAYER_GEN_NOISE_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_NOISE_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_NOISE_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_NOISE_GLOBAL_INVERT,
   /** The colour ramp of a colour channel, in #MaterialPaintLayer::ramp. */
   PAINT_LAYER_GEN_NOISE_RAMP,
   PAINT_LAYER_GEN_NOISE_PARAM_NUM,
@@ -537,6 +542,11 @@ enum PaintLayerGeneratorVoronoiParam : int {
   PAINT_LAYER_GEN_VORONOI_SMOOTHNESS,
   /** The Minkowski exponent, read only under that metric. */
   PAINT_LAYER_GEN_VORONOI_EXPONENT,
+  /** The shared global post controls, before the ramp. */
+  PAINT_LAYER_GEN_VORONOI_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_VORONOI_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_VORONOI_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_VORONOI_GLOBAL_INVERT,
   PAINT_LAYER_GEN_VORONOI_RAMP,
   PAINT_LAYER_GEN_VORONOI_PARAM_NUM,
 };
@@ -552,8 +562,12 @@ enum PaintLayerGeneratorVoronoiOutput : int {
 
 /** The positions of the Checker generator's parameters in its schema. */
 enum PaintLayerGeneratorCheckerParam : int {
-  /** The checker has no parameter of its own: the placement is the whole of its schema. */
-  PAINT_LAYER_GEN_CHECKER_RAMP = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  /** The checker has no pattern parameter of its own beyond the shared global controls. */
+  PAINT_LAYER_GEN_CHECKER_GLOBAL_BLUR = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  PAINT_LAYER_GEN_CHECKER_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_CHECKER_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_CHECKER_GLOBAL_INVERT,
+  PAINT_LAYER_GEN_CHECKER_RAMP,
   PAINT_LAYER_GEN_CHECKER_PARAM_NUM,
 };
 static_assert(PAINT_LAYER_GEN_CHECKER_PARAM_NUM <= PAINT_LAYER_GENERATOR_PARAM_MAX);
@@ -573,6 +587,10 @@ enum PaintLayerGeneratorBrickParam : int {
   PAINT_LAYER_GEN_BRICK_BIAS,
   PAINT_LAYER_GEN_BRICK_WIDTH,
   PAINT_LAYER_GEN_BRICK_ROW_HEIGHT,
+  PAINT_LAYER_GEN_BRICK_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_BRICK_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_BRICK_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_BRICK_GLOBAL_INVERT,
   PAINT_LAYER_GEN_BRICK_RAMP,
   PAINT_LAYER_GEN_BRICK_PARAM_NUM,
 };
@@ -594,6 +612,10 @@ enum PaintLayerGeneratorWaveParam : int {
   PAINT_LAYER_GEN_WAVE_DETAIL_ROUGHNESS,
   /** Where the wave starts along its direction. */
   PAINT_LAYER_GEN_WAVE_PHASE_OFFSET,
+  PAINT_LAYER_GEN_WAVE_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_WAVE_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_WAVE_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_WAVE_GLOBAL_INVERT,
   PAINT_LAYER_GEN_WAVE_RAMP,
   PAINT_LAYER_GEN_WAVE_PARAM_NUM,
 };
@@ -611,6 +633,10 @@ enum PaintLayerGeneratorScratchesParam : int {
   PAINT_LAYER_GEN_SCRATCHES_DETAIL,
   PAINT_LAYER_GEN_SCRATCHES_ROUGHNESS,
   PAINT_LAYER_GEN_SCRATCHES_LACUNARITY,
+  PAINT_LAYER_GEN_SCRATCHES_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_SCRATCHES_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_SCRATCHES_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_SCRATCHES_GLOBAL_INVERT,
   PAINT_LAYER_GEN_SCRATCHES_RAMP,
   PAINT_LAYER_GEN_SCRATCHES_PARAM_NUM,
 };
@@ -628,6 +654,10 @@ enum PaintLayerGeneratorWeaveParam : int {
   PAINT_LAYER_GEN_WEAVE_SOFTEN,
   /** How far a noise shifts the threads off their grid. */
   PAINT_LAYER_GEN_WEAVE_JITTER,
+  PAINT_LAYER_GEN_WEAVE_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_WEAVE_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_WEAVE_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_WEAVE_GLOBAL_INVERT,
   PAINT_LAYER_GEN_WEAVE_RAMP,
   PAINT_LAYER_GEN_WEAVE_PARAM_NUM,
 };
@@ -659,6 +689,10 @@ enum PaintLayerGeneratorGrungeParam : int {
   PAINT_LAYER_GEN_GRUNGE_THRESHOLD,
   /** How far past the threshold the edge fades. */
   PAINT_LAYER_GEN_GRUNGE_SOFTEN,
+  PAINT_LAYER_GEN_GRUNGE_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_GRUNGE_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_GRUNGE_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_GRUNGE_GLOBAL_INVERT,
   PAINT_LAYER_GEN_GRUNGE_RAMP,
   PAINT_LAYER_GEN_GRUNGE_PARAM_NUM,
 };
@@ -684,10 +718,12 @@ enum PaintLayerGeneratorCurvatureParam : int {
   PAINT_LAYER_GEN_CURVATURE_HUGE,
   /** The post-blur radius of the finished mask, 0 reading it as it is. */
   PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR,
-  /** The range the finished mask is remapped through, -1..1 around the neutral half. */
+  /** The range the finished mask is remapped through, 0..1 around the neutral half. */
   PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE,
   /** The range the remap keeps around its middle, 0 reading the whole range. */
   PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST,
+  /** Whether the finished mask reads its negative. A shape parameter: the graph holds it. */
+  PAINT_LAYER_GEN_CURVATURE_GLOBAL_INVERT,
   /** The weight of the micro curvature the surface normals add. */
   PAINT_LAYER_GEN_CURVATURE_MICRO_INTENSITY,
   /** The radius of the normal difference read, in UV units. */
@@ -720,10 +756,22 @@ enum PaintLayerGeneratorCurvatureMode : int {
  * Curvature's, whose mode takes the first slot after the placement.
  */
 enum PaintLayerGeneratorMeshMapParam : int {
-  PAINT_LAYER_GEN_MESH_MAP_CONTRAST = PAINT_LAYER_GEN_PLACEMENT_NUM,
-  PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS,
+  /** The local blur radius the atlas is averaged over, 0 reading the texel as it is. */
+  PAINT_LAYER_GEN_MESH_MAP_BLUR = PAINT_LAYER_GEN_PLACEMENT_NUM,
+  /** The range the atlas value is remapped through, 0.5 keeping the whole range. */
+  PAINT_LAYER_GEN_MESH_MAP_BALANCE,
+  /** The range the remap keeps around its middle, 0 reading the whole range. */
+  PAINT_LAYER_GEN_MESH_MAP_CONTRAST,
   /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
   PAINT_LAYER_GEN_MESH_MAP_INVERT,
+  /** The post-blur radius of the finished factor, 0 reading it as it is. */
+  PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BLUR,
+  /** The range the finished factor is remapped through, 0.5 keeping the whole range. */
+  PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BALANCE,
+  /** The range the global remap keeps around its middle, 0 reading the whole range. */
+  PAINT_LAYER_GEN_MESH_MAP_GLOBAL_CONTRAST,
+  /** Whether the finished factor reads its negative. A shape parameter: the graph holds it. */
+  PAINT_LAYER_GEN_MESH_MAP_GLOBAL_INVERT,
   /** The colour ramp of a colour channel, in #MaterialPaintLayer::ramp. */
   PAINT_LAYER_GEN_MESH_MAP_RAMP,
   PAINT_LAYER_GEN_MESH_MAP_PARAM_NUM,
@@ -742,6 +790,10 @@ enum PaintLayerGeneratorFacingParam : int {
   PAINT_LAYER_GEN_FACING_BRIGHTNESS,
   /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
   PAINT_LAYER_GEN_FACING_INVERT,
+  PAINT_LAYER_GEN_FACING_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_FACING_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_FACING_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_FACING_GLOBAL_INVERT,
   /** The colour ramp of a colour channel, in #MaterialPaintLayer::ramp. */
   PAINT_LAYER_GEN_FACING_RAMP,
   PAINT_LAYER_GEN_FACING_PARAM_NUM,
@@ -767,6 +819,10 @@ enum PaintLayerGeneratorPositionParam : int {
   PAINT_LAYER_GEN_POSITION_BRIGHTNESS,
   /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
   PAINT_LAYER_GEN_POSITION_INVERT,
+  PAINT_LAYER_GEN_POSITION_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_POSITION_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_POSITION_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_POSITION_GLOBAL_INVERT,
   /** The colour ramp of a colour channel, in #MaterialPaintLayer::ramp. */
   PAINT_LAYER_GEN_POSITION_RAMP,
   PAINT_LAYER_GEN_POSITION_PARAM_NUM,
@@ -797,6 +853,10 @@ enum PaintLayerGeneratorDirtParam : int {
   PAINT_LAYER_GEN_DIRT_BRIGHTNESS,
   /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
   PAINT_LAYER_GEN_DIRT_INVERT,
+  PAINT_LAYER_GEN_DIRT_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_DIRT_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_DIRT_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_DIRT_GLOBAL_INVERT,
   PAINT_LAYER_GEN_DIRT_RAMP,
   PAINT_LAYER_GEN_DIRT_PARAM_NUM,
 };
@@ -826,6 +886,10 @@ enum PaintLayerGeneratorEdgeWearParam : int {
   PAINT_LAYER_GEN_EDGE_WEAR_BRIGHTNESS,
   /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
   PAINT_LAYER_GEN_EDGE_WEAR_INVERT,
+  PAINT_LAYER_GEN_EDGE_WEAR_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_EDGE_WEAR_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_EDGE_WEAR_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_EDGE_WEAR_GLOBAL_INVERT,
   PAINT_LAYER_GEN_EDGE_WEAR_RAMP,
   PAINT_LAYER_GEN_EDGE_WEAR_PARAM_NUM,
 };
@@ -857,6 +921,10 @@ enum PaintLayerGeneratorDustParam : int {
   PAINT_LAYER_GEN_DUST_BRIGHTNESS,
   /** Whether the pattern reads its negative. A shape parameter: the graph holds it. */
   PAINT_LAYER_GEN_DUST_INVERT,
+  PAINT_LAYER_GEN_DUST_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_DUST_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_DUST_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_DUST_GLOBAL_INVERT,
   PAINT_LAYER_GEN_DUST_RAMP,
   PAINT_LAYER_GEN_DUST_PARAM_NUM,
 };
@@ -868,6 +936,10 @@ enum PaintLayerGeneratorMagicParam : int {
   PAINT_LAYER_GEN_MAGIC_DEPTH = PAINT_LAYER_GEN_PLACEMENT_NUM,
   /** The node's own Distortion input, the twist of the pyramid. */
   PAINT_LAYER_GEN_MAGIC_DISTORTION,
+  PAINT_LAYER_GEN_MAGIC_GLOBAL_BLUR,
+  PAINT_LAYER_GEN_MAGIC_GLOBAL_BALANCE,
+  PAINT_LAYER_GEN_MAGIC_GLOBAL_CONTRAST,
+  PAINT_LAYER_GEN_MAGIC_GLOBAL_INVERT,
   PAINT_LAYER_GEN_MAGIC_RAMP,
   PAINT_LAYER_GEN_MAGIC_PARAM_NUM,
 };
@@ -1214,6 +1286,54 @@ inline float paint_layer_generator_curvature_range_remap(const float value,
   return std::clamp((value - first) / span, 0.0f, 1.0f);
 }
 
+/** The radius a normalized global blur reaches at 2K: 72 texels, the SP/TextureCraft reference. */
+constexpr float PAINT_LAYER_GEN_GLOBAL_BLUR_RADIUS_UV = 72.0f / 2048.0f;
+
+/** The radius a unit of the map generators' local blur reaches at 2K: 12 texels. */
+constexpr float PAINT_LAYER_GEN_LOCAL_BLUR_RADIUS_UV = 12.0f / 2048.0f;
+
+/** The range the local blur reads: 0..4 maps to 0..12 texels at 2K. */
+inline float paint_layer_generator_local_blur_radius(const float blur)
+{
+  return std::clamp(blur, 0.0f, 4.0f) / 4.0f * PAINT_LAYER_GEN_LOCAL_BLUR_RADIUS_UV;
+}
+
+/** The balance the range remap reads: the 0..1 slider walked back to -1..1 around the middle. */
+inline float paint_layer_generator_balance01_to_remap(const float balance01)
+{
+  return 2.0f * std::clamp(balance01, 0.0f, 1.0f) - 1.0f;
+}
+
+/**
+ * The shared global tail every generator reads: the finished factor remapped through the range
+ * \a balance01 keeps (0.5 neutral), narrowed by \a contrast, then optionally inverted. The exact
+ * counterpart of #paint_layer_generator_curvature_range_remap with the slider's own 0..1 balance.
+ */
+inline float paint_layer_generator_global_apply(const float value,
+                                                const float balance01,
+                                                const float contrast,
+                                                const bool invert)
+{
+  const float mapped = paint_layer_generator_curvature_range_remap(
+      value, paint_layer_generator_balance01_to_remap(balance01), contrast);
+  return invert ? 1.0f - mapped : mapped;
+}
+
+/** The schema positions of the shared global controls of a generator kind; -1 when absent. */
+struct PaintLayerGeneratorGlobalParamIndices {
+  int blur = -1;
+  int balance = -1;
+  int contrast = -1;
+  int invert = -1;
+};
+
+/**
+ * The positions of `global_blur`, `global_balance`, `global_contrast` and `global_invert` in
+ * \a kind's schema, looked up by the stable parameter names. A kind without them -- the Gradient,
+ * a dynamic schema -- answers -1 fields.
+ */
+PaintLayerGeneratorGlobalParamIndices paint_layer_generator_global_param_indices(int kind);
+
 /**
  * One mesh-map generator's atlas contract: the baked maps its factor reads, and whether the
  * primary one is a vector. The one table the describe fetches a payload's atlases by, the CPU
@@ -1269,7 +1389,7 @@ inline int8_t paint_layer_generator_mesh_map_atlas_type_secondary(const int kind
 
 /** Bumped whenever the rule below changes what of a pattern generator's parameters is structure, so
  * a group built under the old rule is rebuilt rather than reused with the wrong shape. */
-constexpr uint64_t PAINT_LAYER_GENERATOR_TOPOLOGY_HASH_VERSION = 0x2;
+constexpr uint64_t PAINT_LAYER_GENERATOR_TOPOLOGY_HASH_VERSION = 0x3;
 
 /** The #eMaterialPaintLayerGenerator a generating row is, or #MA_PAINT_LAYER_GENERATOR_GRADIENT
  * for a row that generates nothing. */
@@ -1939,6 +2059,13 @@ Span<const PaintLayerKindParam> paint_layer_generator_placement_params();
  * `paint_layers_kind_generators.cc`.
  */
 const PaintLayerKindParam *paint_layer_generator_ramp_param();
+
+/**
+ * The shared Global block every generator schema carries before its ramp: `global_blur`,
+ * `global_balance`, `global_contrast`, `global_invert`. The dynamic node-group schema appends it
+ * between the tree's own parameters and the ramp. Defined in `paint_layers_kind_generators.cc`.
+ */
+Span<const PaintLayerKindParam> paint_layer_generator_global_params();
 
 /**
  * The kind of \a row: #paint_layer_kind_find's static answer, except for the kinds flagged

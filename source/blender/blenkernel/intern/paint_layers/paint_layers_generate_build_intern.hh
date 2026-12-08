@@ -14,6 +14,7 @@
 
 #include "BKE_node_tree_interface.hh"
 
+#include "BLI_function_ref.hh"
 #include "BLI_map.hh"
 #include "BLI_set.hh"
 #include "BLI_string_ref.hh"
@@ -425,7 +426,8 @@ class PaintLayersTreeBuilder {
    */
   GeneratorFactor generator_compound_factor_ensure(bNodeTree &tree,
                                                     LayerGroup &group,
-                                                    const MaterialPaintLayer &layer);
+                                                    const MaterialPaintLayer &layer,
+                                                    const NodeOutput *raw_offset = nullptr);
 
   /**
    * What \a layer's pattern gives \a channel: the factor it indexes a ramp with, and the colour it
@@ -438,7 +440,8 @@ class PaintLayersTreeBuilder {
   GeneratorFactor generator_pattern_factor_ensure(bNodeTree &tree,
                                                   LayerGroup &group,
                                                   const MaterialPaintLayer &layer,
-                                                  const char *factor_socket);
+                                                  const char *factor_socket,
+                                                  const NodeOutput *raw_offset = nullptr);
 
   /**
    * The Brick pattern's answer: the grey of the colour the node's own mix makes of white bricks
@@ -447,7 +450,8 @@ class PaintLayersTreeBuilder {
    */
   GeneratorFactor generator_brick_factor_ensure(bNodeTree &tree,
                                                 LayerGroup &group,
-                                                const MaterialPaintLayer &layer);
+                                                const MaterialPaintLayer &layer,
+                                                const NodeOutput *raw_offset = nullptr);
 
   /**
    * The Voronoi pattern's answer, per feature: the N-Sphere Radius socket, the cell colour with a
@@ -456,7 +460,8 @@ class PaintLayersTreeBuilder {
    */
   GeneratorFactor generator_voronoi_factor_ensure(bNodeTree &tree,
                                                   LayerGroup &group,
-                                                  const MaterialPaintLayer &layer);
+                                                  const MaterialPaintLayer &layer,
+                                                  const NodeOutput *raw_offset = nullptr);
 
   /**
    * The Curvature pattern's answer: the material's baked curvature atlas read at the placed UV
@@ -480,7 +485,8 @@ class PaintLayersTreeBuilder {
    */
   GeneratorFactor generator_mesh_map_factor_ensure(bNodeTree &tree,
                                                    LayerGroup &group,
-                                                   const MaterialPaintLayer &layer);
+                                                   const MaterialPaintLayer &layer,
+                                                   const NodeOutput *raw_offset = nullptr);
 
   /**
    * The Facing's answer: the baked world normals read at the placed UV, dotted with the row's
@@ -490,7 +496,8 @@ class PaintLayersTreeBuilder {
    */
   GeneratorFactor generator_facing_factor_ensure(bNodeTree &tree,
                                                  LayerGroup &group,
-                                                 const MaterialPaintLayer &layer);
+                                                 const MaterialPaintLayer &layer,
+                                                 const NodeOutput *raw_offset = nullptr);
 
   /**
    * The Position's answer: the placed coordinate -- the Object or the Generated space's own --
@@ -501,7 +508,8 @@ class PaintLayersTreeBuilder {
    */
   GeneratorFactor generator_position_factor_ensure(bNodeTree &tree,
                                                    LayerGroup &group,
-                                                   const MaterialPaintLayer &layer);
+                                                   const MaterialPaintLayer &layer,
+                                                   const NodeOutput *raw_offset = nullptr);
 
   /**
    * The levels tail the mesh-map generators share: \a value pushed into a state by the balance
@@ -519,6 +527,35 @@ class PaintLayersTreeBuilder {
                                           const int brightness_i,
                                           const int invert_i,
                                           Vector<bNode *> &r_nodes_made);
+
+  /**
+   * The shared global range remap and inversion: the finished \a factor remapped through the range
+   * the `global_balance` input keeps (0.5 neutral), narrowed by `global_contrast`, then inverted
+   * when `global_invert` is on. The nodes are the exact arithmetic of
+   * #paint_layer_generator_global_apply. Empty when a node cannot be made.
+   */
+  NodeOutput generator_global_range_remap_ensure(bNodeTree &tree,
+                                                 LayerGroup &group,
+                                                 const MaterialPaintLayer &layer,
+                                                 NodeOutput factor,
+                                                 int balance_i,
+                                                 int contrast_i,
+                                                 int invert_i,
+                                                 Vector<bNode *> &r_nodes_made);
+
+  /**
+   * The shared global tail around a generator's finished \a factor: the 9-tap post-blur (when
+   * `global_blur` is above zero, built by calling \a factor_at at the nine raw-coordinate offsets)
+   * then the range remap and inversion. At a zero blur only the remap nodes are laid and
+   * \a factor is read as it is. Empty when a node cannot be made.
+   */
+  NodeOutput generator_global_tail_ensure(
+      bNodeTree &tree,
+      LayerGroup &group,
+      const MaterialPaintLayer &layer,
+      NodeOutput factor,
+      FunctionRef<NodeOutput(const NodeOutput &offset)> factor_at,
+      Vector<bNode *> &r_nodes_made);
 
   /**
    * The row group's value input of the schema parameter at \a index, or null: the socket the
@@ -613,7 +650,8 @@ class PaintLayersTreeBuilder {
                                       const MaterialPaintLayer &layer,
                                       Vector<bNode *> &r_nodes_made,
                                       bNode *&r_map,
-                                      NodeOutput &r_placed);
+                                      NodeOutput &r_placed,
+                                      const NodeOutput *raw_offset = nullptr);
 
   /**
    * The read of the atlas \a atlas_type at \a placed, the row's own placed coordinate: an Extend
@@ -658,7 +696,8 @@ class PaintLayersTreeBuilder {
   CompoundAtlasRead generator_compound_atlas_ensure(bNodeTree &tree,
                                                     LayerGroup &group,
                                                     const MaterialPaintLayer &layer,
-                                                    Vector<bNode *> &nodes_made);
+                                                    Vector<bNode *> &nodes_made,
+                                                    const NodeOutput *raw_offset = nullptr);
 
   /**
    * The Dirt's answer: the baked Ambient Occlusion's occluded side patched by the grunge window
@@ -668,7 +707,8 @@ class PaintLayersTreeBuilder {
    */
   GeneratorFactor generator_dirt_factor_ensure(bNodeTree &tree,
                                                LayerGroup &group,
-                                               const MaterialPaintLayer &layer);
+                                               const MaterialPaintLayer &layer,
+                                               const NodeOutput *raw_offset = nullptr);
 
   /**
    * The Edge Wear's answer: the baked Curvature's chosen side broken up by the grunge and
@@ -678,7 +718,8 @@ class PaintLayersTreeBuilder {
    */
   GeneratorFactor generator_edge_wear_factor_ensure(bNodeTree &tree,
                                                     LayerGroup &group,
-                                                    const MaterialPaintLayer &layer);
+                                                    const MaterialPaintLayer &layer,
+                                                    const NodeOutput *raw_offset = nullptr);
 
   /**
    * The Dust's answer: the baked world normals' facing angle toward the row's direction, fallen
@@ -688,7 +729,8 @@ class PaintLayersTreeBuilder {
    */
   GeneratorFactor generator_dust_factor_ensure(bNodeTree &tree,
                                                LayerGroup &group,
-                                               const MaterialPaintLayer &layer);
+                                               const MaterialPaintLayer &layer,
+                                               const NodeOutput *raw_offset = nullptr);
 
   /**
    * The value the atlas read gives a plain factor: the red of the atlas, which is the whole value
@@ -1384,7 +1426,8 @@ class PaintLayersTreeBuilder {
                                             LayerGroup &group,
                                             const MaterialPaintLayer &layer,
                                             int space,
-                                            Vector<bNode *> &r_nodes_made);
+                                            Vector<bNode *> &r_nodes_made,
+                                            const NodeOutput *raw_offset = nullptr);
 
   /**
    * The pattern node of \a layer -- a Noise, a Voronoi, a Checker, a Brick or a Wave -- with the
@@ -1396,7 +1439,8 @@ class PaintLayersTreeBuilder {
   bNode *generator_pattern_build(bNodeTree &tree,
                                  LayerGroup &group,
                                  const MaterialPaintLayer &layer,
-                                 Vector<bNode *> &r_nodes_made);
+                                 Vector<bNode *> &r_nodes_made,
+                                 const NodeOutput *raw_offset = nullptr);
 
   /**
    * The row's instance of the shared Gradient Factor group, built on first use and shared by every

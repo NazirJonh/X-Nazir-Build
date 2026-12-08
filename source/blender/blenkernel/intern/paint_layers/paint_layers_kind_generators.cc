@@ -82,6 +82,26 @@ static const PaintLayerKindEnumItem generator_switch_items[] = {
 };
 static_assert(int(std::size(generator_switch_items)) - 1 == PAINT_LAYER_GEN_ON);
 
+/* The common Global block every generator schema ends with, before the ramp: the finished factor's
+ * post-blur, range-remap balance/contrast and inversion, in the SP order. The slider ranges are
+ * the SP ones -- blur 0..1, balance 0..1 with 0.5 neutral, contrast 0..1 with 0 neutral -- and the
+ * inversion is the graph's shape, so it rides no value input. */
+#define GENERATOR_GLOBAL_PARAMS()                                                              \
+  {"global_blur", "Global Blur", 0.0f, 0.0f, 1.0f},                                           \
+      {"global_balance", "Global Balance", 0.5f, 0.0f, 1.0f},                                  \
+      {"global_contrast", "Global Contrast", 0.0f, 0.0f, 1.0f},                                \
+      {"global_invert",                                                                        \
+       "Global Invert",                                                                         \
+       float(PAINT_LAYER_GEN_OFF),                                                             \
+       float(PAINT_LAYER_GEN_OFF),                                                             \
+       float(PAINT_LAYER_GEN_ON),                                                              \
+       PaintLayerKindParamType::Enum,                                                          \
+       generator_switch_items,                                                                 \
+       int(std::size(generator_switch_items))},
+
+/* The same four entries as an array the dynamic node-group schema appends before its ramp. */
+static const PaintLayerKindParam generator_global_params[] = {GENERATOR_GLOBAL_PARAMS()};
+
 /* The Position gradient's axes, the component of the placed coordinate it walks. */
 static const PaintLayerKindEnumItem generator_position_axis_items[] = {
     {PAINT_LAYER_GEN_POSITION_AXIS_X, "X", "X"},
@@ -137,6 +157,7 @@ static const PaintLayerKindParam noise_generator_params[] = {
     /* Read by the three sums that take an offset; the others ignore it, as the node does. */
     {"offset", "Offset", 0.0f, -1000.0f, 1000.0f},
     {"gain", "Gain", 1.0f, 0.0f, 1000.0f},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(noise_generator_params) == PAINT_LAYER_GEN_NOISE_PARAM_NUM);
@@ -200,6 +221,7 @@ static const PaintLayerKindParam voronoi_generator_params[] = {
     {"lacunarity", "Lacunarity", 2.0f, 1.0f, 8.0f},
     {"smoothness", "Smoothness", 1.0f, 0.0f, 1.0f},
     {"exponent", "Exponent", 0.5f, 0.0f, 32.0f},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(voronoi_generator_params) == PAINT_LAYER_GEN_VORONOI_PARAM_NUM);
@@ -208,6 +230,7 @@ static_assert(PAINT_LAYER_GEN_VORONOI_RAMP == int(std::size(voronoi_generator_pa
 static const PaintLayerKindParam checker_generator_params[] = {
     GENERATOR_PLACEMENT_PARAMS(5.0f)
     /* The two colours of the board are the ramp's endpoints; a scalar channel reads its value ramp. */
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(checker_generator_params) == PAINT_LAYER_GEN_CHECKER_PARAM_NUM);
@@ -224,6 +247,7 @@ static const PaintLayerKindParam brick_generator_params[] = {
     {"bias", "Bias", 0.0f, -1.0f, 1.0f},
     {"brick_width", "Brick Width", 0.5f, 0.01f, 100.0f},
     {"row_height", "Row Height", 0.25f, 0.01f, 100.0f},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(brick_generator_params) == PAINT_LAYER_GEN_BRICK_PARAM_NUM);
@@ -298,6 +322,7 @@ static const PaintLayerKindParam wave_generator_params[] = {
     {"detail_scale", "Detail Scale", 1.0f, 0.0f, 100.0f},
     {"detail_roughness", "Detail Roughness", 0.5f, 0.0f, 1.0f},
     {"phase_offset", "Phase Offset", 0.0f, -1000.0f, 1000.0f},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(wave_generator_params) == PAINT_LAYER_GEN_WAVE_PARAM_NUM);
@@ -318,6 +343,7 @@ static const PaintLayerKindParam scratches_generator_params[] = {
     {"detail", "Detail", 0.0f, 0.0f, 15.0f},
     {"roughness", "Roughness", 0.5f, 0.0f, 1.0f},
     {"lacunarity", "Lacunarity", 2.0f, 1.0f, 8.0f},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(scratches_generator_params) == PAINT_LAYER_GEN_SCRATCHES_PARAM_NUM);
@@ -345,6 +371,7 @@ static const PaintLayerKindParam weave_generator_params[] = {
     {"soften", "Soften", 0.05f, 0.0f, 0.5f},
     /* How far a noise pushes the threads off their grid. */
     {"jitter", "Jitter", 0.0f, 0.0f, 1.0f},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(weave_generator_params) == PAINT_LAYER_GEN_WEAVE_PARAM_NUM);
@@ -363,6 +390,7 @@ static const PaintLayerKindParam grunge_generator_params[] = {
     {"variation_scale", "Variation Scale", 15.0f, 0.1f, 100.0f},
     {"threshold", "Threshold", 0.3f, 0.0f, 1.0f},
     {"soften", "Soften", 0.1f, 0.0f, 0.5f},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(grunge_generator_params) == PAINT_LAYER_GEN_GRUNGE_PARAM_NUM);
@@ -433,12 +461,21 @@ static const PaintLayerKindParam curvature_generator_params[] = {
     /* The global controls: the blur is a post-pass over the finished mask, the balance and
      * contrast remap that mask's range. */
     {"global_blur", "Global Blur", 0.0f, 0.0f, 1.0f},
-    {"global_balance", "Global Balance", 0.0f, -1.0f, 1.0f},
+    {"global_balance", "Global Balance", 0.5f, 0.0f, 1.0f},
     {"global_contrast", "Global Contrast", 0.0f, 0.0f, 1.0f},
+    {"global_invert",
+     "Global Invert",
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_OFF),
+     float(PAINT_LAYER_GEN_ON),
+     PaintLayerKindParamType::Enum,
+     generator_switch_items,
+     int(std::size(generator_switch_items))},
     /* The micro curvature the world normals add: off at an intensity of zero. */
     {"micro_intensity", "Micro Intensity", 0.0f, 0.0f, 1.0f},
     {"micro_radius", "Micro Radius", 0.005f, 0.0f, 0.1f},
     {"micro_scale", "Micro Scale", 1.0f, 0.0f, 10.0f},
+    /* The ramp tail. */
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(curvature_generator_params) == PAINT_LAYER_GEN_CURVATURE_PARAM_NUM);
@@ -450,8 +487,11 @@ static_assert(PAINT_LAYER_GEN_CURVATURE_RAMP == int(std::size(curvature_generato
  * is a value edit. */
 static const PaintLayerKindParam mesh_map_generator_params[] = {
     GENERATOR_ATLAS_PLACEMENT_PARAMS()
-    {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
-    {"brightness", "Brightness", 0.0f, -1.0f, 1.0f},
+    /* The SP local tail: Blur -> Balance -> Contrast -> Invert. The balance replaces the old
+     * brightness: 0.5 keeps the full range, contrast 0 the whole one. */
+    {"blur", "Blur", 0.0f, 0.0f, 4.0f},
+    {"balance", "Balance", 0.5f, 0.0f, 1.0f},
+    {"contrast", "Contrast", 0.0f, 0.0f, 1.0f},
     {"invert",
      "Invert",
      float(PAINT_LAYER_GEN_OFF),
@@ -460,6 +500,8 @@ static const PaintLayerKindParam mesh_map_generator_params[] = {
      PaintLayerKindParamType::Enum,
      generator_switch_items,
      int(std::size(generator_switch_items))},
+    /* The ramp tail. */
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(mesh_map_generator_params) == PAINT_LAYER_GEN_MESH_MAP_PARAM_NUM);
@@ -471,8 +513,9 @@ static_assert(PAINT_LAYER_GEN_MESH_MAP_RAMP == int(std::size(mesh_map_generator_
  * it off reads the distance itself, the "keep away from the seam" reading. */
 static const PaintLayerKindParam uv_border_generator_params[] = {
     GENERATOR_ATLAS_PLACEMENT_PARAMS()
-    {"contrast", "Contrast", 1.0f, 0.0f, 4.0f},
-    {"brightness", "Brightness", 0.0f, -1.0f, 1.0f},
+    {"blur", "Blur", 0.0f, 0.0f, 4.0f},
+    {"balance", "Balance", 0.5f, 0.0f, 1.0f},
+    {"contrast", "Contrast", 0.0f, 0.0f, 1.0f},
     {"invert",
      "Invert",
      float(PAINT_LAYER_GEN_ON),
@@ -481,6 +524,8 @@ static const PaintLayerKindParam uv_border_generator_params[] = {
      PaintLayerKindParamType::Enum,
      generator_switch_items,
      int(std::size(generator_switch_items))},
+    /* The ramp tail. */
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(uv_border_generator_params) == PAINT_LAYER_GEN_MESH_MAP_PARAM_NUM);
@@ -505,6 +550,7 @@ static const PaintLayerKindParam facing_generator_params[] = {
      PaintLayerKindParamType::Enum,
      generator_switch_items,
      int(std::size(generator_switch_items))},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(facing_generator_params) == PAINT_LAYER_GEN_FACING_PARAM_NUM);
@@ -558,6 +604,7 @@ static const PaintLayerKindParam position_generator_params[] = {
      PaintLayerKindParamType::Enum,
      generator_switch_items,
      int(std::size(generator_switch_items))},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(position_generator_params) == PAINT_LAYER_GEN_POSITION_PARAM_NUM);
@@ -592,6 +639,7 @@ static const PaintLayerKindParam dirt_generator_params[] = {
      PaintLayerKindParamType::Enum,
      generator_switch_items,
      int(std::size(generator_switch_items))},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(dirt_generator_params) == PAINT_LAYER_GEN_DIRT_PARAM_NUM);
@@ -626,6 +674,7 @@ static const PaintLayerKindParam edge_wear_generator_params[] = {
      PaintLayerKindParamType::Enum,
      generator_switch_items,
      int(std::size(generator_switch_items))},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(edge_wear_generator_params) == PAINT_LAYER_GEN_EDGE_WEAR_PARAM_NUM);
@@ -652,6 +701,7 @@ static const PaintLayerKindParam dust_generator_params[] = {
      PaintLayerKindParamType::Enum,
      generator_switch_items,
      int(std::size(generator_switch_items))},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(dust_generator_params) == PAINT_LAYER_GEN_DUST_PARAM_NUM);
@@ -668,6 +718,7 @@ static const PaintLayerKindParam magic_generator_params[] = {
      10.0f,
      PaintLayerKindParamType::Int},
     {"magic_distortion", "Distortion", 1.0f, 0.0f, 10.0f},
+    GENERATOR_GLOBAL_PARAMS()
     {"ramp", "Ramp", 0.0f, 0.0f, 1.0f, PaintLayerKindParamType::Ramp},
 };
 static_assert(std::size(magic_generator_params) == PAINT_LAYER_GEN_MAGIC_PARAM_NUM);
@@ -703,8 +754,17 @@ struct GeneratorConditionalSocketParam {
   Span<const int> also_values;
 };
 
+/* The shared global value inputs' socket names, appended to every kind's table before the local
+ * entries that follow the pattern's own controls. The global inversion is a shape parameter and
+ * rides no input. */
+#define GENERATOR_GLOBAL_SOCKETS(prefix)                                                       \
+  {PAINT_LAYER_GEN_##prefix##_GLOBAL_BLUR, "Global Blur"},                                     \
+      {PAINT_LAYER_GEN_##prefix##_GLOBAL_BALANCE, "Global Balance"},                           \
+      {PAINT_LAYER_GEN_##prefix##_GLOBAL_CONTRAST, "Global Contrast"}
+
 static const GeneratorSocketParam noise_generator_sockets[] = {
     {PAINT_LAYER_GEN_SCALE, "Scale"},
+    GENERATOR_GLOBAL_SOCKETS(NOISE),
     {PAINT_LAYER_GEN_NOISE_DETAIL, "Detail"},
     {PAINT_LAYER_GEN_NOISE_ROUGHNESS, "Roughness"},
     {PAINT_LAYER_GEN_NOISE_LACUNARITY, "Lacunarity"},
@@ -728,6 +788,7 @@ static const GeneratorConditionalSocketParam noise_generator_conditional[] = {
 
 static const GeneratorSocketParam voronoi_generator_sockets[] = {
     {PAINT_LAYER_GEN_SCALE, "Scale"},
+    GENERATOR_GLOBAL_SOCKETS(VORONOI),
     {PAINT_LAYER_GEN_VORONOI_RANDOMNESS, "Randomness"},
 };
 /* The three octaving parameters are gone for N-Sphere Radius, which sums nothing; Smoothness is
@@ -771,10 +832,12 @@ static const GeneratorConditionalSocketParam voronoi_generator_conditional[] = {
 
 static const GeneratorSocketParam checker_generator_sockets[] = {
     {PAINT_LAYER_GEN_SCALE, "Scale"},
+    GENERATOR_GLOBAL_SOCKETS(CHECKER),
 };
 
 static const GeneratorSocketParam brick_generator_sockets[] = {
     {PAINT_LAYER_GEN_SCALE, "Scale"},
+    GENERATOR_GLOBAL_SOCKETS(BRICK),
     {PAINT_LAYER_GEN_BRICK_MORTAR_SIZE, "Mortar Size"},
     {PAINT_LAYER_GEN_BRICK_MORTAR_SMOOTH, "Mortar Smooth"},
     {PAINT_LAYER_GEN_BRICK_BIAS, "Bias"},
@@ -784,6 +847,7 @@ static const GeneratorSocketParam brick_generator_sockets[] = {
 
 static const GeneratorSocketParam wave_generator_sockets[] = {
     {PAINT_LAYER_GEN_SCALE, "Scale"},
+    GENERATOR_GLOBAL_SOCKETS(WAVE),
     {PAINT_LAYER_GEN_WAVE_DISTORTION, "Distortion"},
     {PAINT_LAYER_GEN_WAVE_DETAIL, "Detail"},
     {PAINT_LAYER_GEN_WAVE_DETAIL_SCALE, "Detail Scale"},
@@ -797,6 +861,7 @@ static const GeneratorSocketParam wave_generator_sockets[] = {
  * the group reads nothing of, because the row's own mapping chain hands it the coordinate. */
 static const GeneratorSocketParam scratches_generator_sockets[] = {
     {PAINT_LAYER_GEN_SCALE, SCRATCHES_GROUP_ID_SCALE},
+    GENERATOR_GLOBAL_SOCKETS(SCRATCHES),
     {PAINT_LAYER_GEN_SCRATCHES_DETAIL, SCRATCHES_GROUP_ID_DETAIL},
     {PAINT_LAYER_GEN_SCRATCHES_ROUGHNESS, SCRATCHES_GROUP_ID_ROUGHNESS},
     {PAINT_LAYER_GEN_SCRATCHES_LACUNARITY, SCRATCHES_GROUP_ID_LACUNARITY},
@@ -808,6 +873,7 @@ static const GeneratorSocketParam scratches_generator_sockets[] = {
 
 static const GeneratorSocketParam weave_generator_sockets[] = {
     {PAINT_LAYER_GEN_SCALE, WEAVE_GROUP_ID_SCALE},
+    GENERATOR_GLOBAL_SOCKETS(WEAVE),
     /* The over/under step is a value rather than a choice of nodes: the group switches between the
      * plain and the twill parity with a Mix, so an edit of it is not a rebuild. */
     {PAINT_LAYER_GEN_WEAVE_PATTERN, WEAVE_GROUP_ID_PATTERN},
@@ -819,6 +885,7 @@ static const GeneratorSocketParam weave_generator_sockets[] = {
 
 static const GeneratorSocketParam grunge_generator_sockets[] = {
     {PAINT_LAYER_GEN_SCALE, GRUNGE_GROUP_ID_SCALE},
+    GENERATOR_GLOBAL_SOCKETS(GRUNGE),
     {PAINT_LAYER_GEN_GRUNGE_DETAIL, GRUNGE_GROUP_ID_DETAIL},
     {PAINT_LAYER_GEN_GRUNGE_ROUGHNESS, GRUNGE_GROUP_ID_ROUGHNESS},
     {PAINT_LAYER_GEN_GRUNGE_LACUNARITY, GRUNGE_GROUP_ID_LACUNARITY},
@@ -853,9 +920,13 @@ static const GeneratorSocketParam curvature_generator_sockets[] = {
 /* The plain mesh-map generators -- the Ambient Occlusion, the Edge, the Object Random and the
  * Thickness -- share the Curvature's shape: no pattern node, the emission's own arithmetic, and
  * the two levels as the row group's value inputs. */
-#define GENERATOR_MESH_MAP_SOCKETS()                                       \
-  {PAINT_LAYER_GEN_MESH_MAP_CONTRAST, "Contrast"},                        \
-      {PAINT_LAYER_GEN_MESH_MAP_BRIGHTNESS, "Brightness"}
+#define GENERATOR_MESH_MAP_SOCKETS()                                                     \
+  {PAINT_LAYER_GEN_MESH_MAP_BLUR, "Blur"},                                               \
+      {PAINT_LAYER_GEN_MESH_MAP_BALANCE, "Balance"},                                     \
+      {PAINT_LAYER_GEN_MESH_MAP_CONTRAST, "Contrast"},                                   \
+      {PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BLUR, "Global Blur"},                             \
+      {PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BALANCE, "Global Balance"},                       \
+      {PAINT_LAYER_GEN_MESH_MAP_GLOBAL_CONTRAST, "Global Contrast"}
 
 static const GeneratorSocketParam ambient_occlusion_generator_sockets[] = {
     GENERATOR_MESH_MAP_SOCKETS()};
@@ -869,6 +940,7 @@ static const GeneratorSocketParam uv_border_generator_sockets[] = {
 #undef GENERATOR_MESH_MAP_SOCKETS
 
 static const GeneratorSocketParam facing_generator_sockets[] = {
+    GENERATOR_GLOBAL_SOCKETS(FACING),
     {PAINT_LAYER_GEN_FACING_DIR_X, "Direction X"},
     {PAINT_LAYER_GEN_FACING_DIR_Y, "Direction Y"},
     {PAINT_LAYER_GEN_FACING_DIR_Z, "Direction Z"},
@@ -878,6 +950,7 @@ static const GeneratorSocketParam facing_generator_sockets[] = {
 };
 
 static const GeneratorSocketParam position_generator_sockets[] = {
+    GENERATOR_GLOBAL_SOCKETS(POSITION),
     {PAINT_LAYER_GEN_POSITION_START, "Start"},
     {PAINT_LAYER_GEN_POSITION_END, "End"},
     {PAINT_LAYER_GEN_POSITION_CONTRAST, "Contrast"},
@@ -896,7 +969,10 @@ static const GeneratorSocketParam position_generator_sockets[] = {
       {PAINT_LAYER_GEN_##prefix##_THRESHOLD, "Threshold"},                                     \
       {PAINT_LAYER_GEN_##prefix##_SOFTEN, "Soften"},                                           \
       {PAINT_LAYER_GEN_##prefix##_CONTRAST, "Contrast"},                                       \
-      {PAINT_LAYER_GEN_##prefix##_BRIGHTNESS, "Brightness"}
+      {PAINT_LAYER_GEN_##prefix##_BRIGHTNESS, "Brightness"},                                   \
+      {PAINT_LAYER_GEN_##prefix##_GLOBAL_BLUR, "Global Blur"},                                 \
+      {PAINT_LAYER_GEN_##prefix##_GLOBAL_BALANCE, "Global Balance"},                           \
+      {PAINT_LAYER_GEN_##prefix##_GLOBAL_CONTRAST, "Global Contrast"}
 
 static const GeneratorSocketParam dirt_generator_sockets[] = {
     GENERATOR_COMPOUND_SOCKETS(DIRT)};
@@ -914,6 +990,7 @@ static const GeneratorSocketParam dust_generator_sockets[] = {
 
 static const GeneratorSocketParam magic_generator_sockets[] = {
     {PAINT_LAYER_GEN_SCALE, "Scale"},
+    GENERATOR_GLOBAL_SOCKETS(MAGIC),
     {PAINT_LAYER_GEN_MAGIC_DISTORTION, "Distortion"},
 };
 
@@ -1275,6 +1352,38 @@ Span<const PaintLayerKindParam> paint_layer_generator_placement_params()
   return Span<const PaintLayerKindParam>(placement_params, PAINT_LAYER_GEN_PLACEMENT_NUM);
 }
 
+Span<const PaintLayerKindParam> paint_layer_generator_global_params()
+{
+  return Span<const PaintLayerKindParam>(generator_global_params,
+                                         std::size(generator_global_params));
+}
+
+PaintLayerGeneratorGlobalParamIndices paint_layer_generator_global_param_indices(const int kind)
+{
+  PaintLayerGeneratorGlobalParamIndices indices;
+  const PaintLayerKindInfo *info = paint_layer_kind_find(MA_PAINT_LAYER_SOURCE_GENERATOR,
+                                                        int16_t(kind));
+  if (info == nullptr) {
+    return indices;
+  }
+  for (int i = 0; i < info->params_num; i++) {
+    const char *name = info->params[i].name;
+    if (STREQ(name, "global_blur")) {
+      indices.blur = i;
+    }
+    else if (STREQ(name, "global_balance")) {
+      indices.balance = i;
+    }
+    else if (STREQ(name, "global_contrast")) {
+      indices.contrast = i;
+    }
+    else if (STREQ(name, "global_invert")) {
+      indices.invert = i;
+    }
+  }
+  return indices;
+}
+
 const PaintLayerKindParam *paint_layer_generator_ramp_param()
 {
   /* The ramp payload is the one parameter a generator schema ends with; the value itself lives in
@@ -1350,10 +1459,23 @@ const char *paint_layer_generator_param_socket(const MaterialPaintLayer &row, co
     if (schema != nullptr && index >= PAINT_LAYER_GEN_PLACEMENT_NUM &&
         index < schema->params_num)
     {
-      if (schema->params[index].type != PaintLayerKindParamType::Ramp) {
-        return schema->params[index].name;
+      const char *name = schema->params[index].name;
+      if (schema->params[index].type != PaintLayerKindParamType::Ramp &&
+          !STRPREFIX(name, "global_"))
+      {
+        return name;
       }
     }
+    return nullptr;
+  }
+  /* The shared Global block rides the row group's own value inputs, never a socket of the pattern
+   * node or a compound group: a pattern node has no "Global Blur" socket, so answering one here
+   * would make the build link a socket that does not exist. #paint_layer_generator_param_is_value
+   * still answers true for the three float controls below. */
+  const PaintLayerKindInfo *schema = paint_layer_kind_of(row);
+  if (schema != nullptr && index >= 0 && index < schema->params_num &&
+      STRPREFIX(schema->params[index].name, "global_"))
+  {
     return nullptr;
   }
   Span<const GeneratorSocketParam> sockets;
@@ -1495,6 +1617,15 @@ bool paint_layer_generator_param_is_value(const MaterialPaintLayer &row, const i
     return true;
   }
   if (paint_layer_generator_param_socket(row, index) != nullptr) {
+    return true;
+  }
+  /* The shared Global blur/balance/contrast are values even on a dynamic node-group schema, where
+   * they have no group socket of the tree's own. The inversion stays the graph's shape. */
+  const PaintLayerKindInfo *info = paint_layer_kind_of(row);
+  if (info != nullptr && index >= 0 && index < info->params_num &&
+      STRPREFIX(info->params[index].name, "global_") &&
+      !STREQ(info->params[index].name, "global_invert"))
+  {
     return true;
   }
   return generator_compound_noise_param_is_value(row, index);

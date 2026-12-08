@@ -988,7 +988,9 @@ _CURVATURE_PATTERN_PARAMS = (
     "huge",
 )
 _CURVATURE_LEVELS_PARAMS = ("contrast", "brightness", "invert")
-_CURVATURE_GLOBAL_PARAMS = ("global_blur", "global_balance", "global_contrast")
+_GENERATOR_GLOBAL_PARAMS = ("global_blur", "global_balance", "global_contrast", "global_invert")
+# The SP local tail of the mesh-map generators (AO, Edge, Object Random, Thickness, UV Border).
+_GENERATOR_LOCAL_TAIL_PARAMS = ("blur", "balance", "contrast", "invert")
 _CURVATURE_MICRO_PARAMS = ("micro_intensity", "micro_radius", "micro_scale")
 
 
@@ -1004,11 +1006,11 @@ def _draw_kind_param_group(layout, by_name, names, texts=None):
 def _draw_curvature_pattern_params(layout, layer):
     """The Curvature schema split into the blocks it is read in.
 
-    The core pattern (mode and the seven detail sizes), its local levels, the global post controls,
-    and the micro details. Micro is its own collapsed section and greys out until a World Space
-    Normals atlas stands -- the row reads its divergence from that map, so the three sliders have
-    nothing to act on without it. The section stays visible (not hidden) so the dependency is
-    discoverable.
+    The core pattern (mode and the seven detail sizes), its local levels, and the micro details.
+    The shared Global block is a sibling of the Pattern panel, not part of it. Micro is its own
+    collapsed section and greys out until a World Space Normals atlas stands -- the row reads its
+    divergence from that map, so the three sliders have nothing to act on without it. The section
+    stays visible (not hidden) so the dependency is discoverable.
     """
     by_name = {param.name: param for param in layer.kind_params}
 
@@ -1023,16 +1025,35 @@ def _draw_curvature_pattern_params(layout, layer):
         _draw_kind_param_group(panel, by_name, _CURVATURE_LEVELS_PARAMS,
                                {"invert": "Invert Pattern"})
 
-    header, panel = layout.panel("material_generator_global", default_closed=False)
-    header.label(text="Global")
-    if panel:
-        _draw_kind_param_group(panel, by_name, _CURVATURE_GLOBAL_PARAMS)
-
     header, panel = layout.panel("material_generator_micro", default_closed=True)
     header.label(text="Micro Details")
     if panel:
         panel.enabled = layer.generator_map_image_secondary is not None
         _draw_kind_param_group(panel, by_name, _CURVATURE_MICRO_PARAMS)
+
+
+_MESH_MAP_GENERATOR_KINDS = (
+    'AMBIENT_OCCLUSION',
+    'EDGE',
+    'OBJECT_RANDOM',
+    'THICKNESS',
+    'UV_BORDER',
+)
+
+
+def draw_material_generator_global_params(layout, layer):
+    """The Global section every generator carries: blur, balance, contrast and invert.
+
+    It is a sibling of the Pattern panel, drawn above it: the post controls apply to the finished
+    pattern, not to the pattern's own parameters. A kind without the block draws nothing.
+    """
+    by_name = {param.name: param for param in layer.kind_params}
+    if not any(name in by_name for name in _GENERATOR_GLOBAL_PARAMS):
+        return
+    header, panel = layout.panel("material_generator_global", default_closed=False)
+    header.label(text="Global")
+    if panel:
+        _draw_kind_param_group(panel, by_name, _GENERATOR_GLOBAL_PARAMS)
 
 
 def draw_material_generator_pattern_params(layout, layer):
@@ -1042,14 +1063,33 @@ def draw_material_generator_pattern_params(layout, layer):
     Exponent, the Offset of a noise type that reads none): the rule is the graph build's own,
     answered through the parameter's `is_active` rather than mirrored here.
 
-    The Curvature schema is long enough to read in blocks, so it draws as nested sections; every
-    other kind keeps the flat list the schema order gives it.
+    The Curvature schema is long enough to read in blocks, so it draws as nested sections. The
+    mesh-map generators get an explicit local section (Ambient Occlusion / Pattern) with their SP
+    tail. Every other kind keeps the flat local list. The shared Global block is drawn above this
+    panel by #draw_material_generator_global_params, so it is left out here.
     """
     if layer.generator == 'CURVATURE':
         _draw_curvature_pattern_params(layout, layer)
         return
+
+    by_name = {param.name: param for param in layer.kind_params}
+    if layer.generator in _MESH_MAP_GENERATOR_KINDS:
+        title = "Ambient Occlusion" if layer.generator == 'AMBIENT_OCCLUSION' else "Pattern"
+        header, panel = layout.panel("material_generator_local_tail", default_closed=False)
+        header.label(text=title)
+        if panel:
+            _draw_kind_param_group(
+                panel,
+                by_name,
+                _GENERATOR_LOCAL_TAIL_PARAMS,
+                {"invert": "Invert"},
+            )
+        return
+
     for param in layer.kind_params:
         if param.name in _GENERATOR_PLACEMENT_PARAM_NAMES:
+            continue
+        if param.name in _GENERATOR_GLOBAL_PARAMS:
             continue
         if not param.is_active:
             continue

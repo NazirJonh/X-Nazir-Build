@@ -889,6 +889,8 @@ static void dynamic_kind_descriptor_build_node_group(const PaintLayerKindInfo &s
   int unsupported = 0;
   node_group_params_from_interface(tree, is_generator, r_descriptor, unsupported);
   if (is_generator) {
+    const Span<const PaintLayerKindParam> globals = paint_layer_generator_global_params();
+    r_descriptor.params.extend(globals.data(), globals.size());
     r_descriptor.params.append(*paint_layer_generator_ramp_param());
   }
   r_descriptor.definition_hash = BKE_paint_layers_node_group_interface_hash(&tree);

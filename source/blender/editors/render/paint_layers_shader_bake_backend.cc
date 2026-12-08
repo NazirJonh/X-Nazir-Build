@@ -292,6 +292,40 @@ static BakePlacement backend_placement_read(const IDProperty *parameters)
   return placement;
 }
 
+/** The global tail a generator ask applies after its factor, before the ramp: the SP parity block
+ * every generator shares. Read from the same IDProperties the placement reads, with the schema's
+ * defaults when the row carries nothing. */
+struct BakeGlobal {
+  float blur = 0.0f;
+  /** The SP balance, 0.5 neutral. */
+  float balance = 0.5f;
+  /** The SP contrast, 0 neutral, 1 the strongest. */
+  float contrast = 0.0f;
+  bool invert = false;
+
+  bool is_neutral() const
+  {
+    return blur <= 0.0f && balance == 0.5f && contrast == 0.0f && !invert;
+  }
+};
+
+/** The global tail of a generator ask, from the request's IDProperties by the schema's names. */
+static BakeGlobal backend_global_read(const IDProperty *parameters)
+{
+  BakeGlobal global;
+  if (parameters == nullptr || parameters->type != IDP_GROUP) {
+    return global;
+  }
+  const auto prop_of = [&](const char *name) {
+    return IDP_GetPropertyFromGroup(parameters, name);
+  };
+  global.blur = backend_placement_float(prop_of("global_blur"), 0.0f);
+  global.balance = backend_placement_float(prop_of("global_balance"), 0.5f);
+  global.contrast = backend_placement_float(prop_of("global_contrast"), 0.0f);
+  global.invert = backend_placement_float(prop_of("global_invert"), 0.0f) != 0.0f;
+  return global;
+}
+
 /**
  * The group-instance socket the convention's kind names: by identifier first -- a user's group
  * names its sockets `Coordinate` and `Fac` but their identifiers are the generated `Socket_<n>` --
@@ -317,6 +351,71 @@ static bNodeSocket *backend_instance_socket(bNode &instance,
   return nullptr;
 }
 
+/** A node and the socket the backend's generated arithmetic reads: the pair every helper below
+ * hands on, since a link needs the owner node and the socket's own `owner_node()` reads a
+ * topology cache that is not built while the material is assembled. */
+struct BakeValue {
+  bNode *node = nullptr;
+  bNodeSocket *socket = nullptr;
+};
+
+/** A `SH_NODE_VALUE` constant, the socket the graph's own Value nodes carry. */
+static BakeValue backend_value_node_add(bNodeTree &tree, const float value)
+{
+  bNode *node = backend_add_node(tree, SH_NODE_VALUE);
+  bNodeSocket *out = (node != nullptr) ? backend_find_socket(*node, SOCK_OUT, "Value") : nullptr;
+  if (out == nullptr) {
+    if (node != nullptr) {
+      bke::node_remove_node(nullptr, tree, *node, true, false);
+    }
+    return {};
+  }
+  if (out->default_value != nullptr) {
+    static_cast<bNodeSocketValueFloat *>(out->default_value)->value = value;
+  }
+  return {node, out};
+}
+
+/** One binary `SH_NODE_MATH` step, the graph's #math_node_add shape: \a a in `Value`, \a b in
+ * `Value_001`, an optional Use Clamp. Null on a node or socket that could not be made. */
+static BakeValue backend_math_node_add(bNodeTree &tree,
+                                       const int operation,
+                                       const BakeValue &a,
+                                       const BakeValue &b,
+                                       const bool clamp)
+{
+  if (a.node == nullptr || a.socket == nullptr || b.node == nullptr || b.socket == nullptr) {
+    return {};
+  }
+  bNode *node = backend_add_node(tree, SH_NODE_MATH);
+  bNodeSocket *a_in = (node != nullptr) ? backend_find_socket(*node, SOCK_IN, "Value") : nullptr;
+  bNodeSocket *b_in = (node != nullptr) ? backend_find_socket(*node, SOCK_IN, "Value_001") :
+                                          nullptr;
+  bNodeSocket *out = (node != nullptr) ? backend_find_socket(*node, SOCK_OUT, "Value") : nullptr;
+  if (a_in == nullptr || b_in == nullptr || out == nullptr) {
+    if (node != nullptr) {
+      bke::node_remove_node(nullptr, tree, *node, true, false);
+    }
+    return {};
+  }
+  node->custom1 = operation;
+  node->custom2 = clamp ? SHD_MATH_CLAMP : 0;
+  bke::node_add_link(tree, *a.node, *a.socket, *node, *a_in);
+  bke::node_add_link(tree, *b.node, *b.socket, *node, *b_in);
+  return {node, out};
+}
+
+/** The same step with a constant right-hand side, the shape #math_constant_node_add builds. */
+static BakeValue backend_math_constant_add(bNodeTree &tree,
+                                           const int operation,
+                                           const BakeValue &input,
+                                           const float value,
+                                           const bool clamp = false)
+{
+  return backend_math_node_add(
+      tree, operation, input, backend_value_node_add(tree, value), clamp);
+}
+
 /**
  * The placed coordinate of a generator ask: the Texture Coordinate output the row's `space`
  * names, through a Vector Rotate (the turn, in radians, around Z), a Point Mapping (the Y ratio
@@ -324,11 +423,15 @@ static bNodeSocket *backend_instance_socket(bNode &instance,
  * offset as a constant -- `seed + scale * (R * uv) + seed_offset`, the exact chain
  * #generator_placed_coordinate_ensure builds and #paint_layer_generator_coordinate evaluates.
  * The values ride the nodes' socket defaults: the bake re-renders on every placement edit, so no
- * group input carries them. Returns the chain's output socket, or null when a node could not be
- * made (the ask then renders nothing, the way a failed chain leaves the row out of the graph).
+ * group input carries them. \a raw_offset_x/\a raw_offset_y shift the raw coordinate before the
+ * turn and the mapping, the global-blur tap of #generator_placed_coordinate_ensure's `raw_offset`
+ * argument. Returns the chain's output socket, or null when a node could not be made (the ask
+ * then renders nothing, the way a failed chain leaves the row out of the graph).
  */
 static bNodeSocket *backend_generator_coordinate_build(bNodeTree &tree,
                                                        const BakePlacement &placement,
+                                                       const float raw_offset_x,
+                                                       const float raw_offset_y,
                                                        bNode **r_node)
 {
   const auto space_output = [&]() -> const char * {
@@ -346,14 +449,20 @@ static bNodeSocket *backend_generator_coordinate_build(bNodeTree &tree,
   };
 
   bNode *coord = backend_add_node(tree, SH_NODE_TEX_COORD);
+  bNode *raw_shift = nullptr;
+  if (raw_offset_x != 0.0f || raw_offset_y != 0.0f) {
+    raw_shift = backend_add_node(tree, SH_NODE_VECTOR_MATH);
+  }
   bNode *rotate = backend_add_node(tree, SH_NODE_VECTOR_ROTATE);
   bNode *mapping = backend_add_node(tree, SH_NODE_MAPPING);
   bNode *shifted = backend_add_node(tree, SH_NODE_VECTOR_MATH);
-  if (coord == nullptr || rotate == nullptr || mapping == nullptr || shifted == nullptr) {
+  if (coord == nullptr || rotate == nullptr || mapping == nullptr || shifted == nullptr ||
+      ((raw_offset_x != 0.0f || raw_offset_y != 0.0f) && raw_shift == nullptr))
+  {
     return nullptr;
   }
   const auto remove_made = [&]() {
-    for (bNode *made : {coord, rotate, mapping, shifted}) {
+    for (bNode *made : {coord, raw_shift, rotate, mapping, shifted}) {
       if (made != nullptr) {
         bke::node_remove_node(nullptr, tree, *made, true, false);
       }
@@ -361,6 +470,14 @@ static bNodeSocket *backend_generator_coordinate_build(bNodeTree &tree,
   };
 
   bNodeSocket *coordinate = backend_find_socket(*coord, SOCK_OUT, space_output());
+  bNodeSocket *raw_a = nullptr;
+  bNodeSocket *raw_b = nullptr;
+  bNodeSocket *raw_out = nullptr;
+  if (raw_shift != nullptr) {
+    raw_a = backend_find_socket(*raw_shift, SOCK_IN, "Vector");
+    raw_b = backend_find_socket(*raw_shift, SOCK_IN, "Vector_001");
+    raw_out = backend_find_socket(*raw_shift, SOCK_OUT, "Vector");
+  }
   bNodeSocket *rotate_vector = backend_find_socket(*rotate, SOCK_IN, "Vector");
   bNodeSocket *rotate_rotation = backend_find_socket(*rotate, SOCK_IN, "Rotation");
   bNodeSocket *rotate_out = backend_find_socket(*rotate, SOCK_OUT, "Vector");
@@ -374,10 +491,22 @@ static bNodeSocket *backend_generator_coordinate_build(bNodeTree &tree,
   if (coordinate == nullptr || rotate_vector == nullptr || rotate_rotation == nullptr ||
       rotate_out == nullptr || map_vector == nullptr || map_location == nullptr ||
       map_scale == nullptr || map_out == nullptr || shift_a == nullptr || shift_b == nullptr ||
-      shift_out == nullptr)
+      shift_out == nullptr ||
+      (raw_shift != nullptr &&
+       (raw_a == nullptr || raw_b == nullptr || raw_out == nullptr)))
   {
     remove_made();
     return nullptr;
+  }
+  if (raw_shift != nullptr) {
+    raw_shift->custom1 = NODE_VECTOR_MATH_ADD;
+    if (bNodeSocketValueVector *offset = static_cast<bNodeSocketValueVector *>(
+            raw_b->default_value))
+    {
+      offset->value[0] = raw_offset_x;
+      offset->value[1] = raw_offset_y;
+      offset->value[2] = 0.0f;
+    }
   }
   /* A Vector Rotate in front of the Mapping node gives `offset + scale * (R * uv)`: the Mapping
    * node alone would scale first and shear the pattern when the ratio is not one -- the same
@@ -428,11 +557,218 @@ static bNodeSocket *backend_generator_coordinate_build(bNodeTree &tree,
     seed->value[1] = seed_y;
     seed->value[2] = 0.0f;
   }
-  bke::node_add_link(tree, *coord, *coordinate, *rotate, *rotate_vector);
+  bke::node_add_link(tree, *coord, *coordinate, *(raw_shift != nullptr ? raw_shift : rotate),
+                     *(raw_shift != nullptr ? raw_a : rotate_vector));
+  if (raw_shift != nullptr) {
+    bke::node_add_link(tree, *raw_shift, *raw_out, *rotate, *rotate_vector);
+  }
   bke::node_add_link(tree, *rotate, *rotate_out, *mapping, *map_vector);
   bke::node_add_link(tree, *mapping, *map_out, *shifted, *shift_a);
   *r_node = shifted;
   return shift_out;
+}
+
+/**
+ * One more instance of the generator's tree, the global-blur tap: the definition instanced with
+ * its own `UV` feed, its `Coordinate` chain shifted by the tap's raw offset, and the request's
+ * parameters bound -- the same instance #paint_layers_shader_bake_backend_material_build builds
+ * for the main tap. Null when a node could not be made, the tap then dropped by the caller.
+ */
+static bNode *backend_generator_instance_add(bNodeTree &tree,
+                                             const bNodeTree &definition,
+                                             const IDProperty *parameters,
+                                             const BakePlacement &placement,
+                                             const float raw_offset_x,
+                                             const float raw_offset_y)
+{
+  bNode *instance = bke::node_add_node(nullptr, tree, tree.typeinfo->group_idname);
+  if (instance == nullptr) {
+    return nullptr;
+  }
+  instance->id = const_cast<ID *>(&definition.id);
+  id_us_plus(instance->id);
+  nodes::update_node_declaration_and_sockets(tree, *instance);
+
+  if (bNodeSocket *uv_in = backend_instance_socket(*instance, SOCK_IN, PAINT_NG_SOCKET_UV)) {
+    bNode *texcoord = backend_add_node(tree, SH_NODE_TEX_COORD);
+    bNodeSocket *uv_out = (texcoord != nullptr) ?
+                              backend_find_socket(*texcoord, SOCK_OUT, "UV") :
+                              nullptr;
+    if (uv_out != nullptr) {
+      bke::node_add_link(tree, *texcoord, *uv_out, *instance, *uv_in);
+    }
+  }
+  if (bNodeSocket *coordinate_in = backend_instance_socket(*instance,
+                                                           SOCK_IN,
+                                                           PAINT_NG_SOCKET_COORDINATE))
+  {
+    bNode *placed_node = nullptr;
+    bNodeSocket *placed = backend_generator_coordinate_build(
+        tree, placement, raw_offset_x, raw_offset_y, &placed_node);
+    if (placed == nullptr) {
+      bke::node_remove_node(nullptr, tree, *instance, true, false);
+      return nullptr;
+    }
+    bke::node_add_link(tree, *placed_node, *placed, *instance, *coordinate_in);
+  }
+  backend_parameters_bind(tree, *instance, parameters);
+  return instance;
+}
+
+/**
+ * The global range remap and inversion the graph's
+ * #PaintLayersTreeBuilder::generator_global_range_remap_ensure builds, with the request's static
+ * values as `SH_NODE_VALUE` constants instead of group inputs -- the same formula, node for node,
+ * so the bake and the viewport read the same tail:
+ *
+ *   b01 = clamp(balance, 0, 1); low = max(1 - 2*b01, 0); high = min(2 - 2*b01, 1);
+ *   middle = (low + high) * 0.5; keep = 1 - clamp(contrast, 0, 1);
+ *   first = middle - (middle - low) * keep; last = middle + (high - middle) * keep;
+ *   mapped = clamp((value - first) / max(last - first, 1e-6), 0, 1);
+ *   collapsed span -> step around the middle; invert -> 1 - result.
+ *
+ * A neutral tail returns \a factor untouched, so the neutral ask builds no extra nodes.
+ */
+static BakeValue backend_generator_global_tail_build(bNodeTree &tree,
+                                                     BakeValue factor,
+                                                     const BakeGlobal &global)
+{
+  if (factor.socket == nullptr) {
+    return {};
+  }
+  if (global.blur <= 0.0f && std::abs(global.balance - 0.5f) <= 1e-6f &&
+      global.contrast <= 0.0f && !global.invert)
+  {
+    return factor;
+  }
+
+  const BakeValue one = backend_value_node_add(tree, 1.0f);
+  const BakeValue two = backend_value_node_add(tree, 2.0f);
+  const BakeValue zero = backend_value_node_add(tree, 0.0f);
+  const BakeValue balance = backend_value_node_add(tree, clamp_f(global.balance, 0.0f, 1.0f));
+  if (one.socket == nullptr || two.socket == nullptr || zero.socket == nullptr ||
+      balance.socket == nullptr)
+  {
+    return {};
+  }
+
+  const BakeValue balance01 = backend_math_node_add(
+      tree, NODE_MATH_MULTIPLY, balance, one, true);
+  const BakeValue twice_balance01 = backend_math_node_add(
+      tree, NODE_MATH_MULTIPLY, balance01, two, false);
+  const BakeValue low_raw = backend_math_node_add(
+      tree, NODE_MATH_SUBTRACT, one, twice_balance01, false);
+  const BakeValue low = backend_math_node_add(tree, NODE_MATH_MAXIMUM, low_raw, zero, false);
+  const BakeValue high_raw = backend_math_node_add(
+      tree, NODE_MATH_SUBTRACT, two, twice_balance01, false);
+  const BakeValue high = backend_math_node_add(tree, NODE_MATH_MINIMUM, high_raw, one, false);
+  const BakeValue low_plus_high = backend_math_node_add(
+      tree, NODE_MATH_ADD, low, high, false);
+  const BakeValue middle = backend_math_constant_add(
+      tree, NODE_MATH_MULTIPLY, low_plus_high, 0.5f);
+  if (middle.socket == nullptr) {
+    return {};
+  }
+
+  const BakeValue contrast = backend_value_node_add(tree, clamp_f(global.contrast, 0.0f, 1.0f));
+  const BakeValue contrast_low = backend_math_node_add(
+      tree, NODE_MATH_MAXIMUM, contrast, zero, false);
+  const BakeValue contrast_high = backend_math_node_add(
+      tree, NODE_MATH_MINIMUM, contrast_low, one, false);
+  const BakeValue keep = backend_math_node_add(
+      tree, NODE_MATH_SUBTRACT, one, contrast_high, false);
+  const BakeValue middle_low = backend_math_node_add(
+      tree, NODE_MATH_SUBTRACT, middle, low, false);
+  const BakeValue first_gap = backend_math_node_add(
+      tree, NODE_MATH_MULTIPLY, middle_low, keep, false);
+  const BakeValue first = backend_math_node_add(
+      tree, NODE_MATH_SUBTRACT, middle, first_gap, false);
+  const BakeValue high_middle = backend_math_node_add(
+      tree, NODE_MATH_SUBTRACT, high, middle, false);
+  const BakeValue last_gap = backend_math_node_add(
+      tree, NODE_MATH_MULTIPLY, high_middle, keep, false);
+  const BakeValue last = backend_math_node_add(
+      tree, NODE_MATH_ADD, middle, last_gap, false);
+  const BakeValue span = backend_math_node_add(
+      tree, NODE_MATH_SUBTRACT, last, first, false);
+  const BakeValue safe_span = backend_math_constant_add(
+      tree, NODE_MATH_MAXIMUM, span, 1e-6f);
+  const BakeValue shifted = backend_math_node_add(
+      tree, NODE_MATH_SUBTRACT, factor, first, false);
+  BakeValue mapped = backend_math_node_add(
+      tree, NODE_MATH_DIVIDE, shifted, safe_span, true);
+  if (mapped.socket == nullptr) {
+    return {};
+  }
+  const BakeValue below_middle = backend_math_node_add(
+      tree, NODE_MATH_LESS_THAN, factor, middle, false);
+  const BakeValue step = backend_math_node_add(
+      tree, NODE_MATH_SUBTRACT, one, below_middle, false);
+  const BakeValue collapsed = backend_math_constant_add(
+      tree, NODE_MATH_LESS_THAN, span, 1e-6f);
+  const BakeValue delta = backend_math_node_add(
+      tree, NODE_MATH_SUBTRACT, step, mapped, false);
+  const BakeValue pick = backend_math_node_add(
+      tree, NODE_MATH_MULTIPLY, delta, collapsed, false);
+  BakeValue result = backend_math_node_add(
+      tree, NODE_MATH_ADD, mapped, pick, true);
+  if (result.socket == nullptr) {
+    return {};
+  }
+  if (global.invert) {
+    result = backend_math_node_add(tree, NODE_MATH_SUBTRACT, one, result, false);
+  }
+  return result;
+}
+
+/**
+ * The averaged factor of the global-blur taps: the main instance's `Fac` plus the eight
+ * neighbours, each a full instance whose raw coordinate is shifted by
+ * `global_blur * (72 / 2048) * 0.5` in the pattern's own space -- the 3x3 tap
+ * #PaintLayersTreeBuilder::generator_global_tail_ensure builds, summed and divided by nine. On a
+ * tap that could not be built the main instance's own factor is kept, so a failed tap degrades to
+ * no blur instead of an empty channel.
+ */
+static BakeValue backend_generator_blur_average_build(bNodeTree &tree,
+                                                      const bNodeTree &definition,
+                                                      const IDProperty *parameters,
+                                                      const BakePlacement &placement,
+                                                      const BakeGlobal &global,
+                                                      BakeValue main_factor)
+{
+  constexpr float GLOBAL_BLUR_RADIUS_UV = 72.0f / 2048.0f;
+  const float step = global.blur * GLOBAL_BLUR_RADIUS_UV * 0.5f;
+  BakeValue sum = main_factor;
+  for (const int dy : {-1, 0, 1}) {
+    for (const int dx : {-1, 0, 1}) {
+      if (dx == 0 && dy == 0) {
+        continue;
+      }
+      bNode *tap_instance = backend_generator_instance_add(tree,
+                                                           definition,
+                                                           parameters,
+                                                           placement,
+                                                           step * float(dx),
+                                                           step * float(dy));
+      bNodeSocket *tap_fac = (tap_instance != nullptr) ?
+                                 backend_instance_socket(*tap_instance,
+                                                         SOCK_OUT,
+                                                         PAINT_NG_SOCKET_FAC) :
+                                 nullptr;
+      if (tap_fac == nullptr) {
+        return main_factor;
+      }
+      const BakeValue next = backend_math_node_add(
+          tree, NODE_MATH_ADD, sum, BakeValue{tap_instance, tap_fac}, false);
+      if (next.socket == nullptr) {
+        return main_factor;
+      }
+      sum = next;
+    }
+  }
+  const BakeValue average = backend_math_constant_add(
+      tree, NODE_MATH_MULTIPLY, sum, 1.0f / 9.0f);
+  return (average.socket != nullptr) ? average : main_factor;
 }
 
 /**
@@ -641,21 +977,48 @@ Material *paint_layers_shader_bake_backend_material_build(
   /* The pattern emission's placement: the chain into the tree's `Coordinate`, built before the
    * parameters bind so the bind below still reaches the tree's own inputs (a generator's schema
    * carries them beside the placement prefix, keyed the same way). The chain reads the placement
-   * values from the request's IDProperties itself. */
+   * values from the request's IDProperties itself.
+   *
+   * The global tail (the SP parity block) is applied to `Fac` before the channels' ramp tails: a
+   * 3x3 blur averages nine instances at shifted raw coordinates, then the balance/contrast remap
+   * and inversion run on the average -- the same order and formula the graph's
+   * #PaintLayersTreeBuilder::generator_global_tail_ensure builds. The own-colour path bypasses the
+   * tail, as it does in the viewport, so no extra instance is made there. */
+  BakeValue generator_factor;
   if (request.generator) {
-    if (bNodeSocket *coordinate_in = backend_instance_socket(*instance,
-                                                             SOCK_IN,
-                                                             PAINT_NG_SOCKET_COORDINATE))
-    {
-      const BakePlacement placement = backend_placement_read(request.parameters);
+    const BakePlacement placement = backend_placement_read(request.parameters);
+    const BakeGlobal global = backend_global_read(request.parameters);
+
+    bNodeSocket *coordinate_in = backend_instance_socket(*instance,
+                                                         SOCK_IN,
+                                                         PAINT_NG_SOCKET_COORDINATE);
+    if (coordinate_in != nullptr) {
       bNode *placed_node = nullptr;
-      if (bNodeSocket *placed = backend_generator_coordinate_build(tree, placement, &placed_node)) {
+      if (bNodeSocket *placed = backend_generator_coordinate_build(
+              tree, placement, 0.0f, 0.0f, &placed_node))
+      {
         bke::node_add_link(tree, *placed_node, *placed, *instance, *coordinate_in);
       }
     }
-  }
 
-  backend_parameters_bind(tree, *instance, request.parameters);
+    backend_parameters_bind(tree, *instance, request.parameters);
+
+    const bool own_color = backend_instance_socket(*instance,
+                                                   SOCK_OUT,
+                                                   PAINT_NG_SOCKET_COLOR) != nullptr;
+    bNodeSocket *fac_out = backend_instance_socket(*instance, SOCK_OUT, PAINT_NG_SOCKET_FAC);
+    if (!own_color && fac_out != nullptr) {
+      BakeValue factor{instance, fac_out};
+      if (coordinate_in != nullptr && global.blur > 0.0f) {
+        factor = backend_generator_blur_average_build(
+            tree, *request.tree, request.parameters, placement, global, factor);
+      }
+      generator_factor = backend_generator_global_tail_build(tree, factor, global);
+    }
+  }
+  else {
+    backend_parameters_bind(tree, *instance, request.parameters);
+  }
 
   /* The filter kernel's input: a temporary image the buffer is wrapped into, sampled closest so a
    * canvas-sized buffer passes through texel for texel. */
@@ -723,10 +1086,7 @@ Material *paint_layers_shader_bake_backend_material_build(
         }
       }
     }
-    else if (bNodeSocket *fac_out = backend_instance_socket(*instance,
-                                                            SOCK_OUT,
-                                                            PAINT_NG_SOCKET_FAC))
-    {
+    else if (generator_factor.socket != nullptr) {
       for (const PaintLayerShaderBakeOutput &output : outputs) {
         if (output.channel < 0) {
           continue;
@@ -734,7 +1094,7 @@ Material *paint_layers_shader_bake_backend_material_build(
         const MaterialPaintChannelInfo &info = BKE_paint_material_channel_info(
             eMaterialPaintChannel(output.channel));
         const bNodeSocket *fed = backend_generator_channel_build(
-            tree, *instance, *principled, output, info, *fac_out);
+            tree, *generator_factor.node, *principled, output, info, *generator_factor.socket);
         if (fed != nullptr && output.channel == PAINT_MATERIAL_CHANNEL_BASE_COLOR) {
           wired_base_color = true;
         }

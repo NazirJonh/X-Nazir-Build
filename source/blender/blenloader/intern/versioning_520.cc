@@ -817,6 +817,19 @@ void do_versions_after_linking_520(FileData *fd, Main *bmain)
     bke::sculpt_layers::sculpt_layers_after_lib_link_fixups(*bmain);
   }
 
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 90)) {
+    /* Generator Global controls moved from the old Curvature -1..1 balance and the map family's
+     * additive brightness/contrast to the SP-style 0..1 balance, 0-neutral contrast and the shared
+     * `global_invert`. The per-row migration is marked by `global_invert`, so a row the newer
+     * schema already wrote is left untouched. */
+    for (Material &ma : bmain->materials) {
+      BKE_paint_layers_foreach(ma, [](MaterialPaintLayer &row, MaterialPaintLayer * /*parent*/) {
+        BKE_paint_layers_generator_global_params_migrate(row);
+        return true;
+      });
+    }
+  }
+
   /* The source-cache staleness is runtime-only and never carried by a file: every load re-derives
    * it from the stored hash and the packed state of the cache images. Idempotent by construction.
    *

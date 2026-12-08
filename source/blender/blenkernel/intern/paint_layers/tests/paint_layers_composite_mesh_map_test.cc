@@ -26,6 +26,7 @@
 #include "BLI_vector.hh"
 
 #include "BKE_gtest_base.hh"
+#include "BKE_idprop.hh"
 #include "BKE_image.hh"
 #include "BKE_main.hh"
 #include "BKE_material.hh"
@@ -1292,6 +1293,192 @@ static MaterialPaintLayer *add_curvature_row(Material &ma)
   return row;
 }
 
+/** An Ambient Occlusion generator row over the material's baked atlas, for the local-tail tests. */
+static MaterialPaintLayer *add_ao_row(Material &ma)
+{
+  MaterialPaintLayer *row = BKE_paint_layers_generator_add(
+      ma, MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION, "AO", nullptr, PaintLayerPlace::Above);
+  EXPECT_NE(row, nullptr);
+  return row;
+}
+
+/**
+ * The AO local tail in SP order: the 9-tap local blur first, then the balance/contrast range
+ * remap. The reference averages the neutral factor at the nine blur taps and remaps the mean, so
+ * a remap applied before the blur would land elsewhere.
+ */
+TEST_F(PaintLayersTestBase, ao_local_blur_balance_contrast_order)
+{
+  const int side = 16;
+  const float center_u = 0.52f;
+  const float center_v = 0.47f;
+  ASSERT_NE(add_ao_row(*ma), nullptr);
+  Image *atlas = add_float_atlas(
+      *bmain, "AOAtlas", side, side, [](float *p, const int x, const int y) {
+        p[0] = 0.1f + 0.8f * float((x * 5 + y * 11) % 7) / 6.0f;
+        p[1] = 0.0f;
+        p[2] = 0.0f;
+        p[3] = 0.0f;
+      });
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*ma, MA_MESH_MAP_AO, atlas));
+
+  const PaintMaterialCompositeGradient described = describe_base_color(*ma);
+  ASSERT_TRUE(described.enabled);
+  PaintMaterialCompositeGradient neutral = described;
+  neutral.params[PAINT_LAYER_GEN_MESH_MAP_BLUR] = 0.0f;
+  neutral.params[PAINT_LAYER_GEN_MESH_MAP_BALANCE] = 0.5f;
+  neutral.params[PAINT_LAYER_GEN_MESH_MAP_CONTRAST] = 0.0f;
+  neutral.params[PAINT_LAYER_GEN_MESH_MAP_INVERT] = 0.0f;
+
+  PaintMaterialCompositeGradient tailed = neutral;
+  tailed.params[PAINT_LAYER_GEN_MESH_MAP_BLUR] = 1.0f;
+  tailed.params[PAINT_LAYER_GEN_MESH_MAP_BALANCE] = 0.7f;
+  tailed.params[PAINT_LAYER_GEN_MESH_MAP_CONTRAST] = 0.4f;
+
+  const float step = paint_layer_generator_local_blur_radius(1.0f) * 0.5f;
+  float sum = 0.0f;
+  for (const int dy : {-1, 0, 1}) {
+    for (const int dx : {-1, 0, 1}) {
+      sum += paint_layer_generator_ambient_occlusion_cpu_factor(
+          neutral,
+          float3(center_u + float(dx) * step, center_v + float(dy) * step, 0.0f));
+    }
+  }
+  const float expected = paint_layer_generator_curvature_range_remap(
+      sum / 9.0f, paint_layer_generator_balance01_to_remap(0.7f), 0.4f);
+  EXPECT_NEAR(paint_layer_generator_ambient_occlusion_cpu_factor(
+                  tailed, float3(center_u, center_v, 0.0f)),
+              expected,
+              1e-5f);
+}
+
+/** The AO global tail: the finished local factor through the 0.5-neutral range remap and invert. */
+TEST_F(PaintLayersTestBase, ao_global_range_remap_and_invert)
+{
+  const int side = 16;
+  ASSERT_NE(add_ao_row(*ma), nullptr);
+  Image *atlas = add_float_atlas(
+      *bmain, "AOAtlas", side, side, [side](float *p, const int x, const int y) {
+        p[0] = 0.05f + 0.9f * float(x + 2 * y) / float(3 * (side - 1));
+        p[1] = 0.0f;
+        p[2] = 0.0f;
+        p[3] = 0.0f;
+      });
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*ma, MA_MESH_MAP_AO, atlas));
+
+  const PaintMaterialCompositeGradient described = describe_base_color(*ma);
+  ASSERT_TRUE(described.enabled);
+  PaintMaterialCompositeGradient plain = described;
+  plain.params[PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BLUR] = 0.0f;
+  plain.params[PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BALANCE] = 0.5f;
+  plain.params[PAINT_LAYER_GEN_MESH_MAP_GLOBAL_CONTRAST] = 0.0f;
+  plain.params[PAINT_LAYER_GEN_MESH_MAP_GLOBAL_INVERT] = 0.0f;
+
+  PaintMaterialCompositeGradient shaped = plain;
+  shaped.params[PAINT_LAYER_GEN_MESH_MAP_GLOBAL_BALANCE] = 0.75f;
+  shaped.params[PAINT_LAYER_GEN_MESH_MAP_GLOBAL_CONTRAST] = 0.5f;
+  shaped.params[PAINT_LAYER_GEN_MESH_MAP_GLOBAL_INVERT] = 1.0f;
+
+  /* The global tail lives in the sampler around the kind's raw factor, not inside the factor
+   * function itself. Drop the ramp so the sampler answers the factor as a grey (the identity band
+   * this test wants), then compare the wrapped shaped factor with the wrapped plain one. */
+  plain.color_ramp_valid = false;
+  shaped.color_ramp_valid = false;
+
+  for (const int t : IndexRange(7)) {
+    const float u = (float(t) + 0.5f) / 7.0f;
+    const float v = (float((t * 3) % 7) + 0.5f) / 7.0f;
+    float base_rgba[4];
+    float shaped_rgba[4];
+    ASSERT_TRUE(BKE_paint_material_generator_sample_coordinate(
+        plain, float3(u, v, 0.0f), base_rgba));
+    ASSERT_TRUE(BKE_paint_material_generator_sample_coordinate(
+        shaped, float3(u, v, 0.0f), shaped_rgba));
+    const float expected = paint_layer_generator_global_apply(base_rgba[0], 0.75f, 0.5f, true);
+    EXPECT_NEAR(shaped_rgba[0], expected, 1e-5f);
+  }
+}
+
+/** A zero local blur is the identity: the factor reads the atlas texel through the neutral tail. */
+TEST_F(PaintLayersTestBase, mesh_map_local_blur_zero_is_identity)
+{
+  const int side = 8;
+  ASSERT_NE(add_ao_row(*ma), nullptr);
+  Image *atlas = add_float_atlas(
+      *bmain, "AOAtlas", side, side, [](float *p, const int /*x*/, const int /*y*/) {
+        p[0] = 0.3f;
+        p[1] = 0.0f;
+        p[2] = 0.0f;
+        p[3] = 0.0f;
+      });
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*ma, MA_MESH_MAP_AO, atlas));
+
+  const PaintMaterialCompositeGradient gradient = describe_base_color(*ma);
+  ASSERT_TRUE(gradient.enabled);
+  EXPECT_FLOAT_EQ(gradient.params[PAINT_LAYER_GEN_MESH_MAP_BLUR], 0.0f);
+  EXPECT_NEAR(paint_layer_generator_ambient_occlusion_cpu_factor(
+                  gradient, float3(0.5f, 0.5f, 0.0f)),
+              0.3f,
+              1e-5f);
+}
+
+/**
+ * A Curvature row written before the SP Global block stored `global_balance` in -1..1 with zero
+ * neutral. The migration maps it to the 0..1/0.5-neutral slider, and `global_invert` marks the row
+ * as already migrated so a later read never converts the new value again.
+ */
+TEST_F(PaintLayersTestBase, legacy_curvature_global_balance_migrates)
+{
+  MaterialPaintLayer *row = add_curvature_row(*ma);
+  ASSERT_NE(row, nullptr);
+  IDProperty *group = row->system_properties;
+  ASSERT_NE(group, nullptr);
+  IDProperty *invert = IDP_GetPropertyFromGroup(group, "global_invert");
+  ASSERT_NE(invert, nullptr);
+  IDP_FreeFromGroup(group, invert);
+
+  ASSERT_TRUE(paint_layer_kind_param_set(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.0f));
+  BKE_paint_layers_generator_global_params_migrate(*row);
+  EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE),
+                  0.5f);
+  EXPECT_NE(IDP_GetPropertyFromGroup(group, "global_invert"), nullptr);
+
+  /* Idempotent: the new value is not converted a second time. */
+  ASSERT_TRUE(paint_layer_kind_param_set(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE, 0.25f));
+  BKE_paint_layers_generator_global_params_migrate(*row);
+  EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE),
+                  0.25f);
+}
+
+/**
+ * The map family's old local tail was additive `brightness` plus `contrast` around the half (one
+ * neutral). The migration turns their defaults into the neutral SP pair and marks the row with
+ * `global_invert`.
+ */
+TEST_F(PaintLayersTestBase, legacy_map_levels_migrate_to_the_sp_tail)
+{
+  MaterialPaintLayer *row = add_ao_row(*ma);
+  ASSERT_NE(row, nullptr);
+  IDProperty *group = row->system_properties;
+  ASSERT_NE(group, nullptr);
+  IDProperty *invert = IDP_GetPropertyFromGroup(group, "global_invert");
+  ASSERT_NE(invert, nullptr);
+  IDP_FreeFromGroup(group, invert);
+
+  /* The old schema's brightness key, which the current schema no longer carries. */
+  IDProperty *brightness = bke::idprop::create("brightness", 0.0f).release();
+  IDP_AddToGroup(group, brightness);
+  ASSERT_TRUE(paint_layer_kind_param_set(*row, PAINT_LAYER_GEN_MESH_MAP_CONTRAST, 1.0f));
+
+  BKE_paint_layers_generator_global_params_migrate(*row);
+  EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_MESH_MAP_BALANCE), 0.5f);
+  EXPECT_FLOAT_EQ(paint_layer_kind_param_get(*row, PAINT_LAYER_GEN_MESH_MAP_CONTRAST), 0.0f);
+  EXPECT_NE(IDP_GetPropertyFromGroup(group, "global_invert"), nullptr);
+}
+
 /**
  * The Curvature factor without a ladder: every size answers the atlas's own response, accumulated
  * by the default weights and read through the mode. The one formula the row's defaults stand for.
@@ -1334,7 +1521,7 @@ TEST_F(PaintLayersTestBase, curvature_cpu_accumulates_the_atlas_response)
   for (const int i : IndexRange(PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM)) {
     weights[i] = gradient.params[PAINT_LAYER_GEN_CURVATURE_SHARP + i];
   }
-  const float expected = paint_layer_generator_curvature_range_remap(
+  const float expected = paint_layer_generator_global_apply(
       paint_layer_generator_levels_apply(
           paint_layer_generator_curvature_factor(
               responses, weights, int(gradient.params[PAINT_LAYER_GEN_CURVATURE_MODE])),
@@ -1342,7 +1529,8 @@ TEST_F(PaintLayersTestBase, curvature_cpu_accumulates_the_atlas_response)
           gradient.params[PAINT_LAYER_GEN_CURVATURE_CONTRAST],
           gradient.params[PAINT_LAYER_GEN_CURVATURE_INVERT] != 0.0f),
       gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE],
-      gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST]);
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST],
+      gradient.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_INVERT] != 0.0f);
   const float factor = paint_layer_generator_curvature_cpu_factor(gradient, float3(u, v, 0.0f));
   EXPECT_NEAR(factor, expected, 1e-5f);
 }
@@ -1370,7 +1558,7 @@ TEST_F(PaintLayersTestBase, curvature_cpu_blur_averages_nine_taps)
 
   PaintMaterialCompositeGradient plain = described;
   plain.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR] = 0.0f;
-  plain.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE] = 0.0f;
+  plain.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE] = 0.5f;
   plain.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST] = 0.0f;
   PaintMaterialCompositeGradient blurred = plain;
   blurred.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BLUR] = 1.0f;
@@ -1494,12 +1682,15 @@ TEST_F(PaintLayersTestBase, curvature_cpu_balance_remaps_the_range)
   ASSERT_TRUE(described.enabled);
 
   PaintMaterialCompositeGradient plain = described;
-  plain.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE] = 0.0f;
+  plain.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE] = 0.5f;
   plain.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST] = 0.0f;
+  plain.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_INVERT] = 0.0f;
   PaintMaterialCompositeGradient balanced = plain;
-  balanced.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE] = 0.4f;
+  balanced.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_BALANCE] = 0.7f;
   PaintMaterialCompositeGradient contrasted = plain;
   contrasted.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_CONTRAST] = 0.5f;
+  PaintMaterialCompositeGradient inverted = plain;
+  inverted.params[PAINT_LAYER_GEN_CURVATURE_GLOBAL_INVERT] = 1.0f;
 
   for (const int t : IndexRange(5)) {
     const float u = (float(t) + 0.5f) / float(5);
@@ -1507,10 +1698,13 @@ TEST_F(PaintLayersTestBase, curvature_cpu_balance_remaps_the_range)
     const float plain_factor = paint_layer_generator_curvature_cpu_factor(plain,
                                                                           float3(u, v, 0.0f));
     EXPECT_NEAR(paint_layer_generator_curvature_cpu_factor(balanced, float3(u, v, 0.0f)),
-                paint_layer_generator_curvature_range_remap(plain_factor, 0.4f, 0.0f),
+                paint_layer_generator_global_apply(plain_factor, 0.7f, 0.0f, false),
                 1e-5f);
     EXPECT_NEAR(paint_layer_generator_curvature_cpu_factor(contrasted, float3(u, v, 0.0f)),
-                paint_layer_generator_curvature_range_remap(plain_factor, 0.0f, 0.5f),
+                paint_layer_generator_global_apply(plain_factor, 0.5f, 0.5f, false),
+                1e-5f);
+    EXPECT_NEAR(paint_layer_generator_curvature_cpu_factor(inverted, float3(u, v, 0.0f)),
+                paint_layer_generator_global_apply(plain_factor, 0.5f, 0.0f, true),
                 1e-5f);
   }
 }

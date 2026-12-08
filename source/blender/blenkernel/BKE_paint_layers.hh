@@ -161,6 +161,14 @@ void BKE_paint_layers_curves_live_end();
  */
 bool BKE_paint_layers_kind_needs_bake(const MaterialPaintLayer &row);
 
+/**
+ * Bring a generator row's stored parameters up to the current SP-style Global block: old files
+ * stored Curvature's `global_balance` in -1..1 and the map generators' local levels as
+ * `contrast`/`brightness`. The migration runs once, marked by the presence of the newer
+ * `global_invert` parameter, and is a no-op for rows already carrying it.
+ */
+void BKE_paint_layers_generator_global_params_migrate(MaterialPaintLayer &row);
+
 /** Whether \a row's kind reads a color balance (the Color Balance filter). */
 bool BKE_paint_layers_color_balance_supported(const MaterialPaintLayer &row);
 

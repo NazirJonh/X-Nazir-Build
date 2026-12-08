@@ -80,6 +80,15 @@ struct CombinedPreviewRequest {
    * base tile, which a non-tiled stack reads whatever the field says.
    */
   int tile_number = PAINT_TILE_NUMBER_BASE;
+  /**
+   * The canvas the preview stands for, in texels, when no channel stack describes one of its own.
+   * A stack of constant rows with no map -- the case a layered material with unchecked "Fill"
+   * layers produces -- has no dimensions to derive a canvas from, and the CPU gather would otherwise
+   * return nothing and leave the editor showing the (possibly black) canvas image. The caller that
+   * knows the canvas -- the Image Editor, from its own size rule -- names it here so the CPU path
+   * shades the same canvas the GPU path lays. Zero keeps the old answer: no dimensions, no preview.
+   */
+  int2 canvas_size = int2(0);
 };
 
 /**

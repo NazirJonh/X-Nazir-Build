@@ -914,6 +914,18 @@ ImBuf *ED_space_image_acquire_composite_buffer(Main *bmain,
     /* The preview is the composite of the tile the editor shows, exactly as the channel pass's
      * own canvas is (#ED_space_image_get_paint_canvas). */
     request.tile_number = space_image_active_tile_number(*sima);
+    /* The canvas a stack of constant rows with no map describes no size for (see
+     * #CombinedPreviewRequest::canvas_size). Read from the editor's own rule -- the same
+     * #ED_space_image_get_size the GPU path is handed -- and answered from the cache or the canvas
+     * image without producing a preview, so no recursion with the acquisition below. */
+    {
+      int canvas_width = 0;
+      int canvas_height = 0;
+      ED_space_image_get_size(sima, &canvas_width, &canvas_height);
+      if (canvas_width > 0 && canvas_height > 0) {
+        request.canvas_size = int2(canvas_width, canvas_height);
+      }
+    }
     /* The per-object surface resolved by #ED_space_image_gradient_preview_sync. Null outside a
      * draw, or while the preview is approximate; the Combined gather then keeps the 3D Gradient
      * rows approximate, exactly as a channel pass does. */
@@ -1001,6 +1013,25 @@ ImBuf *ED_space_image_acquire_composite_buffer(Main *bmain,
   /* The composite canvas follows the Image Editor's active UDIM tile; a non-tiled image reads the
    * base tile. */
   const int tile_number = space_image_active_tile_number(*sima);
+  /* The canvas a channel stack with no dimensions of its own stands for -- constant rows with no
+   * map. Computed without #ED_space_image_get_size: that reaches the acquisition this function is,
+   * and would recurse. The rule is the same one the combined pass reads: the stand-in canvas image
+   * is a key rather than a canvas, so its preset decides; otherwise the image's own size. */
+  int2 fallback_canvas = int2(0);
+  if (sima->image != nullptr) {
+    if (ma->paint_layers_canvas_image == sima->image) {
+      const int side = (ma->paint_layers_image_size > 0) ? ma->paint_layers_image_size : 4096;
+      fallback_canvas = int2(side);
+    }
+    else {
+      int canvas_width = 0;
+      int canvas_height = 0;
+      BKE_image_get_size(sima->image, &sima->iuser, &canvas_width, &canvas_height);
+      if (canvas_width > 0 && canvas_height > 0) {
+        fallback_canvas = int2(canvas_width, canvas_height);
+      }
+    }
+  }
   Vector<PaintMaterialCompositeImageLayer> layers;
   const std::shared_ptr<const PaintMaterialCompositeSurface> surface =
       sima->runtime != nullptr ? sima->runtime->gradient_surface : nullptr;
@@ -1076,7 +1107,12 @@ ImBuf *ED_space_image_acquire_composite_buffer(Main *bmain,
       nullptr,
       layered ? FunctionRef<bool(Vector<PaintMaterialCompositeImageLayer> &)>(describe_full) :
                 FunctionRef<bool(Vector<PaintMaterialCompositeImageLayer> &)>(),
-      stack_output_size);
+      stack_output_size,
+      PAINT_TILE_NUMBER_AUTO,
+      /*float_output=*/false,
+      /*budget_canvas=*/int2(0),
+      /* A dimension-less channel is laid on the editor's canvas rather than refused. */
+      fallback_canvas);
   if (ibuf == nullptr) {
     return nullptr;
   }

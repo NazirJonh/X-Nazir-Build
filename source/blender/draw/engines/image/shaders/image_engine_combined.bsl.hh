@@ -1591,7 +1591,9 @@ float4 projection_sample_map(sampler2D tx,
  * A row's mask factor `M` is built in an accumulator of its own, one pass per step, and the layer
  * pass then scales the row's coverage by it (`composite_layer_render`). The steps are: seed `M` with
  * one; lay each mask item over it (`M = blend(M, C, A * opacity)` for a map, `M = lerp(M, f(M),
- * opacity)` for a filter); multiply by the row's own mask map.
+ * opacity)` for a filter); multiply by the row's own mask map. A generator mask item has no map of
+ * its own: this pass evaluates the pattern and its band itself (the generator methods of
+ * #MaskResources), so it keeps the item's blend, invert, opacity and contrast like a painted item.
  * \{ */
 
 #define COMBINED_MASK_INIT 0
@@ -1618,6 +1620,291 @@ float4 projection_sample_map(sampler2D tx,
 /* The item reads an Anchor Point mask slice from a screen-space slot. */
 #define COMBINED_MASK_SLOT 2048
 
+/* The generator subtypes a mask item can carry, the DNA #eMaterialPaintLayerGenerator codes. The
+ * mask pass ports the ones #BKE_paint_layers_generator_gpu_mask_unsupported_reason allows; every
+ * other kind is refused by BKE before a dispatch. */
+#define COMBINED_GEN_GRADIENT 1
+#define COMBINED_GEN_NOISE 2
+#define COMBINED_GEN_VORONOI 3
+#define COMBINED_GEN_CHECKER 4
+#define COMBINED_GEN_BRICK 5
+#define COMBINED_GEN_WAVE 6
+#define COMBINED_GEN_SCRATCHES 7
+#define COMBINED_GEN_WEAVE 8
+#define COMBINED_GEN_GRUNGE 9
+#define COMBINED_GEN_CURVATURE 11
+#define COMBINED_GEN_AMBIENT_OCCLUSION 12
+#define COMBINED_GEN_EDGE 13
+#define COMBINED_GEN_OBJECT_RANDOM 14
+#define COMBINED_GEN_FACING 15
+#define COMBINED_GEN_POSITION 16
+#define COMBINED_GEN_THICKNESS 17
+#define COMBINED_GEN_UV_BORDER 18
+#define COMBINED_GEN_DIRT 19
+#define COMBINED_GEN_EDGE_WEAR 20
+#define COMBINED_GEN_DUST 21
+#define COMBINED_GEN_MAGIC 22
+
+/* `generator_flags` bits: which textures the gather bound and how the band is laid. The bits are
+ * #gpu_generator_* in `paint_material_combined_effects.hh`, where their values are asserted. */
+#define COMBINED_GEN_ATLAS 1
+#define COMBINED_GEN_SECONDARY 2
+#define COMBINED_GEN_LEVEL_1 4
+#define COMBINED_GEN_LEVEL_2 8
+#define COMBINED_GEN_LEVEL_3 16
+#define COMBINED_GEN_LEVEL_4 32
+#define COMBINED_GEN_LEVEL_5 64
+#define COMBINED_GEN_LEVEL_6 128
+#define COMBINED_GEN_RAMP 256
+#define COMBINED_GEN_RAMP_CONSTANT 512
+#define COMBINED_GEN_COLOR_CHANNEL 1024
+#define COMBINED_GEN_SCALAR_RAMP 2048
+#define COMBINED_GEN_NO_PLACEMENT 4096
+
+/* The schema slots the generator kinds read, the #PaintLayerGenerator*Param values of
+ * `paint_layers_kind.hh` and the placement prefix of #eMaterialPaintLayerGeneratorParam. Every kind
+ * lays its own parameters after the placement, so the indices below name one kind each and follow
+ * a schema renumber: the shader and the schema are changed together. */
+#define COMBINED_GEN_PARAM_SPACE 0
+#define COMBINED_GEN_PARAM_SCALE 1
+#define COMBINED_GEN_PARAM_SCALE_Y 2
+#define COMBINED_GEN_PARAM_ROTATION 3
+#define COMBINED_GEN_PARAM_OFFSET_X 4
+#define COMBINED_GEN_PARAM_OFFSET_Y 5
+#define COMBINED_GEN_PARAM_SEED 6
+#define COMBINED_GEN_PARAM_SCALE_LOCK 7
+/* The shared mesh-map tail (Ambient Occlusion, Edge, Object Random, Thickness, UV Border). */
+#define COMBINED_GEN_MESH_MAP_BLUR 8
+#define COMBINED_GEN_MESH_MAP_BALANCE 9
+#define COMBINED_GEN_MESH_MAP_CONTRAST 10
+#define COMBINED_GEN_MESH_MAP_INVERT 11
+#define COMBINED_GEN_MESH_MAP_GLOBAL_BLUR 12
+#define COMBINED_GEN_MESH_MAP_GLOBAL_BALANCE 13
+#define COMBINED_GEN_MESH_MAP_GLOBAL_CONTRAST 14
+#define COMBINED_GEN_MESH_MAP_GLOBAL_INVERT 15
+/* The Curvature. */
+#define COMBINED_GEN_CURVATURE_MODE 8
+#define COMBINED_GEN_CURVATURE_CONTRAST 9
+#define COMBINED_GEN_CURVATURE_BRIGHTNESS 10
+#define COMBINED_GEN_CURVATURE_INVERT 11
+#define COMBINED_GEN_CURVATURE_SHARP 12
+#define COMBINED_GEN_CURVATURE_FINE 13
+#define COMBINED_GEN_CURVATURE_SOFT 14
+#define COMBINED_GEN_CURVATURE_MEDIUM 15
+#define COMBINED_GEN_CURVATURE_LARGE 16
+#define COMBINED_GEN_CURVATURE_BIG 17
+#define COMBINED_GEN_CURVATURE_HUGE 18
+#define COMBINED_GEN_CURVATURE_GLOBAL_BLUR 19
+#define COMBINED_GEN_CURVATURE_GLOBAL_BALANCE 20
+#define COMBINED_GEN_CURVATURE_GLOBAL_CONTRAST 21
+#define COMBINED_GEN_CURVATURE_GLOBAL_INVERT 22
+#define COMBINED_GEN_CURVATURE_MICRO_INTENSITY 23
+#define COMBINED_GEN_CURVATURE_MICRO_RADIUS 24
+#define COMBINED_GEN_CURVATURE_MICRO_SCALE 25
+/* The Facing. */
+#define COMBINED_GEN_FACING_DIR_X 8
+#define COMBINED_GEN_FACING_DIR_Y 9
+#define COMBINED_GEN_FACING_DIR_Z 10
+#define COMBINED_GEN_FACING_ALIGN 11
+#define COMBINED_GEN_FACING_CONTRAST 12
+#define COMBINED_GEN_FACING_BRIGHTNESS 13
+#define COMBINED_GEN_FACING_INVERT 14
+#define COMBINED_GEN_FACING_GLOBAL_BLUR 15
+#define COMBINED_GEN_FACING_GLOBAL_BALANCE 16
+#define COMBINED_GEN_FACING_GLOBAL_CONTRAST 17
+#define COMBINED_GEN_FACING_GLOBAL_INVERT 18
+/* The Position. */
+#define COMBINED_GEN_POSITION_AXIS 8
+#define COMBINED_GEN_POSITION_START 9
+#define COMBINED_GEN_POSITION_END 10
+#define COMBINED_GEN_POSITION_CONTRAST 11
+#define COMBINED_GEN_POSITION_BRIGHTNESS 12
+#define COMBINED_GEN_POSITION_INVERT 13
+#define COMBINED_GEN_POSITION_GLOBAL_BLUR 14
+#define COMBINED_GEN_POSITION_GLOBAL_BALANCE 15
+#define COMBINED_GEN_POSITION_GLOBAL_CONTRAST 16
+#define COMBINED_GEN_POSITION_GLOBAL_INVERT 17
+/* The Brick. */
+#define COMBINED_GEN_BRICK_OFFSET 8
+#define COMBINED_GEN_BRICK_OFFSET_FREQUENCY 9
+#define COMBINED_GEN_BRICK_SQUASH 10
+#define COMBINED_GEN_BRICK_SQUASH_FREQUENCY 11
+#define COMBINED_GEN_BRICK_MORTAR_SIZE 12
+#define COMBINED_GEN_BRICK_MORTAR_SMOOTH 13
+#define COMBINED_GEN_BRICK_BIAS 14
+#define COMBINED_GEN_BRICK_WIDTH 15
+#define COMBINED_GEN_BRICK_ROW_HEIGHT 16
+#define COMBINED_GEN_BRICK_GLOBAL_BLUR 17
+#define COMBINED_GEN_BRICK_GLOBAL_BALANCE 18
+#define COMBINED_GEN_BRICK_GLOBAL_CONTRAST 19
+#define COMBINED_GEN_BRICK_GLOBAL_INVERT 20
+/* The Checker. */
+#define COMBINED_GEN_CHECKER_GLOBAL_BLUR 8
+#define COMBINED_GEN_CHECKER_GLOBAL_BALANCE 9
+#define COMBINED_GEN_CHECKER_GLOBAL_CONTRAST 10
+#define COMBINED_GEN_CHECKER_GLOBAL_INVERT 11
+/* The Magic. */
+#define COMBINED_GEN_MAGIC_DEPTH 8
+#define COMBINED_GEN_MAGIC_DISTORTION 9
+#define COMBINED_GEN_MAGIC_GLOBAL_BLUR 10
+#define COMBINED_GEN_MAGIC_GLOBAL_BALANCE 11
+#define COMBINED_GEN_MAGIC_GLOBAL_CONTRAST 12
+#define COMBINED_GEN_MAGIC_GLOBAL_INVERT 13
+/* The Noise. */
+#define COMBINED_GEN_NOISE_TYPE 8
+#define COMBINED_GEN_NOISE_NORMALIZE 9
+#define COMBINED_GEN_NOISE_DETAIL 10
+#define COMBINED_GEN_NOISE_ROUGHNESS 11
+#define COMBINED_GEN_NOISE_LACUNARITY 12
+#define COMBINED_GEN_NOISE_DISTORTION 13
+#define COMBINED_GEN_NOISE_OFFSET 14
+#define COMBINED_GEN_NOISE_GAIN 15
+#define COMBINED_GEN_NOISE_GLOBAL_BLUR 16
+#define COMBINED_GEN_NOISE_GLOBAL_BALANCE 17
+#define COMBINED_GEN_NOISE_GLOBAL_CONTRAST 18
+#define COMBINED_GEN_NOISE_GLOBAL_INVERT 19
+/* The Wave. */
+#define COMBINED_GEN_WAVE_TYPE 8
+#define COMBINED_GEN_WAVE_BANDS_DIRECTION 9
+#define COMBINED_GEN_WAVE_RINGS_DIRECTION 10
+#define COMBINED_GEN_WAVE_PROFILE 11
+#define COMBINED_GEN_WAVE_DISTORTION 12
+#define COMBINED_GEN_WAVE_DETAIL 13
+#define COMBINED_GEN_WAVE_DETAIL_SCALE 14
+#define COMBINED_GEN_WAVE_DETAIL_ROUGHNESS 15
+#define COMBINED_GEN_WAVE_PHASE_OFFSET 16
+#define COMBINED_GEN_WAVE_GLOBAL_BLUR 17
+#define COMBINED_GEN_WAVE_GLOBAL_BALANCE 18
+#define COMBINED_GEN_WAVE_GLOBAL_CONTRAST 19
+#define COMBINED_GEN_WAVE_GLOBAL_INVERT 20
+/* The Weave. */
+#define COMBINED_GEN_WEAVE_PATTERN 8
+#define COMBINED_GEN_WEAVE_THREAD_WIDTH 9
+#define COMBINED_GEN_WEAVE_GAP 10
+#define COMBINED_GEN_WEAVE_SOFTEN 11
+#define COMBINED_GEN_WEAVE_JITTER 12
+#define COMBINED_GEN_WEAVE_GLOBAL_BLUR 13
+#define COMBINED_GEN_WEAVE_GLOBAL_BALANCE 14
+#define COMBINED_GEN_WEAVE_GLOBAL_CONTRAST 15
+#define COMBINED_GEN_WEAVE_GLOBAL_INVERT 16
+#define COMBINED_GEN_WEAVE_PLAIN 0
+#define COMBINED_GEN_WEAVE_TWILL 1
+/* The Grunge. */
+#define COMBINED_GEN_GRUNGE_DETAIL 8
+#define COMBINED_GEN_GRUNGE_ROUGHNESS 9
+#define COMBINED_GEN_GRUNGE_LACUNARITY 10
+#define COMBINED_GEN_GRUNGE_DISTORTION 11
+#define COMBINED_GEN_GRUNGE_VARIATION_STRENGTH 12
+#define COMBINED_GEN_GRUNGE_VARIATION_SCALE 13
+#define COMBINED_GEN_GRUNGE_THRESHOLD 14
+#define COMBINED_GEN_GRUNGE_SOFTEN 15
+#define COMBINED_GEN_GRUNGE_GLOBAL_BLUR 16
+#define COMBINED_GEN_GRUNGE_GLOBAL_BALANCE 17
+#define COMBINED_GEN_GRUNGE_GLOBAL_CONTRAST 18
+#define COMBINED_GEN_GRUNGE_GLOBAL_INVERT 19
+/* The Dirt. */
+#define COMBINED_GEN_DIRT_NOISE_SCALE 8
+#define COMBINED_GEN_DIRT_NOISE_DETAIL 9
+#define COMBINED_GEN_DIRT_NOISE_ROUGHNESS 10
+#define COMBINED_GEN_DIRT_NOISE_DISTORTION 11
+#define COMBINED_GEN_DIRT_NOISE_ROTATION 12
+#define COMBINED_GEN_DIRT_NOISE_OFFSET_X 13
+#define COMBINED_GEN_DIRT_NOISE_OFFSET_Y 14
+#define COMBINED_GEN_DIRT_NOISE_SEED 15
+#define COMBINED_GEN_DIRT_THRESHOLD 16
+#define COMBINED_GEN_DIRT_SOFTEN 17
+#define COMBINED_GEN_DIRT_CONTRAST 18
+#define COMBINED_GEN_DIRT_BRIGHTNESS 19
+#define COMBINED_GEN_DIRT_INVERT 20
+#define COMBINED_GEN_DIRT_GLOBAL_BLUR 21
+#define COMBINED_GEN_DIRT_GLOBAL_BALANCE 22
+#define COMBINED_GEN_DIRT_GLOBAL_CONTRAST 23
+#define COMBINED_GEN_DIRT_GLOBAL_INVERT 24
+/* The Edge Wear. */
+#define COMBINED_GEN_EDGE_WEAR_MODE 8
+#define COMBINED_GEN_EDGE_WEAR_NOISE_SCALE 9
+#define COMBINED_GEN_EDGE_WEAR_NOISE_DETAIL 10
+#define COMBINED_GEN_EDGE_WEAR_NOISE_ROUGHNESS 11
+#define COMBINED_GEN_EDGE_WEAR_NOISE_DISTORTION 12
+#define COMBINED_GEN_EDGE_WEAR_NOISE_ROTATION 13
+#define COMBINED_GEN_EDGE_WEAR_NOISE_OFFSET_X 14
+#define COMBINED_GEN_EDGE_WEAR_NOISE_OFFSET_Y 15
+#define COMBINED_GEN_EDGE_WEAR_NOISE_SEED 16
+#define COMBINED_GEN_EDGE_WEAR_NOISE_MIX 17
+#define COMBINED_GEN_EDGE_WEAR_THRESHOLD 18
+#define COMBINED_GEN_EDGE_WEAR_SOFTEN 19
+#define COMBINED_GEN_EDGE_WEAR_AO_MIX 20
+#define COMBINED_GEN_EDGE_WEAR_CONTRAST 21
+#define COMBINED_GEN_EDGE_WEAR_BRIGHTNESS 22
+#define COMBINED_GEN_EDGE_WEAR_INVERT 23
+#define COMBINED_GEN_EDGE_WEAR_GLOBAL_BLUR 24
+#define COMBINED_GEN_EDGE_WEAR_GLOBAL_BALANCE 25
+#define COMBINED_GEN_EDGE_WEAR_GLOBAL_CONTRAST 26
+#define COMBINED_GEN_EDGE_WEAR_GLOBAL_INVERT 27
+/* The Dust. */
+#define COMBINED_GEN_DUST_DIR_X 8
+#define COMBINED_GEN_DUST_DIR_Y 9
+#define COMBINED_GEN_DUST_DIR_Z 10
+#define COMBINED_GEN_DUST_ALIGN 11
+#define COMBINED_GEN_DUST_NOISE_SCALE 12
+#define COMBINED_GEN_DUST_NOISE_DETAIL 13
+#define COMBINED_GEN_DUST_NOISE_ROUGHNESS 14
+#define COMBINED_GEN_DUST_NOISE_DISTORTION 15
+#define COMBINED_GEN_DUST_NOISE_ROTATION 16
+#define COMBINED_GEN_DUST_NOISE_OFFSET_X 17
+#define COMBINED_GEN_DUST_NOISE_OFFSET_Y 18
+#define COMBINED_GEN_DUST_NOISE_SEED 19
+#define COMBINED_GEN_DUST_NOISE_MIX 20
+#define COMBINED_GEN_DUST_THRESHOLD 21
+#define COMBINED_GEN_DUST_SOFTEN 22
+#define COMBINED_GEN_DUST_CONTRAST 23
+#define COMBINED_GEN_DUST_BRIGHTNESS 24
+#define COMBINED_GEN_DUST_INVERT 25
+#define COMBINED_GEN_DUST_GLOBAL_BLUR 26
+#define COMBINED_GEN_DUST_GLOBAL_BALANCE 27
+#define COMBINED_GEN_DUST_GLOBAL_CONTRAST 28
+#define COMBINED_GEN_DUST_GLOBAL_INVERT 29
+/* The Curvature sides, #PaintLayerGeneratorCurvatureMode. */
+#define COMBINED_GEN_CURVATURE_MODE_EDGES 0
+#define COMBINED_GEN_CURVATURE_MODE_CAVITIES 1
+#define COMBINED_GEN_CURVATURE_MODE_DUAL 2
+#define COMBINED_GEN_CURVATURE_MODE_UNPROCESSED 3
+/* The Noise node's #eNodeNoiseTexture_Type octave sums. */
+#define COMBINED_GEN_NOISE_MULTIFRACTAL 0
+#define COMBINED_GEN_NOISE_FBM 1
+#define COMBINED_GEN_NOISE_HYBRID_MULTIFRACTAL 2
+#define COMBINED_GEN_NOISE_RIDGED_MULTIFRACTAL 3
+#define COMBINED_GEN_NOISE_HETERO_TERRAIN 4
+/* The #eNodeWave_* codes. */
+#define COMBINED_GEN_WAVE_BANDS 0
+#define COMBINED_GEN_WAVE_RINGS 1
+#define COMBINED_GEN_WAVE_BANDS_X 0
+#define COMBINED_GEN_WAVE_BANDS_Y 1
+#define COMBINED_GEN_WAVE_BANDS_Z 2
+#define COMBINED_GEN_WAVE_BANDS_DIAGONAL 3
+#define COMBINED_GEN_WAVE_RINGS_X 0
+#define COMBINED_GEN_WAVE_RINGS_Y 1
+#define COMBINED_GEN_WAVE_RINGS_Z 2
+#define COMBINED_GEN_WAVE_RINGS_SPHERICAL 3
+#define COMBINED_GEN_WAVE_PROFILE_SIN 0
+#define COMBINED_GEN_WAVE_PROFILE_SAW 1
+#define COMBINED_GEN_WAVE_PROFILE_TRI 2
+
+/* The Gradient payload's own codes (`DNA_material_types.h`). */
+#define COMBINED_GEN_GRADIENT_LINEAR 0
+#define COMBINED_GEN_GRADIENT_RADIAL 1
+#define COMBINED_GEN_GRADIENT_REPEAT_NONE 0
+#define COMBINED_GEN_GRADIENT_REPEAT_REPEAT 1
+#define COMBINED_GEN_GRADIENT_REPEAT_REFLECT 2
+#define COMBINED_GEN_SPACE_UV 0
+#define COMBINED_GEN_SPACE_OBJECT 1
+#define COMBINED_GEN_SPACE_GENERATED 2
+
+/* The blur radii the CPU constants spell: 72 texels at 2K for the shared global tail and the
+ * curvature's post blur, 12 for the mesh maps' local blur. */
+#define COMBINED_GEN_GLOBAL_BLUR_RADIUS_UV 0.03515625f
+#define COMBINED_GEN_LOCAL_BLUR_RADIUS_UV 0.005859375f
+
 struct MaskResources {
   [[sampler(0)]] sampler2D mask_tx;
   /** A Color Ramp or RGB Curves table, or the gather's placeholder for other filters. */
@@ -1625,6 +1912,18 @@ struct MaskResources {
   /** The painted surface's position and normal per canvas texel, for #COMBINED_LAYER_PROJECTED. */
   [[sampler(2)]] sampler2D proj_pos_tx;
   [[sampler(3)]] sampler2D proj_nrm_tx;
+  /** The generator mask item's textures: the primary and secondary mesh maps, the curvature
+   * ladder's six blurred levels and the band. Leaving them here, beside the other samplers, keeps
+   * the resource table's two families in the order the backends expect. */
+  [[sampler(4)]] sampler2D generator_atlas_tx;
+  [[sampler(5)]] sampler2D generator_secondary_tx;
+  [[sampler(6)]] sampler2D generator_level_0_tx;
+  [[sampler(7)]] sampler2D generator_level_1_tx;
+  [[sampler(8)]] sampler2D generator_level_2_tx;
+  [[sampler(9)]] sampler2D generator_level_3_tx;
+  [[sampler(10)]] sampler2D generator_level_4_tx;
+  [[sampler(11)]] sampler2D generator_level_5_tx;
+  [[sampler(12)]] sampler2D generator_ramp_tx;
   [[image(0, read_write, SFLOAT_16_16_16_16)]] image2D mask_img;
   /** The destination of #COMBINED_MASK_SLOT_STORE. */
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D slot_img;
@@ -1680,6 +1979,1847 @@ struct MaskResources {
   [[push_constant]] const int blend;
   /** A `COMBINED_FILTER_*` value; none for a map. */
   [[push_constant]] const int filter_kind;
+
+  /* -------------------------------------------------------------------- */
+  /** \name Generator Mask Items
+   *
+   * A generator mask item has no map: the pattern's factor at the texel's canvas UV goes through the
+   * item's band, whose colour the mask lays and whose alpha is its coverage. The formulas below are
+   * ports of the CPU reference (`paint_material_composite_generator.cc` and the
+   * `paint_layer_generator_*` helpers of `paint_layers_kind.hh`); `generator_subtype == 0` is an
+   * item without a generator, and every kind the shader does not name here is refused by BKE before
+   * a dispatch (#BKE_paint_layers_generator_gpu_mask_unsupported_reason).
+   * \{ */
+
+  /** The item's generator; zero for an item that has none. */
+  [[push_constant]] const int generator_subtype;
+  /** The Gradient's #eMaterialPaintLayerGradientSpace, unused by every other kind. */
+  [[push_constant]] const int generator_space;
+  /** #COMBINED_GEN_* bits: the bound textures and the band's layout. */
+  [[push_constant]] const int generator_flags;
+  /** The kind's schema parameters, four to a block. */
+  [[push_constant]] const float4 generator_params_0;
+  [[push_constant]] const float4 generator_params_1;
+  [[push_constant]] const float4 generator_params_2;
+  [[push_constant]] const float4 generator_params_3;
+  [[push_constant]] const float4 generator_params_4;
+  [[push_constant]] const float4 generator_params_5;
+  [[push_constant]] const float4 generator_params_6;
+  [[push_constant]] const float4 generator_params_7;
+  /** The Gradient payload's line: `xyz` start, `w` the line type; then end, `w` the repeat; then the
+   * midpoint in `.x`. */
+  [[push_constant]] const float4 generator_gradient_start;
+  [[push_constant]] const float4 generator_gradient_end;
+  [[push_constant]] const float4 generator_gradient_mid;
+  /** The scalar channel's fallback ends: `.x` start, `.y` end. */
+  [[push_constant]] const float4 generator_scalar;
+
+  /** One schema parameter, unpacked from the eight pushed blocks. */
+  float generator_param(int index)
+  {
+    float4 block = float4(0.0f);
+    const int slot = index >> 2;
+    if (slot == 0) {
+      block = generator_params_0;
+    }
+    else if (slot == 1) {
+      block = generator_params_1;
+    }
+    else if (slot == 2) {
+      block = generator_params_2;
+    }
+    else if (slot == 3) {
+      block = generator_params_3;
+    }
+    else if (slot == 4) {
+      block = generator_params_4;
+    }
+    else if (slot == 5) {
+      block = generator_params_5;
+    }
+    else if (slot == 6) {
+      block = generator_params_6;
+    }
+    else if (slot == 7) {
+      block = generator_params_7;
+    }
+    else {
+      return 0.0f;
+    }
+    /* Written out by lane: a dynamic vector subscript is not an overload every backend has. */
+    const int lane = index & 3;
+    if (lane == 0) {
+      return block.x;
+    }
+    if (lane == 1) {
+      return block.y;
+    }
+    if (lane == 2) {
+      return block.z;
+    }
+    return block.w;
+  }
+
+  /** `paint_layer_generator_levels_apply`: brightness, contrast, inversion. */
+  float generator_levels_apply(float value, float brightness, float contrast_value, bool invert_value)
+  {
+    float shaped = clamp(value + brightness, 0.0f, 1.0f);
+    shaped = clamp((shaped - 0.5f) * contrast_value + 0.5f, 0.0f, 1.0f);
+    return invert_value ? 1.0f - shaped : shaped;
+  }
+
+  /** `paint_layer_generator_curvature_range_remap`: the kept range's remap, the step at its limit. */
+  float generator_range_remap(float value, float balance, float contrast_value)
+  {
+    const float balance01 = clamp(0.5f + 0.5f * balance, 0.0f, 1.0f);
+    const float low = max(1.0f - 2.0f * balance01, 0.0f);
+    const float high = min(2.0f - 2.0f * balance01, 1.0f);
+    const float middle = (low + high) * 0.5f;
+    const float keep = 1.0f - clamp(contrast_value, 0.0f, 1.0f);
+    const float first = middle - (middle - low) * keep;
+    const float last = middle + (high - middle) * keep;
+    const float span = last - first;
+    if (span < 1e-6f) {
+      return (value >= middle) ? 1.0f : 0.0f;
+    }
+    return clamp((value - first) / span, 0.0f, 1.0f);
+  }
+
+  /** `paint_layer_generator_global_apply`: the shared tail around a finished factor. */
+  float generator_global_apply(float value, float balance01, float contrast_value, bool invert_value)
+  {
+    const float mapped = generator_range_remap(
+        value, 2.0f * clamp(balance01, 0.0f, 1.0f) - 1.0f, contrast_value);
+    return invert_value ? 1.0f - mapped : mapped;
+  }
+
+  /** `paint_layer_generator_facing_falloff`: the dot walked from the alignment's low edge. */
+  float generator_facing_falloff(float facing_dot, float align)
+  {
+    const float falloff = max(align, 1e-4f);
+    return clamp((facing_dot - (1.0f - falloff)) / falloff, 0.0f, 1.0f);
+  }
+
+  /** The UV radius a normalized \a blur reaches at 2K, halved like the CPU's tap step. */
+  float generator_global_blur_step(float blur)
+  {
+    return clamp(blur, 0.0f, 1.0f) * COMBINED_GEN_GLOBAL_BLUR_RADIUS_UV * 0.5f;
+  }
+
+  /** `paint_layer_generator_seed_offset`: the golden-ratio walk the placement seed moves by. */
+  float3 generator_seed_offset(int seed)
+  {
+    const float s = float(seed);
+    float x = s * 0.6180339887498948482f;
+    x -= floor(x);
+    float y = s * 0.7548776662466927361f;
+    y -= floor(y);
+    return float3(x, y, 0.0f);
+  }
+
+  /**
+   * `mesh_map_atlas_sample` through the image's GPU texture: the atlas image's sampler repeats, so
+   * the lookup is clamped to the texel centres, the Extend read the CPU factor spells.
+   */
+  float4 generator_atlas_read(sampler2D tx, float2 uv)
+  {
+    const float2 size = float2(textureSize(tx, 0));
+    const float2 clamped = clamp(uv, float2(0.5f) / size, float2(1.0f) - float2(0.5f) / size);
+    return textureLod(tx, clamped, 0.0f);
+  }
+
+  /** One curvature level's red, from the sampler the ladder bit names. */
+  float generator_curvature_level(int index, float2 uv)
+  {
+    if (index == 0) {
+      return generator_atlas_read(generator_level_0_tx, uv).x;
+    }
+    if (index == 1) {
+      return generator_atlas_read(generator_level_1_tx, uv).x;
+    }
+    if (index == 2) {
+      return generator_atlas_read(generator_level_2_tx, uv).x;
+    }
+    if (index == 3) {
+      return generator_atlas_read(generator_level_3_tx, uv).x;
+    }
+    if (index == 4) {
+      return generator_atlas_read(generator_level_4_tx, uv).x;
+    }
+    return generator_atlas_read(generator_level_5_tx, uv).x;
+  }
+
+  /** `paint_layer_generator_coordinate`: the rows' shared placement chain. */
+  float3 generator_placed(float2 uv)
+  {
+    float3 coordinate = float3(uv, 0.0f);
+    if ((generator_flags & COMBINED_GEN_NO_PLACEMENT) != 0) {
+      return coordinate;
+    }
+    const float scale_x = generator_param(COMBINED_GEN_PARAM_SCALE);
+    const float scale_y = generator_param(COMBINED_GEN_PARAM_SCALE_Y);
+    const bool locked = generator_param(COMBINED_GEN_PARAM_SCALE_LOCK) != 0.0f;
+    const float ratio = (locked || scale_x <= 0.0f) ? 1.0f : scale_y / scale_x;
+    const float radians = generator_param(COMBINED_GEN_PARAM_ROTATION) * (M_PI / 180.0f);
+    const float cos_r = cos(radians);
+    const float sin_r = sin(radians);
+    coordinate = float3(cos_r * coordinate.x - sin_r * coordinate.y,
+                        sin_r * coordinate.x + cos_r * coordinate.y,
+                        coordinate.z);
+    coordinate *= float3(1.0f, ratio, 1.0f);
+    return coordinate +
+           float3(generator_param(COMBINED_GEN_PARAM_OFFSET_X),
+                  generator_param(COMBINED_GEN_PARAM_OFFSET_Y),
+                  0.0f) +
+           generator_seed_offset(int(generator_param(COMBINED_GEN_PARAM_SEED)));
+  }
+
+  /** `generator_mesh_map_factor`: the atlas read through the local blur and its levels tail. */
+  float generator_mesh_map(float2 uv, bool mean_rgb)
+  {
+    if ((generator_flags & COMBINED_GEN_ATLAS) == 0) {
+      return 0.0f;
+    }
+    const float blur = generator_param(COMBINED_GEN_MESH_MAP_BLUR);
+    float value;
+    if (blur > 0.0f) {
+      const float step = clamp(blur, 0.0f, 4.0f) / 4.0f * COMBINED_GEN_LOCAL_BLUR_RADIUS_UV * 0.5f;
+      float sum = 0.0f;
+      for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          const float4 c = generator_atlas_read(
+              generator_atlas_tx, uv + float2(float(dx), float(dy)) * step);
+          sum += mean_rgb ? (c.x + c.y + c.z) / 3.0f : c.x;
+        }
+      }
+      value = sum / 9.0f;
+    }
+    else {
+      const float4 c = generator_atlas_read(generator_atlas_tx, uv);
+      value = mean_rgb ? (c.x + c.y + c.z) / 3.0f : c.x;
+    }
+    value = generator_range_remap(
+        value,
+        2.0f * clamp(generator_param(COMBINED_GEN_MESH_MAP_BALANCE), 0.0f, 1.0f) - 1.0f,
+        generator_param(COMBINED_GEN_MESH_MAP_CONTRAST));
+    return (generator_param(COMBINED_GEN_MESH_MAP_INVERT) != 0.0f) ? 1.0f - value : value;
+  }
+
+  /** `generator_factor_checker`: the node's own cell parity. */
+  float generator_checker(float3 vector)
+  {
+    const float3 p =
+        (vector * generator_param(COMBINED_GEN_PARAM_SCALE) + 0.000001f) * 0.999999f;
+    const int xi = abs(int(floor(p.x)));
+    const int yi = abs(int(floor(p.y)));
+    const int zi = abs(int(floor(p.z)));
+    return ((xi % 2 == yi % 2) == (zi % 2)) ? 1.0f : 0.0f;
+  }
+
+  /** `procedural_brick_noise`: the tint hash, in 0..2 (the caller clamps it with the bias). */
+  float generator_brick_noise(uint n)
+  {
+    n = (n + 1013u) & 0x7fffffffu;
+    n = (n >> 13) ^ n;
+    const uint nn = (n * (n * n * 60493u + 19990303u) + 1376312589u) & 0x7fffffffu;
+    return 0.5f * (float(nn) / 1073741824.0f);
+  }
+
+  /** The C++ remainder of two ints, spelled through the truncating conversion: GLSL leaves the sign
+   * of a negative `%` operand (and of an integer division) undefined. */
+  int generator_int_mod(int a, int b)
+  {
+    return a - int(float(a) / float(b)) * b;
+  }
+
+  /** `procedural_brick_factor`: the node's colour socket with white/black/black ends. */
+  float generator_brick(float3 vector)
+  {
+    float3 p = vector * generator_param(COMBINED_GEN_PARAM_SCALE);
+    const float mortar_size = generator_param(COMBINED_GEN_BRICK_MORTAR_SIZE);
+    const float mortar_smooth = generator_param(COMBINED_GEN_BRICK_MORTAR_SMOOTH);
+    const float bias = generator_param(COMBINED_GEN_BRICK_BIAS);
+    float brick_width = generator_param(COMBINED_GEN_BRICK_WIDTH);
+    const float row_height = generator_param(COMBINED_GEN_BRICK_ROW_HEIGHT);
+    const float offset_amount = generator_param(COMBINED_GEN_BRICK_OFFSET);
+    const int offset_frequency = int(generator_param(COMBINED_GEN_BRICK_OFFSET_FREQUENCY));
+    const float squash_amount = generator_param(COMBINED_GEN_BRICK_SQUASH);
+    const int squash_frequency = int(generator_param(COMBINED_GEN_BRICK_SQUASH_FREQUENCY));
+
+    float offset = 0.0f;
+    const int rownum = int(floor(p.y / row_height));
+    if (offset_frequency != 0 && squash_frequency != 0) {
+      brick_width *= (generator_int_mod(rownum, squash_frequency) != 0) ? 1.0f : squash_amount;
+      offset = (generator_int_mod(rownum, offset_frequency) != 0) ?
+                   0.0f :
+                   (brick_width * offset_amount);
+    }
+    const int bricknum = int(floor((p.x + offset) / brick_width));
+    const float x = (p.x + offset) - brick_width * float(bricknum);
+    const float y = p.y - row_height * float(rownum);
+    /* The hash key is `(rownum << 16) + (bricknum & 0xFFFF)` in C++: the uint conversions keep the
+     * two's-complement bit pattern, which a signed shift and mask do not have to. */
+    const uint tint_key = uint(rownum) * 65536u + (uint(bricknum) & 0xFFFFu);
+    const float tint = clamp(generator_brick_noise(tint_key) + bias, 0.0f, 1.0f);
+    float min_dist = min(min(x, y), min(brick_width - x, row_height - y));
+    float mortar;
+    if (min_dist >= mortar_size) {
+      mortar = 0.0f;
+    }
+    else if (mortar_smooth == 0.0f) {
+      mortar = 1.0f;
+    }
+    else {
+      min_dist = 1.0f - min_dist / mortar_size;
+      if (min_dist < mortar_smooth) {
+        const float f = min_dist / mortar_smooth;
+        mortar = 3.0f * f * f - 2.0f * f * f * f;
+      }
+      else {
+        mortar = 1.0f;
+      }
+    }
+    return (1.0f - tint) * (1.0f - mortar);
+  }
+
+  /** `procedural_magic_color`: the node's own sin/cos pyramid, its mean the factor. */
+  float generator_magic(float3 vector)
+  {
+    const int depth = int(clamp(generator_param(COMBINED_GEN_MAGIC_DEPTH), 0.0f, 10.0f));
+    const float distortion = generator_param(COMBINED_GEN_MAGIC_DISTORTION);
+    const float3 p = vector * generator_param(COMBINED_GEN_PARAM_SCALE);
+    float x = sin((p.x + p.y + p.z) * 5.0f);
+    float y = cos((-p.x + p.y - p.z) * 5.0f);
+    float z = -cos((-p.x - p.y + p.z) * 5.0f);
+    if (depth > 0) {
+      x *= distortion;
+      y *= distortion;
+      z *= distortion;
+      y = -cos(x - y + z);
+      y *= distortion;
+      if (depth > 1) {
+        x = cos(x - y - z);
+        x *= distortion;
+        if (depth > 2) {
+          z = sin(-x - y - z);
+          z *= distortion;
+          if (depth > 3) {
+            x = -cos(-x + y - z);
+            x *= distortion;
+            if (depth > 4) {
+              y = -sin(-x + y + z);
+              y *= distortion;
+              if (depth > 5) {
+                y = -cos(-x + y + z);
+                y *= distortion;
+                if (depth > 6) {
+                  x = cos(x + y + z);
+                  x *= distortion;
+                  if (depth > 7) {
+                    z = sin(x + y - z);
+                    z *= distortion;
+                    if (depth > 8) {
+                      x = -cos(-x - y + z);
+                      x *= distortion;
+                      if (depth > 9) {
+                        y = -sin(x - y + z);
+                        y *= distortion;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (distortion != 0.0f) {
+      const float d = distortion * 2.0f;
+      x /= d;
+      y /= d;
+      z /= d;
+    }
+    return ((0.5f - x) + (0.5f - y) + (0.5f - z)) / 3.0f;
+  }
+
+  /** `generator_factor_at`'s Facing branch: the baked world normal dotted with the row's axis. */
+  float generator_facing(float2 uv)
+  {
+    if ((generator_flags & COMBINED_GEN_ATLAS) == 0) {
+      return 0.0f;
+    }
+    const float3 sampled = generator_atlas_read(generator_atlas_tx, uv).xyz * 2.0f - 1.0f;
+    float3 direction = float3(generator_param(COMBINED_GEN_FACING_DIR_X),
+                              generator_param(COMBINED_GEN_FACING_DIR_Y),
+                              generator_param(COMBINED_GEN_FACING_DIR_Z));
+    const float length_sq = dot(direction, direction);
+    if (length_sq > 1e-35f) {
+      direction *= inversesqrt(length_sq);
+    }
+    else {
+      /* `normalize_v3` zeroes a vector too small to normalize, and the dot then asks nothing. */
+      direction = float3(0.0f);
+    }
+    return generator_levels_apply(
+        generator_facing_falloff(dot(sampled, direction),
+                                 generator_param(COMBINED_GEN_FACING_ALIGN)),
+        generator_param(COMBINED_GEN_FACING_BRIGHTNESS),
+        generator_param(COMBINED_GEN_FACING_CONTRAST),
+        generator_param(COMBINED_GEN_FACING_INVERT) != 0.0f);
+  }
+
+  /** `generator_factor_position`: one axis of the raw UV between the range's ends. */
+  float generator_position(float2 uv)
+  {
+    const int axis = int(clamp(generator_param(COMBINED_GEN_POSITION_AXIS), 0.0f, 2.0f));
+    float component = uv.y;
+    if (axis == 0) {
+      component = uv.x;
+    }
+    else if (axis == 2) {
+      component = 0.0f;
+    }
+    const float start = generator_param(COMBINED_GEN_POSITION_START);
+    const float end = generator_param(COMBINED_GEN_POSITION_END);
+    const float span = end - start;
+    const float walked = (abs(span) < 1e-9f) ? 0.0f : clamp((component - start) / span, 0.0f, 1.0f);
+    return generator_levels_apply(walked,
+                                  generator_param(COMBINED_GEN_POSITION_BRIGHTNESS),
+                                  generator_param(COMBINED_GEN_POSITION_CONTRAST),
+                                  generator_param(COMBINED_GEN_POSITION_INVERT) != 0.0f);
+  }
+
+  /** `paint_layer_generator_curvature_mode`: the accumulated sides read through the mode. */
+  float generator_curvature_mode(float edges, float cavities, int mode_value)
+  {
+    if (mode_value == 0) {
+      return edges;
+    }
+    if (mode_value == 1) {
+      return cavities;
+    }
+    if (mode_value == 2) {
+      return 1.0f - (1.0f - edges) * (1.0f - cavities);
+    }
+    return 0.5f + 0.5f * (edges - cavities);
+  }
+
+  /** `curvature_factor_at`: the atlas and its ladder through the micro detail and the local tail. */
+  float generator_curvature_at(float2 uv)
+  {
+    if ((generator_flags & COMBINED_GEN_ATLAS) == 0) {
+      return 0.0f;
+    }
+    const float response_atlas =
+        clamp((generator_atlas_read(generator_atlas_tx, uv).x - 0.5f) * 2.0f, -1.0f, 1.0f);
+    float responses[7];
+    responses[0] = response_atlas;
+    for (int i = 0; i < 6; i++) {
+      if ((generator_flags & (COMBINED_GEN_LEVEL_1 << i)) != 0) {
+        responses[i + 1] = generator_curvature_level(i, uv) * 2.0f - 1.0f;
+      }
+      else {
+        /* A level this payload does not carry answers the atlas's own response, the CPU's own
+         * fallback: a missing ladder still reads the bake rather than a neutral placeholder. */
+        responses[i + 1] = response_atlas;
+      }
+    }
+    const float micro_intensity = generator_param(COMBINED_GEN_CURVATURE_MICRO_INTENSITY);
+    if (micro_intensity > 0.0f && (generator_flags & COMBINED_GEN_SECONDARY) != 0) {
+      const float radius = generator_param(COMBINED_GEN_CURVATURE_MICRO_RADIUS);
+      const float scale = generator_param(COMBINED_GEN_CURVATURE_MICRO_SCALE);
+      const float right_x =
+          generator_atlas_read(generator_secondary_tx, uv + float2(radius, 0.0f)).x * 2.0f - 1.0f;
+      const float left_x =
+          generator_atlas_read(generator_secondary_tx, uv - float2(radius, 0.0f)).x * 2.0f - 1.0f;
+      const float up_y =
+          generator_atlas_read(generator_secondary_tx, uv + float2(0.0f, radius)).y * 2.0f - 1.0f;
+      const float down_y =
+          generator_atlas_read(generator_secondary_tx, uv - float2(0.0f, radius)).y * 2.0f - 1.0f;
+      const float divergence = clamp(((right_x - left_x) + (up_y - down_y)) * scale, -1.0f, 1.0f);
+      responses[0] = clamp(responses[0] + micro_intensity * divergence, -1.0f, 1.0f);
+    }
+
+    float weights[7];
+    weights[0] = generator_param(COMBINED_GEN_CURVATURE_SHARP);
+    weights[1] = generator_param(COMBINED_GEN_CURVATURE_FINE);
+    weights[2] = generator_param(COMBINED_GEN_CURVATURE_SOFT);
+    weights[3] = generator_param(COMBINED_GEN_CURVATURE_MEDIUM);
+    weights[4] = generator_param(COMBINED_GEN_CURVATURE_LARGE);
+    weights[5] = generator_param(COMBINED_GEN_CURVATURE_BIG);
+    weights[6] = generator_param(COMBINED_GEN_CURVATURE_HUGE);
+    float edges = 0.0f;
+    float cavities = 0.0f;
+    for (int i = 0; i < 7; i++) {
+      /* `paint_layer_generator_curvature_accumulate`: a screen union of each side. */
+      const float w = clamp(weights[i], 0.0f, 1.0f);
+      const float positive = max(responses[i], 0.0f);
+      const float negative = min(responses[i], 0.0f);
+      edges = 1.0f - (1.0f - edges) * (1.0f - w * positive);
+      cavities = 1.0f - (1.0f - cavities) * (1.0f + w * negative);
+    }
+    const int mode_value = int(generator_param(COMBINED_GEN_CURVATURE_MODE));
+    return generator_levels_apply(
+        generator_curvature_mode(edges, cavities, mode_value),
+        generator_param(COMBINED_GEN_CURVATURE_BRIGHTNESS),
+        generator_param(COMBINED_GEN_CURVATURE_CONTRAST),
+        generator_param(COMBINED_GEN_CURVATURE_INVERT) != 0.0f);
+  }
+
+  /** `paint_layer_generator_curvature_cpu_factor`: the 3x3 global blur and the global tail. */
+  float generator_curvature(float2 uv)
+  {
+    if ((generator_flags & COMBINED_GEN_ATLAS) == 0) {
+      return 0.0f;
+    }
+    const float blur = generator_param(COMBINED_GEN_CURVATURE_GLOBAL_BLUR);
+    float curvature;
+    if (blur > 0.0f) {
+      const float step = generator_global_blur_step(blur);
+      float sum = 0.0f;
+      for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          sum += generator_curvature_at(uv + float2(float(dx), float(dy)) * step);
+        }
+      }
+      curvature = sum / 9.0f;
+    }
+    else {
+      curvature = generator_curvature_at(uv);
+    }
+    return generator_global_apply(curvature,
+                                  generator_param(COMBINED_GEN_CURVATURE_GLOBAL_BALANCE),
+                                  generator_param(COMBINED_GEN_CURVATURE_GLOBAL_CONTRAST),
+                                  generator_param(COMBINED_GEN_CURVATURE_GLOBAL_INVERT) != 0.0f);
+  }
+
+  /** `math::gradient_remap_midpoint`: the cubic bend that takes the midpoint to 0.5. */
+  float generator_gradient_midpoint(float t, float midpoint)
+  {
+    if (t <= 0.0f) {
+      return 0.0f;
+    }
+    if (t >= 1.0f) {
+      return 1.0f;
+    }
+    const float mid = clamp(midpoint, 0.05f, 0.95f);
+    if (abs(mid - 0.5f) < 1e-4f) {
+      return t;
+    }
+    if (t <= mid) {
+      const float u = t / mid;
+      const float u2 = u * u;
+      const float u3 = u2 * u;
+      return (u3 - 2.0f * u2 + u) * 0.5f + (-2.0f * u3 + 3.0f * u2) * 0.5f + (u3 - u2) * mid;
+    }
+    const float im = 1.0f - mid;
+    const float u = (t - mid) / im;
+    const float u2 = u * u;
+    const float u3 = u2 * u;
+    return (2.0f * u3 - 3.0f * u2 + 1.0f) * 0.5f + (u3 - 2.0f * u2 + u) * im +
+           (-2.0f * u3 + 3.0f * u2) + (u3 - u2) * 0.5f;
+  }
+
+  /** `BKE_paint_layers_gradient_factor`: the payload's line, its repeat and midpoint remap. */
+  float generator_gradient(float2 uv)
+  {
+    float3 start = generator_gradient_start.xyz;
+    float3 end = generator_gradient_end.xyz;
+    float3 point = float3(uv, 0.0f);
+    const bool is_uv = (generator_space != COMBINED_GEN_SPACE_OBJECT) &&
+                       (generator_space != COMBINED_GEN_SPACE_GENERATED);
+    if (is_uv) {
+      start.z = 0.0f;
+      end.z = 0.0f;
+      point.z = 0.0f;
+    }
+    const float3 delta = end - start;
+    const float len_sq = dot(delta, delta);
+    float t = 0.0f;
+    if (len_sq > 1e-12f) {
+      const float3 offset = point - start;
+      t = (int(generator_gradient_start.w + 0.5f) == COMBINED_GEN_GRADIENT_RADIAL) ?
+              length(offset) * inversesqrt(len_sq) :
+              dot(offset, delta) / len_sq;
+    }
+    const int repeat = int(generator_gradient_end.w + 0.5f);
+    if (repeat == COMBINED_GEN_GRADIENT_REPEAT_REPEAT) {
+      t = t - floor(t);
+    }
+    else if (repeat == COMBINED_GEN_GRADIENT_REPEAT_REFLECT) {
+      const float wrapped = mod(abs(t), 2.0f);
+      t = (wrapped > 1.0f) ? (2.0f - wrapped) : wrapped;
+    }
+    else {
+      t = clamp(t, 0.0f, 1.0f);
+    }
+    return generator_gradient_midpoint(t, generator_gradient_mid.x);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /** \name Perlin noise port
+   *
+   * A port of the subset of `BLI_noise.hh` the generator kinds below read: the lookup3 hash
+   * (`blender::noise::hash`), the Perlin gradient noise (`perlin_noise`/`perlin_signed`) and the
+   * fractal sums (`perlin_fbm`, the multi-/ridged-/hybrid-fractal and hetero-terrain bodies) with
+   * the distorted wrapper. Every uint step has the same wrapping arithmetic as the C++, so the
+   * octave sums and the seeded distortion offsets agree with the CPU composite. The Voronoi half
+   * of `BLI_noise.hh` is not ported yet, so the kinds built on it stay refused by BKE.
+   * \{ */
+
+  /** `BLI_noise.hh`'s `hash_bit_rotate`. */
+  uint generator_noise_rot(uint x, uint k)
+  {
+    return (x << k) | (x >> (32u - k));
+  }
+
+  /** The `final` mix of Jenkins' lookup3, shared by every arity below. */
+  uint generator_noise_hash_final(uint a, uint b, uint c)
+  {
+    c ^= b;
+    c -= generator_noise_rot(b, 14u);
+    a ^= c;
+    a -= generator_noise_rot(c, 11u);
+    b ^= a;
+    b -= generator_noise_rot(a, 25u);
+    c ^= b;
+    c -= generator_noise_rot(b, 16u);
+    a ^= c;
+    a -= generator_noise_rot(c, 4u);
+    b ^= a;
+    b -= generator_noise_rot(a, 14u);
+    c ^= b;
+    c -= generator_noise_rot(b, 24u);
+    return c;
+  }
+
+  uint generator_noise_hash1(uint kx)
+  {
+    const uint base = 0xdeadbeefu + (1u << 2u) + 13u;
+    uint a = base;
+    const uint b = base;
+    const uint c = base;
+    a += kx;
+    return generator_noise_hash_final(a, b, c);
+  }
+
+  uint generator_noise_hash2(uint kx, uint ky)
+  {
+    const uint base = 0xdeadbeefu + (2u << 2u) + 13u;
+    uint a = base;
+    uint b = base;
+    const uint c = base;
+    a += kx;
+    b += ky;
+    return generator_noise_hash_final(a, b, c);
+  }
+
+  uint generator_noise_hash3(uint kx, uint ky, uint kz)
+  {
+    const uint base = 0xdeadbeefu + (3u << 2u) + 13u;
+    uint a = base;
+    uint b = base;
+    uint c = base;
+    a += kx;
+    b += ky;
+    c += kz;
+    return generator_noise_hash_final(a, b, c);
+  }
+
+  /** `hash_float_to_float` of a float pair: the two IEEE bit patterns hashed. */
+  float generator_noise_hash_float2_to_float(float x, float y)
+  {
+    return float(generator_noise_hash2(floatBitsToUint(x), floatBitsToUint(y))) / 4294967295.0f;
+  }
+
+  /** `std::fmod`, which is what `math::mod` spells: GLSL's `mod` floors instead. */
+  float generator_noise_fmod(float a, float b)
+  {
+    return a - trunc(a / b) * b;
+  }
+
+  /** `noise::fade`. */
+  float generator_noise_fade(float t)
+  {
+    return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+  }
+
+  float generator_noise_negate_if(float value, uint condition)
+  {
+    return (condition != 0u) ? -value : value;
+  }
+
+  /** The 1D/2D/3D gradient of a hash, `noise_grad`. */
+  float generator_noise_grad1(uint hash, float x)
+  {
+    const uint h = hash & 15u;
+    const float g = 1.0f + float(h & 7u);
+    return generator_noise_negate_if(g, h & 8u) * x;
+  }
+
+  float generator_noise_grad2(uint hash, float x, float y)
+  {
+    const uint h = hash & 7u;
+    const float u = (h < 4u) ? x : y;
+    const float v = 2.0f * ((h < 4u) ? y : x);
+    return generator_noise_negate_if(u, h & 1u) + generator_noise_negate_if(v, h & 2u);
+  }
+
+  float generator_noise_grad3(uint hash, float x, float y, float z)
+  {
+    const uint h = hash & 15u;
+    const float u = (h < 8u) ? x : y;
+    const float vt = ((h == 12u) || (h == 14u)) ? x : z;
+    const float v = (h < 4u) ? y : vt;
+    return generator_noise_negate_if(u, h & 1u) + generator_noise_negate_if(v, h & 2u);
+  }
+
+  /** `perlin_noise` in two dimensions. */
+  float generator_perlin_noise2(float2 position)
+  {
+    const float fx_floor = floor(position.x);
+    const float fy_floor = floor(position.y);
+    const int xi = int(fx_floor);
+    const int yi = int(fy_floor);
+    const float fx = position.x - fx_floor;
+    const float fy = position.y - fy_floor;
+    const float u = generator_noise_fade(fx);
+    const float v = generator_noise_fade(fy);
+    const uint x = uint(xi);
+    const uint y = uint(yi);
+    const float v0 = generator_noise_grad2(generator_noise_hash2(x, y), fx, fy);
+    const float v1 = generator_noise_grad2(generator_noise_hash2(x + 1u, y), fx - 1.0f, fy);
+    const float v2 = generator_noise_grad2(generator_noise_hash2(x, y + 1u), fx, fy - 1.0f);
+    const float v3 =
+        generator_noise_grad2(generator_noise_hash2(x + 1u, y + 1u), fx - 1.0f, fy - 1.0f);
+    const float x1 = 1.0f - u;
+    return (1.0f - v) * (v0 * x1 + v1 * u) + v * (v2 * x1 + v3 * u);
+  }
+
+  /** `perlin_noise` in three dimensions. */
+  float generator_perlin_noise3(float3 position)
+  {
+    const float fx_floor = floor(position.x);
+    const float fy_floor = floor(position.y);
+    const float fz_floor = floor(position.z);
+    const int xi = int(fx_floor);
+    const int yi = int(fy_floor);
+    const int zi = int(fz_floor);
+    const float fx = position.x - fx_floor;
+    const float fy = position.y - fy_floor;
+    const float fz = position.z - fz_floor;
+    const float u = generator_noise_fade(fx);
+    const float v = generator_noise_fade(fy);
+    const float w = generator_noise_fade(fz);
+    const uint x = uint(xi);
+    const uint y = uint(yi);
+    const uint z = uint(zi);
+    const float v0 = generator_noise_grad3(generator_noise_hash3(x, y, z), fx, fy, fz);
+    const float v1 =
+        generator_noise_grad3(generator_noise_hash3(x + 1u, y, z), fx - 1.0f, fy, fz);
+    const float v2 =
+        generator_noise_grad3(generator_noise_hash3(x, y + 1u, z), fx, fy - 1.0f, fz);
+    const float v3 =
+        generator_noise_grad3(generator_noise_hash3(x + 1u, y + 1u, z), fx - 1.0f, fy - 1.0f, fz);
+    const float v4 =
+        generator_noise_grad3(generator_noise_hash3(x, y, z + 1u), fx, fy, fz - 1.0f);
+    const float v5 =
+        generator_noise_grad3(generator_noise_hash3(x + 1u, y, z + 1u), fx - 1.0f, fy, fz - 1.0f);
+    const float v6 = generator_noise_grad3(
+        generator_noise_hash3(x, y + 1u, z + 1u), fx, fy - 1.0f, fz - 1.0f);
+    const float v7 = generator_noise_grad3(
+        generator_noise_hash3(x + 1u, y + 1u, z + 1u), fx - 1.0f, fy - 1.0f, fz - 1.0f);
+    const float x1 = 1.0f - u;
+    const float y1 = 1.0f - v;
+    const float z1 = 1.0f - w;
+    return z1 * (y1 * (v0 * x1 + v1 * u) + v * (v2 * x1 + v3 * u)) +
+           w * (y1 * (v4 * x1 + v5 * u) + v * (v6 * x1 + v7 * u));
+  }
+
+  /** `perlin_signed`: the 100000 repeat guard and the OSL range correction. */
+  float generator_perlin_signed2(float2 position)
+  {
+    const float2 correction = float2((abs(position.x) >= 1000000.0f) ? 0.5f : 0.0f,
+                                     (abs(position.y) >= 1000000.0f) ? 0.5f : 0.0f);
+    const float2 wrapped = float2(generator_noise_fmod(position.x, 100000.0f),
+                                  generator_noise_fmod(position.y, 100000.0f));
+    return generator_perlin_noise2(wrapped + correction) * 0.6616f;
+  }
+
+  float generator_perlin_signed3(float3 position)
+  {
+    const float3 correction = float3((abs(position.x) >= 1000000.0f) ? 0.5f : 0.0f,
+                                     (abs(position.y) >= 1000000.0f) ? 0.5f : 0.0f,
+                                     (abs(position.z) >= 1000000.0f) ? 0.5f : 0.0f);
+    const float3 wrapped = float3(generator_noise_fmod(position.x, 100000.0f),
+                                  generator_noise_fmod(position.y, 100000.0f),
+                                  generator_noise_fmod(position.z, 100000.0f));
+    return generator_perlin_noise3(wrapped + correction) * 0.9820f;
+  }
+
+  /** `perlin_fbm` in two and three dimensions. */
+  float generator_perlin_fbm2(float2 p,
+                              float detail,
+                              float roughness,
+                              float lacunarity,
+                              bool normalize)
+  {
+    float fscale = 1.0f;
+    float amp = 1.0f;
+    float maxamp = 0.0f;
+    float sum = 0.0f;
+    const int detail_i = int(detail);
+    for (int i = 0; i <= detail_i; i++) {
+      const float t = generator_perlin_signed2(fscale * p);
+      sum += t * amp;
+      maxamp += amp;
+      amp *= roughness;
+      fscale *= lacunarity;
+    }
+    const float rmd = detail - floor(detail);
+    if (rmd != 0.0f) {
+      const float t = generator_perlin_signed2(fscale * p);
+      const float sum2 = sum + t * amp;
+      return normalize ? mix(0.5f * sum / maxamp + 0.5f,
+                             0.5f * sum2 / (maxamp + amp) + 0.5f,
+                             rmd) :
+                         mix(sum, sum2, rmd);
+    }
+    return normalize ? 0.5f * sum / maxamp + 0.5f : sum;
+  }
+
+  float generator_perlin_fbm3(float3 p,
+                              float detail,
+                              float roughness,
+                              float lacunarity,
+                              bool normalize)
+  {
+    float fscale = 1.0f;
+    float amp = 1.0f;
+    float maxamp = 0.0f;
+    float sum = 0.0f;
+    const int detail_i = int(detail);
+    for (int i = 0; i <= detail_i; i++) {
+      const float t = generator_perlin_signed3(fscale * p);
+      sum += t * amp;
+      maxamp += amp;
+      amp *= roughness;
+      fscale *= lacunarity;
+    }
+    const float rmd = detail - floor(detail);
+    if (rmd != 0.0f) {
+      const float t = generator_perlin_signed3(fscale * p);
+      const float sum2 = sum + t * amp;
+      return normalize ? mix(0.5f * sum / maxamp + 0.5f,
+                             0.5f * sum2 / (maxamp + amp) + 0.5f,
+                             rmd) :
+                         mix(sum, sum2, rmd);
+    }
+    return normalize ? 0.5f * sum / maxamp + 0.5f : sum;
+  }
+
+  /** The non-fBm fractal bodies, each the node's own sum over `perlin_signed`. */
+  float generator_perlin_multi_fractal2(float2 p,
+                                        float detail,
+                                        float roughness,
+                                        float lacunarity)
+  {
+    float value = 1.0f;
+    float pwr = 1.0f;
+    const int detail_i = int(detail);
+    for (int i = 0; i <= detail_i; i++) {
+      value *= (pwr * generator_perlin_signed2(p) + 1.0f);
+      pwr *= roughness;
+      p *= lacunarity;
+    }
+    const float rmd = detail - floor(detail);
+    if (rmd != 0.0f) {
+      value *= (rmd * pwr * generator_perlin_signed2(p) + 1.0f);
+    }
+    return value;
+  }
+
+  float generator_perlin_multi_fractal3(float3 p,
+                                        float detail,
+                                        float roughness,
+                                        float lacunarity)
+  {
+    float value = 1.0f;
+    float pwr = 1.0f;
+    const int detail_i = int(detail);
+    for (int i = 0; i <= detail_i; i++) {
+      value *= (pwr * generator_perlin_signed3(p) + 1.0f);
+      pwr *= roughness;
+      p *= lacunarity;
+    }
+    const float rmd = detail - floor(detail);
+    if (rmd != 0.0f) {
+      value *= (rmd * pwr * generator_perlin_signed3(p) + 1.0f);
+    }
+    return value;
+  }
+
+  float generator_perlin_hetero_terrain2(
+      float2 p, float detail, float roughness, float lacunarity, float offset)
+  {
+    float pwr = roughness;
+    float value = offset + generator_perlin_signed2(p);
+    p *= lacunarity;
+    const int detail_i = int(detail);
+    for (int i = 1; i <= detail_i; i++) {
+      const float increment = (generator_perlin_signed2(p) + offset) * pwr * value;
+      value += increment;
+      pwr *= roughness;
+      p *= lacunarity;
+    }
+    const float rmd = detail - floor(detail);
+    if (rmd != 0.0f) {
+      const float increment = (generator_perlin_signed2(p) + offset) * pwr * value;
+      value += rmd * increment;
+    }
+    return value;
+  }
+
+  float generator_perlin_hetero_terrain3(
+      float3 p, float detail, float roughness, float lacunarity, float offset)
+  {
+    float pwr = roughness;
+    float value = offset + generator_perlin_signed3(p);
+    p *= lacunarity;
+    const int detail_i = int(detail);
+    for (int i = 1; i <= detail_i; i++) {
+      const float increment = (generator_perlin_signed3(p) + offset) * pwr * value;
+      value += increment;
+      pwr *= roughness;
+      p *= lacunarity;
+    }
+    const float rmd = detail - floor(detail);
+    if (rmd != 0.0f) {
+      const float increment = (generator_perlin_signed3(p) + offset) * pwr * value;
+      value += rmd * increment;
+    }
+    return value;
+  }
+
+  float generator_perlin_hybrid_multi_fractal2(
+      float2 p, float detail, float roughness, float lacunarity, float offset, float gain)
+  {
+    float pwr = 1.0f;
+    float value = 0.0f;
+    float weight = 1.0f;
+    const int detail_i = int(detail);
+    for (int i = 0; (weight > 0.001f) && (i <= detail_i); i++) {
+      weight = min(weight, 1.0f);
+      const float signal = (generator_perlin_signed2(p) + offset) * pwr;
+      pwr *= roughness;
+      value += weight * signal;
+      weight *= gain * signal;
+      p *= lacunarity;
+    }
+    const float rmd = detail - floor(detail);
+    if ((rmd != 0.0f) && (weight > 0.001f)) {
+      weight = min(weight, 1.0f);
+      const float signal = (generator_perlin_signed2(p) + offset) * pwr;
+      value += rmd * weight * signal;
+    }
+    return value;
+  }
+
+  float generator_perlin_hybrid_multi_fractal3(
+      float3 p, float detail, float roughness, float lacunarity, float offset, float gain)
+  {
+    float pwr = 1.0f;
+    float value = 0.0f;
+    float weight = 1.0f;
+    const int detail_i = int(detail);
+    for (int i = 0; (weight > 0.001f) && (i <= detail_i); i++) {
+      weight = min(weight, 1.0f);
+      const float signal = (generator_perlin_signed3(p) + offset) * pwr;
+      pwr *= roughness;
+      value += weight * signal;
+      weight *= gain * signal;
+      p *= lacunarity;
+    }
+    const float rmd = detail - floor(detail);
+    if ((rmd != 0.0f) && (weight > 0.001f)) {
+      weight = min(weight, 1.0f);
+      const float signal = (generator_perlin_signed3(p) + offset) * pwr;
+      value += rmd * weight * signal;
+    }
+    return value;
+  }
+
+  float generator_perlin_ridged_multi_fractal2(
+      float2 p, float detail, float roughness, float lacunarity, float offset, float gain)
+  {
+    float pwr = roughness;
+    float signal = offset - abs(generator_perlin_signed2(p));
+    signal *= signal;
+    float value = signal;
+    float weight = 1.0f;
+    const int detail_i = int(detail);
+    for (int i = 1; i <= detail_i; i++) {
+      p *= lacunarity;
+      weight = clamp(signal * gain, 0.0f, 1.0f);
+      signal = offset - abs(generator_perlin_signed2(p));
+      signal *= signal;
+      signal *= weight;
+      value += signal * pwr;
+      pwr *= roughness;
+    }
+    return value;
+  }
+
+  float generator_perlin_ridged_multi_fractal3(
+      float3 p, float detail, float roughness, float lacunarity, float offset, float gain)
+  {
+    float pwr = roughness;
+    float signal = offset - abs(generator_perlin_signed3(p));
+    signal *= signal;
+    float value = signal;
+    float weight = 1.0f;
+    const int detail_i = int(detail);
+    for (int i = 1; i <= detail_i; i++) {
+      p *= lacunarity;
+      weight = clamp(signal * gain, 0.0f, 1.0f);
+      signal = offset - abs(generator_perlin_signed3(p));
+      signal *= signal;
+      signal *= weight;
+      value += signal * pwr;
+      pwr *= roughness;
+    }
+    return value;
+  }
+
+  /** `perlin_select`, the type switch over the five octave sums. */
+  float generator_perlin_select2(float2 p,
+                                 float detail,
+                                 float roughness,
+                                 float lacunarity,
+                                 float offset,
+                                 float gain,
+                                 int type,
+                                 bool normalize)
+  {
+    if (type == COMBINED_GEN_NOISE_MULTIFRACTAL) {
+      return generator_perlin_multi_fractal2(p, detail, roughness, lacunarity);
+    }
+    if (type == COMBINED_GEN_NOISE_FBM) {
+      return generator_perlin_fbm2(p, detail, roughness, lacunarity, normalize);
+    }
+    if (type == COMBINED_GEN_NOISE_HYBRID_MULTIFRACTAL) {
+      return generator_perlin_hybrid_multi_fractal2(
+          p, detail, roughness, lacunarity, offset, gain);
+    }
+    if (type == COMBINED_GEN_NOISE_RIDGED_MULTIFRACTAL) {
+      return generator_perlin_ridged_multi_fractal2(
+          p, detail, roughness, lacunarity, offset, gain);
+    }
+    if (type == COMBINED_GEN_NOISE_HETERO_TERRAIN) {
+      return generator_perlin_hetero_terrain2(p, detail, roughness, lacunarity, offset);
+    }
+    return 0.0f;
+  }
+
+  float generator_perlin_select3(float3 p,
+                                 float detail,
+                                 float roughness,
+                                 float lacunarity,
+                                 float offset,
+                                 float gain,
+                                 int type,
+                                 bool normalize)
+  {
+    if (type == COMBINED_GEN_NOISE_MULTIFRACTAL) {
+      return generator_perlin_multi_fractal3(p, detail, roughness, lacunarity);
+    }
+    if (type == COMBINED_GEN_NOISE_FBM) {
+      return generator_perlin_fbm3(p, detail, roughness, lacunarity, normalize);
+    }
+    if (type == COMBINED_GEN_NOISE_HYBRID_MULTIFRACTAL) {
+      return generator_perlin_hybrid_multi_fractal3(
+          p, detail, roughness, lacunarity, offset, gain);
+    }
+    if (type == COMBINED_GEN_NOISE_RIDGED_MULTIFRACTAL) {
+      return generator_perlin_ridged_multi_fractal3(
+          p, detail, roughness, lacunarity, offset, gain);
+    }
+    if (type == COMBINED_GEN_NOISE_HETERO_TERRAIN) {
+      return generator_perlin_hetero_terrain3(p, detail, roughness, lacunarity, offset);
+    }
+    return 0.0f;
+  }
+
+  /** The seeded offsets that stand in for a seed in the noise functions, `random_float*_offset`. */
+  float generator_random_float_offset(float seed)
+  {
+    return 100.0f + generator_noise_hash_float2_to_float(seed, 0.0f) * 100.0f;
+  }
+
+  float2 generator_random_float2_offset(float seed)
+  {
+    return float2(100.0f + generator_noise_hash_float2_to_float(seed, 0.0f) * 100.0f,
+                  100.0f + generator_noise_hash_float2_to_float(seed, 1.0f) * 100.0f);
+  }
+
+  float3 generator_random_float3_offset(float seed)
+  {
+    return float3(100.0f + generator_noise_hash_float2_to_float(seed, 0.0f) * 100.0f,
+                  100.0f + generator_noise_hash_float2_to_float(seed, 1.0f) * 100.0f,
+                  100.0f + generator_noise_hash_float2_to_float(seed, 2.0f) * 100.0f);
+  }
+
+  /** `perlin_distortion`: the two or three seeded Perlin offsets a strength scales. */
+  float2 generator_perlin_distortion2(float2 position, float strength)
+  {
+    return float2(generator_perlin_signed2(position + generator_random_float2_offset(0.0f)) *
+                      strength,
+                  generator_perlin_signed2(position + generator_random_float2_offset(1.0f)) *
+                      strength);
+  }
+
+  float3 generator_perlin_distortion3(float3 position, float strength)
+  {
+    return float3(generator_perlin_signed3(position + generator_random_float3_offset(0.0f)) *
+                      strength,
+                  generator_perlin_signed3(position + generator_random_float3_offset(1.0f)) *
+                      strength,
+                  generator_perlin_signed3(position + generator_random_float3_offset(2.0f)) *
+                      strength);
+  }
+
+  /** `perlin_fractal_distorted` in two and three dimensions. */
+  float generator_perlin_fractal_distorted2(float2 position,
+                                            float detail,
+                                            float roughness,
+                                            float lacunarity,
+                                            float offset,
+                                            float gain,
+                                            float distortion,
+                                            int type,
+                                            bool normalize)
+  {
+    position += generator_perlin_distortion2(position, distortion);
+    return generator_perlin_select2(
+        position, detail, roughness, lacunarity, offset, gain, type, normalize);
+  }
+
+  float generator_perlin_fractal_distorted3(float3 position,
+                                            float detail,
+                                            float roughness,
+                                            float lacunarity,
+                                            float offset,
+                                            float gain,
+                                            float distortion,
+                                            int type,
+                                            bool normalize)
+  {
+    position += generator_perlin_distortion3(position, distortion);
+    return generator_perlin_select3(
+        position, detail, roughness, lacunarity, offset, gain, type, normalize);
+  }
+
+  /** `perlin_float3_fractal_distorted`, whose three components read the same seeded offsets. */
+  float3 generator_perlin_float3_fractal_distorted2(float2 position,
+                                                    float detail,
+                                                    float roughness,
+                                                    float lacunarity,
+                                                    float offset,
+                                                    float gain,
+                                                    float distortion,
+                                                    int type,
+                                                    bool normalize)
+  {
+    position += generator_perlin_distortion2(position, distortion);
+    return float3(generator_perlin_select2(
+                      position, detail, roughness, lacunarity, offset, gain, type, normalize),
+                  generator_perlin_select2(position + generator_random_float2_offset(2.0f),
+                                           detail,
+                                           roughness,
+                                           lacunarity,
+                                           offset,
+                                           gain,
+                                           type,
+                                           normalize),
+                  generator_perlin_select2(position + generator_random_float2_offset(3.0f),
+                                           detail,
+                                           roughness,
+                                           lacunarity,
+                                           offset,
+                                           gain,
+                                           type,
+                                           normalize));
+  }
+
+  float3 generator_perlin_float3_fractal_distorted3(float3 position,
+                                                    float detail,
+                                                    float roughness,
+                                                    float lacunarity,
+                                                    float offset,
+                                                    float gain,
+                                                    float distortion,
+                                                    int type,
+                                                    bool normalize)
+  {
+    position += generator_perlin_distortion3(position, distortion);
+    return float3(generator_perlin_select3(
+                      position, detail, roughness, lacunarity, offset, gain, type, normalize),
+                  generator_perlin_select3(position + generator_random_float3_offset(3.0f),
+                                           detail,
+                                           roughness,
+                                           lacunarity,
+                                           offset,
+                                           gain,
+                                           type,
+                                           normalize),
+                  generator_perlin_select3(position + generator_random_float3_offset(4.0f),
+                                           detail,
+                                           roughness,
+                                           lacunarity,
+                                           offset,
+                                           gain,
+                                           type,
+                                           normalize));
+  }
+
+  /** The item's space is the UV one: the CPU reads only two dimensions then. */
+  bool generator_is_2d()
+  {
+    return generator_space == COMBINED_GEN_SPACE_UV;
+  }
+
+  /** The row's noise transform, `paint_layer_generator_noise_coordinate`. */
+  float3 generator_noise_coordinate(float3 coordinate,
+                                    float scale,
+                                    float rotation_degrees,
+                                    float offset_x,
+                                    float offset_y,
+                                    int seed)
+  {
+    coordinate *= max(scale, 0.0f);
+    const float radians = rotation_degrees * (M_PI / 180.0f);
+    const float cos_r = cos(radians);
+    const float sin_r = sin(radians);
+    coordinate = float3(cos_r * coordinate.x - sin_r * coordinate.y,
+                        sin_r * coordinate.x + cos_r * coordinate.y,
+                        coordinate.z);
+    return coordinate + float3(offset_x, offset_y, 0.0f) + generator_seed_offset(seed);
+  }
+
+  /** `paint_layer_generator_grunge_window`: the Hermite step from threshold over soften. */
+  float generator_grunge_window(float noise, float threshold, float soften)
+  {
+    const float span = max(soften, 1e-4f);
+    const float t = clamp((noise - threshold) / span, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+  }
+
+  /** `paint_layer_generator_curvature_side`, through the mode. */
+  float generator_curvature_side(float curvature, int mode_value)
+  {
+    if (mode_value == COMBINED_GEN_CURVATURE_MODE_EDGES) {
+      return max((curvature - 0.5f) * 2.0f, 0.0f);
+    }
+    if (mode_value == COMBINED_GEN_CURVATURE_MODE_CAVITIES) {
+      return max((0.5f - curvature) * 2.0f, 0.0f);
+    }
+    if (mode_value == COMBINED_GEN_CURVATURE_MODE_DUAL) {
+      return abs(curvature - 0.5f) * 2.0f;
+    }
+    return curvature;
+  }
+
+  /** `generator_compound_noise`: the FBM the compound kinds read at their noise coordinate. */
+  float generator_compound_noise(float3 placed,
+                                 int scale_i,
+                                 int detail_i,
+                                 int roughness_i,
+                                 int distortion_i,
+                                 int rotation_i,
+                                 int offset_x_i,
+                                 int offset_y_i,
+                                 int seed_i)
+  {
+    const float scale = max(generator_param(scale_i), 0.01f);
+    const float detail = clamp(generator_param(detail_i), 0.0f, 15.0f);
+    const float roughness = max(generator_param(roughness_i), 0.0f);
+    const float distortion = max(generator_param(distortion_i), 0.0f);
+    const float3 noise_coordinate = generator_noise_coordinate(placed,
+                                                               scale,
+                                                               generator_param(rotation_i),
+                                                               generator_param(offset_x_i),
+                                                               generator_param(offset_y_i),
+                                                               int(generator_param(seed_i)));
+    if (generator_is_2d()) {
+      return generator_perlin_fractal_distorted2(float2(noise_coordinate.x, noise_coordinate.y),
+                                                 detail,
+                                                 roughness,
+                                                 2.0f,
+                                                 0.0f,
+                                                 1.0f,
+                                                 distortion,
+                                                 COMBINED_GEN_NOISE_FBM,
+                                                 true);
+    }
+    return generator_perlin_fractal_distorted3(noise_coordinate,
+                                               detail,
+                                               roughness,
+                                               2.0f,
+                                               0.0f,
+                                               1.0f,
+                                               distortion,
+                                               COMBINED_GEN_NOISE_FBM,
+                                               true);
+  }
+
+  /** `generator_factor_noise`: the distorted fractal at the item's own scale. */
+  float generator_noise(float3 placed)
+  {
+    const float scale = generator_param(COMBINED_GEN_PARAM_SCALE);
+    const float detail = clamp(generator_param(COMBINED_GEN_NOISE_DETAIL), 0.0f, 15.0f);
+    const float roughness = max(generator_param(COMBINED_GEN_NOISE_ROUGHNESS), 0.0f);
+    const float lacunarity = generator_param(COMBINED_GEN_NOISE_LACUNARITY);
+    const float offset = generator_param(COMBINED_GEN_NOISE_OFFSET);
+    const float gain = generator_param(COMBINED_GEN_NOISE_GAIN);
+    const float distortion = generator_param(COMBINED_GEN_NOISE_DISTORTION);
+    const int type = int(generator_param(COMBINED_GEN_NOISE_TYPE));
+    const bool normalize = generator_param(COMBINED_GEN_NOISE_NORMALIZE) != 0.0f;
+    const float3 scaled = placed * scale;
+    if (generator_is_2d()) {
+      return generator_perlin_fractal_distorted2(float2(scaled.x, scaled.y),
+                                                 detail,
+                                                 roughness,
+                                                 lacunarity,
+                                                 offset,
+                                                 gain,
+                                                 distortion,
+                                                 type,
+                                                 normalize);
+    }
+    return generator_perlin_fractal_distorted3(
+        scaled, detail, roughness, lacunarity, offset, gain, distortion, type, normalize);
+  }
+
+  /** `procedural_wave_factor`: the bands/rings phase, its distorted detail and the profile. */
+  float generator_wave(float3 placed)
+  {
+    const float scale = generator_param(COMBINED_GEN_PARAM_SCALE);
+    float3 p = placed * scale;
+    p = (p + 0.000001f) * 0.999999f;
+    const int wave_type = int(generator_param(COMBINED_GEN_WAVE_TYPE));
+    float n = 0.0f;
+    if (wave_type == COMBINED_GEN_WAVE_BANDS) {
+      const int direction = int(generator_param(COMBINED_GEN_WAVE_BANDS_DIRECTION));
+      if (direction == COMBINED_GEN_WAVE_BANDS_X) {
+        n = p.x * 20.0f;
+      }
+      else if (direction == COMBINED_GEN_WAVE_BANDS_Y) {
+        n = p.y * 20.0f;
+      }
+      else if (direction == COMBINED_GEN_WAVE_BANDS_Z) {
+        n = p.z * 20.0f;
+      }
+      else {
+        n = (p.x + p.y + p.z) * 10.0f;
+      }
+    }
+    else {
+      const int direction = int(generator_param(COMBINED_GEN_WAVE_RINGS_DIRECTION));
+      float3 rp = p;
+      if (direction == COMBINED_GEN_WAVE_RINGS_X) {
+        rp *= float3(0.0f, 1.0f, 1.0f);
+      }
+      else if (direction == COMBINED_GEN_WAVE_RINGS_Y) {
+        rp *= float3(1.0f, 0.0f, 1.0f);
+      }
+      else if (direction == COMBINED_GEN_WAVE_RINGS_Z) {
+        rp *= float3(1.0f, 1.0f, 0.0f);
+      }
+      n = length(rp) * 20.0f;
+    }
+    n += generator_param(COMBINED_GEN_WAVE_PHASE_OFFSET);
+    const float distortion = generator_param(COMBINED_GEN_WAVE_DISTORTION);
+    if (distortion != 0.0f) {
+      const float3 detail_p = p * generator_param(COMBINED_GEN_WAVE_DETAIL_SCALE);
+      const float detail = generator_param(COMBINED_GEN_WAVE_DETAIL);
+      const float detail_roughness = generator_param(COMBINED_GEN_WAVE_DETAIL_ROUGHNESS);
+      n += distortion * (generator_perlin_fbm3(detail_p, detail, detail_roughness, 2.0f, true) *
+                             2.0f -
+                         1.0f);
+    }
+    const int profile = int(generator_param(COMBINED_GEN_WAVE_PROFILE));
+    if (profile == COMBINED_GEN_WAVE_PROFILE_SIN) {
+      return 0.5f + 0.5f * sin(n - (M_PI * 0.5f));
+    }
+    if (profile == COMBINED_GEN_WAVE_PROFILE_SAW) {
+      n /= M_PI * 2.0f;
+      return n - floor(n);
+    }
+    n /= M_PI * 2.0f;
+    return abs(n - floor(n + 0.5f)) * 2.0f;
+  }
+
+  /** `BKE_paint_material_weave_factor`, its thread bands and its seeded jitter. */
+  float generator_weave_band(float t, float thread_width, float gap, float soften)
+  {
+    const float from_edge = 1.0f - thread_width;
+    const float with_gap = from_edge + gap;
+    const float start = with_gap * 0.5f;
+    const float rise_span = max(soften, 1e-6f);
+    const float rise = clamp((t - start) / rise_span, 0.0f, 1.0f);
+    const float rise_curve = rise * rise * (3.0f - 2.0f * rise);
+    const float end = (start + thread_width) - gap;
+    const float fall = clamp((t - (end - soften)) / rise_span, 0.0f, 1.0f);
+    const float fall_curve = fall * fall * (3.0f - 2.0f * fall);
+    return rise_curve * (1.0f - fall_curve);
+  }
+
+  float generator_weave_floored_modulo(float x, float period)
+  {
+    if (period == 0.0f) {
+      return 0.0f;
+    }
+    return x - floor(x / period) * period;
+  }
+
+  float generator_weave(float3 placed)
+  {
+    const float3 p = placed * generator_param(COMBINED_GEN_PARAM_SCALE);
+    float3 jitter;
+    if (generator_is_2d()) {
+      jitter = generator_perlin_float3_fractal_distorted2(
+          float2(p.x, p.y), 2.0f, 0.5f, 2.0f, 0.0f, 1.0f, 0.0f, COMBINED_GEN_NOISE_FBM, true);
+    }
+    else {
+      jitter = generator_perlin_float3_fractal_distorted3(
+          p, 2.0f, 0.5f, 2.0f, 0.0f, 1.0f, 0.0f, COMBINED_GEN_NOISE_FBM, true);
+    }
+    const float jitter_amount = generator_param(COMBINED_GEN_WEAVE_JITTER);
+    const float3 q = p + (jitter - float3(0.5f)) * jitter_amount;
+    const float ix = floor(q.x);
+    const float iy = floor(q.y);
+    const float sum = ix + iy;
+    const float plain = generator_weave_floored_modulo(sum, 2.0f);
+    const float twill = generator_weave_floored_modulo(floor(sum / 2.0f), 2.0f);
+    const float is_twill = (abs(generator_param(COMBINED_GEN_WEAVE_PATTERN) -
+                                float(COMBINED_GEN_WEAVE_TWILL)) <= 0.5f) ?
+                               1.0f :
+                               0.0f;
+    const float on_top = mix(plain, twill, is_twill);
+    const float thread_width = generator_param(COMBINED_GEN_WEAVE_THREAD_WIDTH);
+    const float gap = generator_param(COMBINED_GEN_WEAVE_GAP);
+    const float soften = generator_param(COMBINED_GEN_WEAVE_SOFTEN);
+    const float warp = generator_weave_band(q.x - ix, thread_width, gap, soften);
+    const float weft = generator_weave_band(q.y - iy, thread_width, gap, soften);
+    return mix(warp, weft, on_top);
+  }
+
+  /** `BKE_paint_material_grunge_factor`: the base FBM and its higher-frequency variation. */
+  float generator_grunge(float3 placed)
+  {
+    const float scale = generator_param(COMBINED_GEN_PARAM_SCALE);
+    const float detail = clamp(generator_param(COMBINED_GEN_GRUNGE_DETAIL), 0.0f, 15.0f);
+    const float roughness = max(generator_param(COMBINED_GEN_GRUNGE_ROUGHNESS), 0.0f);
+    const float lacunarity = generator_param(COMBINED_GEN_GRUNGE_LACUNARITY);
+    const float distortion = generator_param(COMBINED_GEN_GRUNGE_DISTORTION);
+    const float3 base_position = placed * scale;
+    const float3 variation_position =
+        placed * (scale * generator_param(COMBINED_GEN_GRUNGE_VARIATION_SCALE));
+    float base;
+    float variation;
+    if (generator_is_2d()) {
+      base = generator_perlin_fractal_distorted2(float2(base_position.x, base_position.y),
+                                                 detail,
+                                                 roughness,
+                                                 lacunarity,
+                                                 0.0f,
+                                                 1.0f,
+                                                 distortion,
+                                                 COMBINED_GEN_NOISE_FBM,
+                                                 true);
+      variation = generator_perlin_fractal_distorted2(
+          float2(variation_position.x, variation_position.y),
+          1.0f,
+          0.5f,
+          2.0f,
+          0.0f,
+          1.0f,
+          0.0f,
+          COMBINED_GEN_NOISE_FBM,
+          true);
+    }
+    else {
+      base = generator_perlin_fractal_distorted3(base_position,
+                                                 detail,
+                                                 roughness,
+                                                 lacunarity,
+                                                 0.0f,
+                                                 1.0f,
+                                                 distortion,
+                                                 COMBINED_GEN_NOISE_FBM,
+                                                 true);
+      variation = generator_perlin_fractal_distorted3(variation_position,
+                                                      1.0f,
+                                                      0.5f,
+                                                      2.0f,
+                                                      0.0f,
+                                                      1.0f,
+                                                      0.0f,
+                                                      COMBINED_GEN_NOISE_FBM,
+                                                      true);
+    }
+    const float shifted =
+        (variation - 0.5f) * generator_param(COMBINED_GEN_GRUNGE_VARIATION_STRENGTH);
+    const float modulated = base + shifted;
+    const float threshold = generator_param(COMBINED_GEN_GRUNGE_THRESHOLD);
+    const float soften = generator_param(COMBINED_GEN_GRUNGE_SOFTEN);
+    const float span = max(soften, 1e-6f);
+    float t = clamp((modulated - threshold) / span, 0.0f, 1.0f);
+    t = t * t * (3.0f - 2.0f * t);
+    return 1.0f - t;
+  }
+
+  /** `generator_compound_noise`'s atlas read at the placed UV, the mesh-map generators' input. */
+  float generator_compound_atlas(float2 uv, bool mean_rgb)
+  {
+    if ((generator_flags & COMBINED_GEN_ATLAS) == 0) {
+      return 0.0f;
+    }
+    const float4 c = generator_atlas_read(generator_atlas_tx, uv);
+    return mean_rgb ? (c.x + c.y + c.z) / 3.0f : c.x;
+  }
+
+  /** `paint_layer_generator_dirt_apply`: the occluded AO patched by the noise window. */
+  float generator_dirt(float3 placed)
+  {
+    if ((generator_flags & COMBINED_GEN_ATLAS) == 0) {
+      return 0.0f;
+    }
+    const float occlusion = generator_compound_atlas(placed.xy, false);
+    const float noise = generator_compound_noise(placed,
+                                                 COMBINED_GEN_DIRT_NOISE_SCALE,
+                                                 COMBINED_GEN_DIRT_NOISE_DETAIL,
+                                                 COMBINED_GEN_DIRT_NOISE_ROUGHNESS,
+                                                 COMBINED_GEN_DIRT_NOISE_DISTORTION,
+                                                 COMBINED_GEN_DIRT_NOISE_ROTATION,
+                                                 COMBINED_GEN_DIRT_NOISE_OFFSET_X,
+                                                 COMBINED_GEN_DIRT_NOISE_OFFSET_Y,
+                                                 COMBINED_GEN_DIRT_NOISE_SEED);
+    const float cavity = 1.0f - occlusion;
+    const float grunge = generator_grunge_window(
+        noise,
+        generator_param(COMBINED_GEN_DIRT_THRESHOLD),
+        generator_param(COMBINED_GEN_DIRT_SOFTEN));
+    return generator_levels_apply(cavity * grunge,
+                                  generator_param(COMBINED_GEN_DIRT_BRIGHTNESS),
+                                  generator_param(COMBINED_GEN_DIRT_CONTRAST),
+                                  generator_param(COMBINED_GEN_DIRT_INVERT) != 0.0f);
+  }
+
+  /** `paint_layer_generator_edge_wear_apply`: the curvature side broken up by the noise and AO. */
+  float generator_edge_wear(float3 placed)
+  {
+    if ((generator_flags & COMBINED_GEN_ATLAS) == 0) {
+      return 0.0f;
+    }
+    const float curvature = generator_compound_atlas(placed.xy, false);
+    float occlusion = 0.0f;
+    if ((generator_flags & COMBINED_GEN_SECONDARY) != 0) {
+      occlusion = generator_atlas_read(generator_secondary_tx, placed.xy).x;
+    }
+    const float noise = generator_compound_noise(placed,
+                                                 COMBINED_GEN_EDGE_WEAR_NOISE_SCALE,
+                                                 COMBINED_GEN_EDGE_WEAR_NOISE_DETAIL,
+                                                 COMBINED_GEN_EDGE_WEAR_NOISE_ROUGHNESS,
+                                                 COMBINED_GEN_EDGE_WEAR_NOISE_DISTORTION,
+                                                 COMBINED_GEN_EDGE_WEAR_NOISE_ROTATION,
+                                                 COMBINED_GEN_EDGE_WEAR_NOISE_OFFSET_X,
+                                                 COMBINED_GEN_EDGE_WEAR_NOISE_OFFSET_Y,
+                                                 COMBINED_GEN_EDGE_WEAR_NOISE_SEED);
+    const float edge = generator_curvature_side(
+        curvature, int(generator_param(COMBINED_GEN_EDGE_WEAR_MODE)));
+    const float grunge = generator_grunge_window(
+        noise,
+        generator_param(COMBINED_GEN_EDGE_WEAR_THRESHOLD),
+        generator_param(COMBINED_GEN_EDGE_WEAR_SOFTEN));
+    const float noise_mix = generator_param(COMBINED_GEN_EDGE_WEAR_NOISE_MIX);
+    const float broken = edge * ((1.0f - noise_mix) + noise_mix * grunge);
+    const float ao_mix = generator_param(COMBINED_GEN_EDGE_WEAR_AO_MIX);
+    const float weighted = broken * ((1.0f - ao_mix) + ao_mix * (1.0f - occlusion));
+    return generator_levels_apply(weighted,
+                                  generator_param(COMBINED_GEN_EDGE_WEAR_BRIGHTNESS),
+                                  generator_param(COMBINED_GEN_EDGE_WEAR_CONTRAST),
+                                  generator_param(COMBINED_GEN_EDGE_WEAR_INVERT) != 0.0f);
+  }
+
+  /** `paint_layer_generator_dust_apply`: the facing falloff settled by the noise. */
+  float generator_dust(float3 placed)
+  {
+    if ((generator_flags & COMBINED_GEN_ATLAS) == 0) {
+      return 0.0f;
+    }
+    const float3 sampled = generator_atlas_read(generator_atlas_tx, placed.xy).xyz * 2.0f - 1.0f;
+    float3 direction = float3(generator_param(COMBINED_GEN_DUST_DIR_X),
+                              generator_param(COMBINED_GEN_DUST_DIR_Y),
+                              generator_param(COMBINED_GEN_DUST_DIR_Z));
+    const float length_sq = dot(direction, direction);
+    if (length_sq > 1e-35f) {
+      direction *= inversesqrt(length_sq);
+    }
+    else {
+      direction = float3(0.0f);
+    }
+    const float facing = dot(sampled, direction);
+    const float noise = generator_compound_noise(placed,
+                                                 COMBINED_GEN_DUST_NOISE_SCALE,
+                                                 COMBINED_GEN_DUST_NOISE_DETAIL,
+                                                 COMBINED_GEN_DUST_NOISE_ROUGHNESS,
+                                                 COMBINED_GEN_DUST_NOISE_DISTORTION,
+                                                 COMBINED_GEN_DUST_NOISE_ROTATION,
+                                                 COMBINED_GEN_DUST_NOISE_OFFSET_X,
+                                                 COMBINED_GEN_DUST_NOISE_OFFSET_Y,
+                                                 COMBINED_GEN_DUST_NOISE_SEED);
+    const float noise_mix = generator_param(COMBINED_GEN_DUST_NOISE_MIX);
+    const float settled =
+        generator_facing_falloff(facing, generator_param(COMBINED_GEN_DUST_ALIGN)) *
+        ((1.0f - noise_mix) +
+         noise_mix * generator_grunge_window(noise,
+                                             generator_param(COMBINED_GEN_DUST_THRESHOLD),
+                                             generator_param(COMBINED_GEN_DUST_SOFTEN)));
+    return generator_levels_apply(settled,
+                                  generator_param(COMBINED_GEN_DUST_BRIGHTNESS),
+                                  generator_param(COMBINED_GEN_DUST_CONTRAST),
+                                  generator_param(COMBINED_GEN_DUST_INVERT) != 0.0f);
+  }
+
+  /** \} */
+
+  /** The pattern of one raw coordinate, before the shared global tail. */
+  float generator_pattern(float2 uv)
+  {
+    /* A Gradient reads the raw UV whatever the placement set: its line is the payload's. */
+    if (generator_subtype == COMBINED_GEN_GRADIENT) {
+      return generator_gradient(uv);
+    }
+    /* The Curvature factors its own global tail, with the 3x3 post blur inside it. */
+    if (generator_subtype == COMBINED_GEN_CURVATURE) {
+      return generator_curvature(uv);
+    }
+    const float3 placed = generator_placed(uv);
+    if (generator_subtype == COMBINED_GEN_CHECKER) {
+      return generator_checker(placed);
+    }
+    if (generator_subtype == COMBINED_GEN_BRICK) {
+      return generator_brick(placed);
+    }
+    if (generator_subtype == COMBINED_GEN_MAGIC) {
+      return generator_magic(placed);
+    }
+    if (generator_subtype == COMBINED_GEN_OBJECT_RANDOM) {
+      return generator_mesh_map(placed.xy, true);
+    }
+    if (generator_subtype == COMBINED_GEN_AMBIENT_OCCLUSION ||
+        generator_subtype == COMBINED_GEN_EDGE ||
+        generator_subtype == COMBINED_GEN_THICKNESS ||
+        generator_subtype == COMBINED_GEN_UV_BORDER)
+    {
+      return generator_mesh_map(placed.xy, false);
+    }
+    if (generator_subtype == COMBINED_GEN_FACING) {
+      return generator_facing(placed.xy);
+    }
+    if (generator_subtype == COMBINED_GEN_POSITION) {
+      return generator_position(placed.xy);
+    }
+    if (generator_subtype == COMBINED_GEN_NOISE) {
+      return generator_noise(placed);
+    }
+    if (generator_subtype == COMBINED_GEN_WAVE) {
+      return generator_wave(placed);
+    }
+    if (generator_subtype == COMBINED_GEN_WEAVE) {
+      return generator_weave(placed);
+    }
+    if (generator_subtype == COMBINED_GEN_GRUNGE) {
+      return generator_grunge(placed);
+    }
+    if (generator_subtype == COMBINED_GEN_DIRT) {
+      return generator_dirt(placed);
+    }
+    if (generator_subtype == COMBINED_GEN_EDGE_WEAR) {
+      return generator_edge_wear(placed);
+    }
+    if (generator_subtype == COMBINED_GEN_DUST) {
+      return generator_dust(placed);
+    }
+    return 0.0f;
+  }
+
+  /**
+   * `BKE_paint_material_generator_sample_coordinate`'s factor branch: the pattern, the shared 9-tap
+   * global blur (whose taps shift the raw coordinate before placement, as the CPU's do) and the
+   * global tail, clamped for every kind but the Gradient.
+   */
+  float generator_factor(float2 uv)
+  {
+    if (generator_subtype == COMBINED_GEN_GRADIENT) {
+      return generator_gradient(uv);
+    }
+    if (generator_subtype == COMBINED_GEN_CURVATURE) {
+      return generator_curvature(uv);
+    }
+    /* The tail's four schema slots, by kind: the CPU reads them through the global-parameter
+     * indices of the kind, which the shader spells out beside the schema it ports. */
+    int blur_index = COMBINED_GEN_MESH_MAP_GLOBAL_BLUR;
+    int balance_index = COMBINED_GEN_MESH_MAP_GLOBAL_BALANCE;
+    int contrast_index = COMBINED_GEN_MESH_MAP_GLOBAL_CONTRAST;
+    int invert_index = COMBINED_GEN_MESH_MAP_GLOBAL_INVERT;
+    if (generator_subtype == COMBINED_GEN_CHECKER) {
+      blur_index = COMBINED_GEN_CHECKER_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_CHECKER_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_CHECKER_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_CHECKER_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_BRICK) {
+      blur_index = COMBINED_GEN_BRICK_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_BRICK_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_BRICK_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_BRICK_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_MAGIC) {
+      blur_index = COMBINED_GEN_MAGIC_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_MAGIC_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_MAGIC_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_MAGIC_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_FACING) {
+      blur_index = COMBINED_GEN_FACING_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_FACING_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_FACING_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_FACING_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_POSITION) {
+      blur_index = COMBINED_GEN_POSITION_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_POSITION_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_POSITION_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_POSITION_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_NOISE) {
+      blur_index = COMBINED_GEN_NOISE_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_NOISE_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_NOISE_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_NOISE_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_WAVE) {
+      blur_index = COMBINED_GEN_WAVE_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_WAVE_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_WAVE_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_WAVE_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_WEAVE) {
+      blur_index = COMBINED_GEN_WEAVE_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_WEAVE_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_WEAVE_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_WEAVE_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_GRUNGE) {
+      blur_index = COMBINED_GEN_GRUNGE_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_GRUNGE_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_GRUNGE_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_GRUNGE_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_DIRT) {
+      blur_index = COMBINED_GEN_DIRT_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_DIRT_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_DIRT_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_DIRT_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_EDGE_WEAR) {
+      blur_index = COMBINED_GEN_EDGE_WEAR_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_EDGE_WEAR_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_EDGE_WEAR_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_EDGE_WEAR_GLOBAL_INVERT;
+    }
+    else if (generator_subtype == COMBINED_GEN_DUST) {
+      blur_index = COMBINED_GEN_DUST_GLOBAL_BLUR;
+      balance_index = COMBINED_GEN_DUST_GLOBAL_BALANCE;
+      contrast_index = COMBINED_GEN_DUST_GLOBAL_CONTRAST;
+      invert_index = COMBINED_GEN_DUST_GLOBAL_INVERT;
+    }
+    const float blur = clamp(generator_param(blur_index), 0.0f, 1.0f);
+    float t;
+    if (blur > 0.0f) {
+      const float step = generator_global_blur_step(blur);
+      float sum = 0.0f;
+      for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          sum += generator_pattern(uv + float2(float(dx), float(dy)) * step);
+        }
+      }
+      t = sum / 9.0f;
+    }
+    else {
+      t = generator_pattern(uv);
+    }
+    t = generator_global_apply(t,
+                               generator_param(balance_index),
+                               generator_param(contrast_index),
+                               generator_param(invert_index) != 0.0f);
+    return clamp(t, 0.0f, 1.0f);
+  }
+
+  /** The band's texel at \a t, the lookup `paint_layer_color_ramp_lut_build` laid out. */
+  float4 generator_ramp_sample(float t)
+  {
+    const int width = textureSize(generator_ramp_tx, 0).x;
+    const float index = clamp(t, 0.0f, 1.0f) * float(width - 1);
+    if ((generator_flags & COMBINED_GEN_RAMP_CONSTANT) != 0) {
+      /* A CONSTANT band steps at its stops: the sample at or below \a t is the block the CPU's
+       * `BKE_colorband_evaluate` reads, so the step lands on the same side (bar the table's own
+       * 1 / 2047 of the parameter). */
+      return filter_lut_fetch(generator_ramp_tx, int(floor(index)), 0);
+    }
+    const float low = floor(index);
+    return mix(filter_lut_fetch(generator_ramp_tx, int(low), 0),
+               filter_lut_fetch(generator_ramp_tx, int(low) + 1, 0),
+               index - low);
+  }
+
+  /**
+   * `BKE_paint_material_generator_sample_coordinate`'s colour tail: the factor through the item's
+   * band (the Gradient's payload band, or the colour/scalar channel's own), the grey fallback, and
+   * the coverage the band's alpha carries.
+   */
+  float4 generator_color(float2 uv)
+  {
+    const bool is_gradient = generator_subtype == COMBINED_GEN_GRADIENT;
+    float t = generator_factor(uv);
+    if (!is_gradient) {
+      /* A pattern's factor is a ramp position, and the ramp reads 0..1; the Gradient's line is left
+       * alone, its own band lays the whole of it. */
+      t = clamp(t, 0.0f, 1.0f);
+    }
+    if ((generator_flags & COMBINED_GEN_COLOR_CHANNEL) != 0) {
+      if ((generator_flags & COMBINED_GEN_RAMP) != 0) {
+        return generator_ramp_sample(t);
+      }
+      if (is_gradient) {
+        /* A Gradient whose payload lost its band lays white, as `BKE_paint_layers_gradient_color`
+         * answers one. */
+        return float4(1.0f);
+      }
+      return float4(t, t, t, 1.0f);
+    }
+    if ((generator_flags & COMBINED_GEN_SCALAR_RAMP) != 0) {
+      const float4 ramp = generator_ramp_sample(t);
+      return float4(ramp.x, ramp.x, ramp.x, 1.0f);
+    }
+    const float value = generator_scalar.x + (generator_scalar.y - generator_scalar.x) * t;
+    return float4(value, value, value, 1.0f);
+  }
+
+  /** \} */
 };
 
 [[compute, local_size(16, 16)]]
@@ -1828,6 +3968,13 @@ void mask_comp([[resource_table]] MaskResources &srt,
         /* An Anchor Point mask slice is screen-space and already scene linear: its factor is the
          * slot's red channel, opaque as every mask map. */
         gray = clamp(texelFetch(srt.mask_tx, texel, 0).x, 0.0f, 1.0f);
+      }
+      else if (srt.generator_subtype != 0) {
+        /* A generator mask item: the pass evaluates the pattern and lays its band, so the item reads
+         * the grey and coverage the CPU's per-texel sample gives. */
+        const float4 generated = srt.generator_color(uv);
+        gray = clamp((generated.x + generated.y + generated.z) / 3.0f, 0.0f, 1.0f);
+        weight = clamp(generated.w, 0.0f, 1.0f) * opacity;
       }
       else if ((srt.flags & COMBINED_MASK_HAS_MAP) != 0) {
         float4 c;

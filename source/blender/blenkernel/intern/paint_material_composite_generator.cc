@@ -1231,6 +1231,61 @@ bool BKE_paint_material_generator_sample_coordinate(const PaintMaterialComposite
   return true;
 }
 
+const char *BKE_paint_layers_generator_gpu_mask_unsupported_reason(
+    const PaintMaterialCompositeGradient &gradient)
+{
+  if (!gradient.enabled) {
+    return nullptr;
+  }
+  if (gradient.projected) {
+    /* A projected line reads the painted surface's frame once, into a buffer the CPU composite
+     * samples; the mask pass evaluates the pattern at the canvas UV, so a projected item would be
+     * laid at the wrong place. The whole stack falls back to the CPU that can render the frame. */
+    return "a projected generator mask item is not laid by the GPU path";
+  }
+  switch (int(gradient.subtype)) {
+    /* The kinds the mask shader ports: their whole factor is a formula of the parameters, a band
+     * lookup and (for the mesh-map family) bilinear atlas reads. A Gradient whose payload lost its
+     * band lays white on the CPU as well, which the shader's "no table" branch reproduces. */
+    case MA_PAINT_LAYER_GENERATOR_GRADIENT:
+      return nullptr;
+    case MA_PAINT_LAYER_GENERATOR_CHECKER:
+    case MA_PAINT_LAYER_GENERATOR_BRICK:
+    case MA_PAINT_LAYER_GENERATOR_CURVATURE:
+    case MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION:
+    case MA_PAINT_LAYER_GENERATOR_EDGE:
+    case MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM:
+    case MA_PAINT_LAYER_GENERATOR_FACING:
+    case MA_PAINT_LAYER_GENERATOR_POSITION:
+    case MA_PAINT_LAYER_GENERATOR_THICKNESS:
+    case MA_PAINT_LAYER_GENERATOR_UV_BORDER:
+    case MA_PAINT_LAYER_GENERATOR_MAGIC:
+    /* The Perlin family and the compounds built on it: the mask shader ports the lookup3 hash and
+     * the Perlin fractal sums of `BLI_noise.hh`, so these read the same octaves and seeded offsets
+     * as the CPU factor. Wave reads the same fBm for its detail, and Dirt/Edge Wear/Dust read a
+     * mesh-map atlas beside it. */
+    case MA_PAINT_LAYER_GENERATOR_NOISE:
+    case MA_PAINT_LAYER_GENERATOR_WAVE:
+    case MA_PAINT_LAYER_GENERATOR_WEAVE:
+    case MA_PAINT_LAYER_GENERATOR_GRUNGE:
+    case MA_PAINT_LAYER_GENERATOR_DIRT:
+    case MA_PAINT_LAYER_GENERATOR_EDGE_WEAR:
+    case MA_PAINT_LAYER_GENERATOR_DUST:
+      return nullptr;
+    /* The Voronoi family has no GLSL port of `noise::fractal_voronoi_*` in the mask shader yet, so
+     * a quiet black would be the only answer; the whole stack falls back to the CPU. */
+    case MA_PAINT_LAYER_GENERATOR_VORONOI:
+    case MA_PAINT_LAYER_GENERATOR_SCRATCHES:
+      return "a Voronoi generator mask item has no GPU shader port yet";
+    case MA_PAINT_LAYER_GENERATOR_NODE_GROUP:
+      /* The node-group pattern has no CPU factor: the CPU answers it from the shader-bake map, which
+       * a mask item reaches through the source path, not through this one. */
+      return "a Node Group generator mask item has no pattern the mask pass could evaluate";
+    default:
+      return "an unknown generator mask item is not laid by the GPU path";
+  }
+}
+
 /** How many generator payloads \a image_layers lays: a row, a correction and a mask item each
  * sample its line and ramp per texel, so their count is the part of an evaluation a line drag pays
  * for again on every step. */

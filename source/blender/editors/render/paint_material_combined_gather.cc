@@ -662,7 +662,17 @@ ImBuf *combined_preview_ensure(Main &bmain,
   }
 
   if (width <= 0 || height <= 0) {
-    return nullptr;
+    /* A stack of constant rows with no map describes no dimensions of its own. The caller may know
+     * the canvas it stands for -- the Image Editor, from its own size rule, exactly the one the GPU
+     * path is handed -- and a preview must then still shade instead of leaving the plain (possibly
+     * black) canvas image on screen. */
+    if (request.canvas_size.x > 0 && request.canvas_size.y > 0) {
+      width = request.canvas_size.x;
+      height = request.canvas_size.y;
+    }
+    else {
+      return nullptr;
+    }
   }
 
   /* An interactive Gradient drag of this material shades its channel composites at a display
@@ -805,7 +815,11 @@ ImBuf *combined_preview_ensure(Main &bmain,
             combined_channel_is_color(channel),
             /* The largest stack gathered, not this channel's own: a cropped row can shrink a
              * scalar channel's map below the colour channel's, and the budget must hold them all. */
-            budget_canvas);
+            budget_canvas,
+            /* A dimension-less channel -- constant rows with no map -- is laid on the canvas the
+             * gather decided, the same size every other channel is evaluated at (and the one the
+             * GPU path lays). */
+            canvas_size);
         perf_channel.note("channel=%d layers=%d changed=%dx%d out=%dx%d",
                           int(channel),
                           int(layers.size()),
@@ -1577,6 +1591,10 @@ bool combined_preview_gpu_update(const Material &ma,
                         mask_slots,
                         effect_results,
                         accum_usage);
+  /* A generator mask item reads its mesh-map atlas from the image's GPU texture, which the image
+   * cache builds once per image from one tile: another tile's plan would read the base bake, so the
+   * build refuses it (see #CombinedPasses::tile_number). */
+  passes.tile_number = tile_number;
 
   /* An affine 2D map as the mat4 the push constants take: GLSL multiplies columns, so the
    * translation sits in the fourth one. */

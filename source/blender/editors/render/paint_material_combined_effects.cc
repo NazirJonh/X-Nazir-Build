@@ -28,6 +28,8 @@
 
 #include "BKE_image.hh"
 #include "BKE_paint_layers_composite.hh"
+#include "BKE_paint_layers_generator_registry.hh"
+#include "BKE_paint_layers_gradient.hh"
 #include "BKE_paint_perf_debug.hh"
 #include "BKE_paint_material_composite.hh"
 #include "BKE_paint_material_decal_map.hh"
@@ -1180,6 +1182,12 @@ bool CombinedPasses::lay(CombinedTarget &t,
   return true;
 }
 
+/**
+ * Upload \a generator to the mask pass; a step with none pushes a zero subtype and the placeholder
+ * textures, so the shader's branch never reads a stale payload or a stale atlas.
+ */
+static void gpu_generator_uniforms_set(gpu::Shader *shader, const GpuGeneratorUniforms *generator);
+
 bool CombinedPasses::mask_step(CombinedTarget &t,
                                const int mode,
                                gpu::Texture *map,
@@ -1195,7 +1203,8 @@ bool CombinedPasses::mask_step(CombinedTarget &t,
                                const PaintMaterialCompositeMapping *mapping,
                                gpu::Texture *slot_dst,
                                gpu::Texture *mask_source,
-                               const float contrast)
+                               const float contrast,
+                               const GpuGeneratorUniforms *generator)
 {
   gpu::Texture *sampled = map != nullptr ? map : dummy;
   int step_flags = flags;
@@ -1245,6 +1254,7 @@ bool CombinedPasses::mask_step(CombinedTarget &t,
   GPU_shader_uniform_1i(mask_shader, "mode", mode);
   GPU_shader_uniform_1i(mask_shader, "blend", blend);
   GPU_shader_uniform_1i(mask_shader, "filter_kind", filter);
+  gpu_generator_uniforms_set(mask_shader, generator);
 
   GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH);
@@ -1255,18 +1265,84 @@ bool CombinedPasses::mask_step(CombinedTarget &t,
   gpu::Texture *proj_normal = projection_frame.normal != nullptr ? projection_frame.normal : dummy;
   GPU_texture_bind(proj_position, GPU_shader_get_sampler_binding(mask_shader, "proj_pos_tx"));
   GPU_texture_bind(proj_normal, GPU_shader_get_sampler_binding(mask_shader, "proj_nrm_tx"));
+  /* The generator's textures: a step without one binds the placeholder, so the descriptor is always
+   * valid and the shader's branch (guarded by the zero subtype) never reads it. */
+  static const char *generator_sampler_names[] = {"generator_atlas_tx",
+                                                  "generator_secondary_tx",
+                                                  "generator_level_0_tx",
+                                                  "generator_level_1_tx",
+                                                  "generator_level_2_tx",
+                                                  "generator_level_3_tx",
+                                                  "generator_level_4_tx",
+                                                  "generator_level_5_tx",
+                                                  "generator_ramp_tx"};
+  gpu::Texture *generator_textures[ARRAY_SIZE(generator_sampler_names)];
+  generator_textures[0] = (generator != nullptr && generator->atlas != nullptr) ? generator->atlas :
+                                                                                 dummy;
+  generator_textures[1] = (generator != nullptr && generator->secondary != nullptr) ?
+                              generator->secondary :
+                              dummy;
+  for (const int i : IndexRange(gpu_generator_level_count)) {
+    generator_textures[2 + i] = (generator != nullptr && generator->levels[i] != nullptr) ?
+                                    generator->levels[i] :
+                                    dummy;
+  }
+  generator_textures[2 + gpu_generator_level_count] = (generator != nullptr &&
+                                                       generator->ramp != nullptr) ?
+                                                          generator->ramp :
+                                                          dummy;
+  for (const int i : IndexRange(ARRAY_SIZE(generator_sampler_names))) {
+    GPU_texture_bind(generator_textures[i],
+                     GPU_shader_get_sampler_binding(mask_shader, generator_sampler_names[i]));
+  }
   GPU_texture_image_bind(mask_target, GPU_shader_get_sampler_binding(mask_shader, "mask_img"));
   GPU_texture_image_bind(slot_dst != nullptr ? slot_dst : slot_dummy,
                          GPU_shader_get_sampler_binding(mask_shader, "slot_img"));
   GPU_compute_dispatch(mask_shader, uint(t.groups.x), uint(t.groups.y), 1);
   GPU_texture_image_unbind(slot_dst != nullptr ? slot_dst : slot_dummy);
   GPU_texture_image_unbind(mask_target);
+  for (const int i : IndexRange(ARRAY_SIZE(generator_sampler_names))) {
+    GPU_texture_unbind(generator_textures[i]);
+  }
   GPU_texture_unbind(proj_normal);
   GPU_texture_unbind(proj_position);
   GPU_texture_unbind(filter_lut);
   GPU_texture_unbind(sampled);
   dispatches++;
   return true;
+}
+
+static void gpu_generator_uniforms_set(gpu::Shader *shader, const GpuGeneratorUniforms *generator)
+{
+  static const float zero_params[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const auto params = [&](const int block) -> const float * {
+    return (generator != nullptr) ? &generator->params[block * 4] : zero_params;
+  };
+  GPU_shader_uniform_1i(
+      shader, "generator_subtype", generator != nullptr ? generator->subtype : 0);
+  GPU_shader_uniform_1i(shader, "generator_space", generator != nullptr ? generator->space : 0);
+  GPU_shader_uniform_1i(shader, "generator_flags", generator != nullptr ? generator->flags : 0);
+  GPU_shader_uniform_4fv(shader, "generator_params_0", params(0));
+  GPU_shader_uniform_4fv(shader, "generator_params_1", params(1));
+  GPU_shader_uniform_4fv(shader, "generator_params_2", params(2));
+  GPU_shader_uniform_4fv(shader, "generator_params_3", params(3));
+  GPU_shader_uniform_4fv(shader, "generator_params_4", params(4));
+  GPU_shader_uniform_4fv(shader, "generator_params_5", params(5));
+  GPU_shader_uniform_4fv(shader, "generator_params_6", params(6));
+  GPU_shader_uniform_4fv(shader, "generator_params_7", params(7));
+  const float4 no_gradient(0.0f);
+  GPU_shader_uniform_4fv(shader,
+                         "generator_gradient_start",
+                         generator != nullptr ? &generator->gradient_start.x : &no_gradient.x);
+  GPU_shader_uniform_4fv(shader,
+                         "generator_gradient_end",
+                         generator != nullptr ? &generator->gradient_end.x : &no_gradient.x);
+  GPU_shader_uniform_4fv(shader,
+                         "generator_gradient_mid",
+                         generator != nullptr ? &generator->gradient_mid.x : &no_gradient.x);
+  GPU_shader_uniform_4fv(shader,
+                         "generator_scalar",
+                         generator != nullptr ? &generator->scalar.x : &no_gradient.x);
 }
 
 bool CombinedPasses::correction_step(CombinedTarget &t,
@@ -1467,6 +1543,183 @@ gpu::Texture *CombinedPasses::effect_result_find(const bUUID &marker, const int 
   return nullptr;
 }
 
+/**
+ * The GPU texture of a generator's mesh-map atlas, read from the image the described payload's key
+ * names. The CPU path copied the atlas' pixels into an owned buffer its sampler walked; the shader
+ * samples the image directly instead. The image cache builds one texture per image from the first
+ * tile asked for, which is why #CombinedPasses::tile_number must be the base tile for a generator
+ * item. Null when the image has no GPU texture.
+ */
+static gpu::Texture *generator_atlas_texture(const PaintMaterialMeshMapAtlasRef &ref)
+{
+  if (ref.key.image == nullptr) {
+    return nullptr;
+  }
+  /* The image API reads through a mutable handle; this fetch writes only the image cache. */
+  Image *image = const_cast<Image *>(ref.key.image);
+  ImageUser iuser;
+  BKE_imageuser_default(&iuser);
+  iuser.tile = ref.key.tile_number;
+  bool premultiplied = false;
+  return gpu_map_texture(image, &iuser, premultiplied);
+}
+
+/**
+ * The band a generator mask item reads, or null when its kind lays the factor as a grey: a Gradient
+ * keeps its band in its payload, every other colour channel in the item's own band, and a scalar
+ * channel in its value band. The table #filter_lut_acquire builds samples the same band the CPU's
+ * #BKE_colorband_evaluate calls.
+ */
+static const ColorBand *generator_band_get(const PaintMaterialCompositeGradient &gradient)
+{
+  if (gradient.color_channel) {
+    if (gradient.subtype == MA_PAINT_LAYER_GENERATOR_GRADIENT) {
+      return (gradient.payload.ramp.tot > 0) ? &gradient.payload.ramp : nullptr;
+    }
+    return gradient.color_ramp_valid ? &gradient.color_ramp : nullptr;
+  }
+  return gradient.scalar_ramp_valid ? &gradient.scalar_ramp : nullptr;
+}
+
+bool CombinedPasses::generator_uniforms_build(const PaintMaterialCompositeGradient &gradient,
+                                              GpuGeneratorUniforms &r_generator)
+{
+  if (const char *reason = BKE_paint_layers_generator_gpu_mask_unsupported_reason(gradient)) {
+    return gpu_refuse(reason);
+  }
+  r_generator = GpuGeneratorUniforms();
+  r_generator.subtype = gradient.subtype;
+  r_generator.space = gradient.space;
+  std::copy(gradient.params.begin(), gradient.params.end(), r_generator.params.begin());
+  r_generator.scalar = float4(gradient.scalar_start, gradient.scalar_end, 0.0f, 0.0f);
+  if (gradient.color_channel) {
+    r_generator.flags |= gpu_generator_color_channel;
+  }
+  /* The Gradient's line lives in its payload, not in the schema, which the Gradient never fills. */
+  r_generator.gradient_start = float4(gradient.payload.start[0],
+                                      gradient.payload.start[1],
+                                      gradient.payload.start[2],
+                                      float(gradient.payload.type));
+  r_generator.gradient_end = float4(gradient.payload.end[0],
+                                    gradient.payload.end[1],
+                                    gradient.payload.end[2],
+                                    float(gradient.payload.repeat));
+  r_generator.gradient_mid = float4(
+      BKE_paint_layers_gradient_midpoint_effective(gradient.payload), 0.0f, 0.0f, 0.0f);
+
+  /* The placement chain is the identity for the kinds the registry marks no-placement; the shader
+   * needs the bit because the placed coordinate feeds the pattern and its global blur taps. */
+  const int kind = gradient.subtype;
+  if (!gradient.approximate && gradient.surface != nullptr) {
+    /* A stack described with the painted surface: the texel's coordinate is a mesh position, not
+     * the canvas UV, and the mask pass has no surface map to read it from. The 2D preview's
+     * describe carries no surface (it is the approximate preview), so this only guards a caller
+     * that hands the pass a surface-exact stack. */
+    return gpu_refuse("a generator mask item reads the painted surface, which the mask pass cannot");
+  }
+  const bool mesh_map_kind = ELEM(kind,
+                                  gpu_generator_curvature,
+                                  gpu_generator_ambient_occlusion,
+                                  gpu_generator_edge,
+                                  gpu_generator_object_random,
+                                  gpu_generator_facing,
+                                  gpu_generator_thickness,
+                                  gpu_generator_uv_border,
+                                  gpu_generator_dirt,
+                                  gpu_generator_edge_wear,
+                                  gpu_generator_dust);
+  if (ELEM(kind,
+           gpu_generator_curvature,
+           gpu_generator_ambient_occlusion,
+           gpu_generator_edge,
+           gpu_generator_object_random,
+           gpu_generator_facing,
+           gpu_generator_position,
+           gpu_generator_thickness,
+           gpu_generator_uv_border))
+  {
+    r_generator.flags |= gpu_generator_no_placement;
+  }
+
+  /* The atlas family: the described-only payload carries the images' keys, not their pixels. A row
+   * the CPU lays nothing for (no bake) has no key either, and the shader's zero is the same answer
+   * the CPU factor gives. */
+  if (mesh_map_kind) {
+    if (gradient.mesh_map_atlas.key.image == nullptr) {
+      if (gradient.mesh_map_atlas.atlas != nullptr) {
+        /* A stack described with its own pixel copy: the pass has no image to bind, and uploading
+         * the copy again is the CPU grey this path removes. */
+        return gpu_refuse("a generator mask item's atlas carries no image key for the GPU path");
+      }
+    }
+    else {
+      if (tile_number != PAINT_TILE_NUMBER_BASE) {
+        return gpu_refuse("a generator mask item reads a mesh map outside the base tile");
+      }
+      r_generator.atlas = generator_atlas_texture(gradient.mesh_map_atlas);
+      if (r_generator.atlas == nullptr) {
+        return gpu_refuse("a generator mask item's mesh map has no GPU texture");
+      }
+      r_generator.flags |= gpu_generator_atlas;
+    }
+  }
+  if (kind == gpu_generator_curvature) {
+    /* The ladder: only the six levels the seven size weights read, each a bake of its own. A level
+     * the payload does not carry keeps its bit clear, and the shader falls back to the atlas. */
+    for (const int i : IndexRange(gpu_generator_level_count)) {
+      const PaintMaterialMeshMapAtlasRef &level = gradient.mesh_map_levels[i];
+      if (level.key.image == nullptr) {
+        continue;
+      }
+      r_generator.levels[i] = generator_atlas_texture(level);
+      if (r_generator.levels[i] == nullptr) {
+        return gpu_refuse("a curvature level has no GPU texture");
+      }
+      r_generator.flags |= gpu_generator_level_1 << i;
+    }
+    if (gradient.mesh_map_atlas_secondary.key.image != nullptr) {
+      if (tile_number != PAINT_TILE_NUMBER_BASE) {
+        return gpu_refuse("a generator mask item reads a mesh map outside the base tile");
+      }
+      r_generator.secondary = generator_atlas_texture(gradient.mesh_map_atlas_secondary);
+      if (r_generator.secondary == nullptr) {
+        return gpu_refuse("a curvature normal atlas has no GPU texture");
+      }
+      r_generator.flags |= gpu_generator_secondary;
+    }
+  }
+  if (kind == gpu_generator_edge_wear) {
+    /* The AO weight reads a second atlas; a bake that is not there is no weight at all, exactly
+     * the CPU's empty-image answer, so a missing secondary keeps the bit clear. */
+    if (gradient.mesh_map_atlas_secondary.key.image != nullptr) {
+      if (tile_number != PAINT_TILE_NUMBER_BASE) {
+        return gpu_refuse("a generator mask item reads a mesh map outside the base tile");
+      }
+      r_generator.secondary = generator_atlas_texture(gradient.mesh_map_atlas_secondary);
+      if (r_generator.secondary == nullptr) {
+        return gpu_refuse("an edge wear AO atlas has no GPU texture");
+      }
+      r_generator.flags |= gpu_generator_secondary;
+    }
+  }
+
+  if (const ColorBand *band = generator_band_get(gradient); band != nullptr) {
+    r_generator.ramp = filter_lut_acquire(MA_PAINT_LAYER_FILTER_COLOR_RAMP, band, nullptr);
+    if (r_generator.ramp == nullptr) {
+      return gpu_refuse("a generator mask item's band table could not be built");
+    }
+    r_generator.flags |= gpu_generator_ramp;
+    if (color_ramp_is_constant(*band)) {
+      r_generator.flags |= gpu_generator_ramp_constant;
+    }
+    if (!gradient.color_channel) {
+      r_generator.flags |= gpu_generator_scalar_ramp;
+    }
+  }
+  return true;
+}
+
+
 bool CombinedPasses::mask_build(CombinedTarget &t,
                                 const PaintMaterialCompositeImageLayer &layer,
                                 bool &r_has_mask)
@@ -1601,6 +1854,9 @@ bool CombinedPasses::mask_build(CombinedTarget &t,
       continue;
     }
     gpu::Texture *item_map = nullptr;
+    /* The generator payload the mask pass evaluates itself; null for every painted item. */
+    GpuGeneratorUniforms generator_uniforms;
+    const GpuGeneratorUniforms *generator = nullptr;
     const bool live_reader = !BLI_uuid_is_nil(item.anchor_point_reader) &&
                              item.image == nullptr && item.filter == 0;
     if (live_reader) {
@@ -1622,6 +1878,15 @@ bool CombinedPasses::mask_build(CombinedTarget &t,
       }
       item_flags |= gpu_mask_slot;
     }
+    else if (item.gradient.enabled) {
+      /* A generator mask item has no map: the mask pass evaluates the pattern and its band itself,
+       * with a port of the CPU factor (#generator_uniforms_build). The item's blend, invert, contrast
+       * and opacity are then the same shader formula a painted item takes. */
+      if (!generator_uniforms_build(item.gradient, generator_uniforms)) {
+        return false;
+      }
+      generator = &generator_uniforms;
+    }
     else if (item.filter == 0 && item.image != nullptr) {
       bool premultiplied = false;
       item_map = gpu_map_texture(item.image, item.iuser, premultiplied);
@@ -1642,10 +1907,13 @@ bool CombinedPasses::mask_build(CombinedTarget &t,
                    item.filter_params,
                    item.filter_ramp,
                    item.filter_curves,
-                   (live_reader || item.is_mesh_map) ? nullptr : &item.mapping,
+                   (live_reader || item.is_mesh_map || item.gradient.enabled) ?
+                       nullptr :
+                       &item.mapping,
                    nullptr,
                    nullptr,
-                   item.contrast))
+                   item.contrast,
+                   generator))
     {
       return false;
     }

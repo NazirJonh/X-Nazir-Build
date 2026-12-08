@@ -3430,27 +3430,6 @@ bool BKE_paint_layers_composite_image(const Material &ma,
     BKE_reportf(reports, RPT_ERROR, "Channel %d is not a compositable layer stack", channel);
     return false;
   }
-  int width = 0, height = 0;
-  const bool stack_has_dimensions = BKE_paint_material_composite_stack_dimensions(
-                                        image_layers, width, height) &&
-                                    width > 0 && height > 0;
-  if (!stack_has_dimensions) {
-    if (eval_width > 0 && eval_height > 0) {
-      /* A channel whose rows carry no map (a Fill/constant layer) describes no dimensions of its
-       * own; the caller that already sized its destination passes that resolution here. */
-      width = eval_width;
-      height = eval_height;
-    }
-    else {
-      BKE_report(reports, RPT_ERROR, "The layer stack has no dimensions to composite into");
-      return false;
-    }
-  }
-  /* The stack's dimensions win over the caller's grid; the grid is only the fallback for a stack
-   * that describes none. */
-  const int grid_width = stack_has_dimensions ? 0 : eval_width;
-  const int grid_height = stack_has_dimensions ? 0 : eval_height;
-
   ImageUser iuser;
   BKE_imageuser_default(&iuser);
   iuser.tile = tile_number;
@@ -3460,6 +3439,37 @@ bool BKE_paint_layers_composite_image(const Material &ma,
     BKE_report(reports, RPT_ERROR, "The destination image has no buffer");
     return false;
   }
+  int width = 0, height = 0;
+  const bool stack_has_dimensions = BKE_paint_material_composite_stack_dimensions(
+                                        image_layers, width, height) &&
+                                    width > 0 && height > 0;
+  int grid_width = 0;
+  int grid_height = 0;
+  if (!stack_has_dimensions) {
+    if (eval_width > 0 && eval_height > 0) {
+      /* A channel whose rows carry no map (a Fill/constant layer) describes no dimensions of its
+       * own; the caller that already sized its destination passes that resolution here. */
+      width = eval_width;
+      height = eval_height;
+      grid_width = eval_width;
+      grid_height = eval_height;
+    }
+    else if (ibuf->x > 0 && ibuf->y > 0) {
+      /* No request either: the destination the caller made is the canvas this stack stands for, so
+       * a constant-only stack composites into it instead of being refused. */
+      width = ibuf->x;
+      height = ibuf->y;
+      grid_width = width;
+      grid_height = height;
+    }
+    else {
+      BKE_image_release_ibuf(&dst, ibuf, lock);
+      BKE_report(reports, RPT_ERROR, "The layer stack has no dimensions to composite into");
+      return false;
+    }
+  }
+  /* The stack's dimensions win over the caller's grid; the grid is only the fallback for a stack
+   * that describes none. */
   if (ibuf->x != width || ibuf->y != height) {
     BKE_image_release_ibuf(&dst, ibuf, lock);
     BKE_report(reports,
@@ -6774,7 +6784,15 @@ const char *BKE_paint_layers_gpu_unsupported_reason(const PaintMaterialComposite
       }
     }
     if (item.opacity > 0.0f && item.gradient.enabled) {
-      return "a Gradient mask item is not laid by the GPU path";
+      /* The mask pass evaluates the pattern itself, with a port of the CPU factor: the kinds it
+       * ports are laid, and a kind without a port refuses the stack to the CPU with its own reason
+       * (`BKE_paint_layers_generator_gpu_mask_unsupported_reason`). A blend of a supported and an
+       * unsupported item therefore falls back whole rather than shading the unsupported one black. */
+      if (const char *reason =
+              BKE_paint_layers_generator_gpu_mask_unsupported_reason(item.gradient))
+      {
+        return reason;
+      }
     }
   }
   for (const PaintMaterialCompositeCorrection &correction : layer.content_corrections) {

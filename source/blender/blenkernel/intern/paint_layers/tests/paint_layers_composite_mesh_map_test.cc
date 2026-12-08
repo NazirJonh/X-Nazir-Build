@@ -1258,6 +1258,16 @@ TEST_F(PaintLayersTestBase, generator_mask_item_in_the_cpu_mask_waits_for_its_ba
   ASSERT_TRUE(BKE_mesh_maps_slot_image_set(*ma, MA_MESH_MAP_CURVATURE, atlas));
   EXPECT_NEAR(float_red(*atlas, 1, 0), 0.75f, 1e-5f);
 
+  /* A generator mask item is laid by the combined GPU mask pass: the pass evaluates the pattern
+   * with its own port of the CPU factor and samples the atlas image directly, so the stack no
+   * longer has to fall back to the CPU composite. */
+  Vector<PaintMaterialCompositeImageLayer> described;
+  ASSERT_TRUE(BKE_paint_layers_composite_image_layers(
+      *ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, described));
+  ASSERT_FALSE(described.is_empty());
+  EXPECT_EQ(BKE_paint_layers_gpu_unsupported_reason(described[0]), nullptr)
+      << "a Curvature generator mask item is laid by the GPU combined mask pass";
+
   Vector<float> baked;
   ASSERT_TRUE(render_channel(*ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, baked, width, height));
   ASSERT_EQ(baked.size(), pixels.size());

@@ -2094,6 +2094,15 @@ uint64_t BKE_paint_material_composite_stack_hash(
  *                     Curve Patch row shrinks a scalar channel's map, for instance -- would lower
  *                     the floor below what the set needs, and the set would evict itself every
  *                     redraw. Zero means "the stack being requested is the canvas".
+ * \param fallback_canvas: the canvas to composite into when \a image_layers describes no
+ *                     dimensions at all -- a stack of constant rows with no map (and no Gradient,
+ *                     source cache or declared base size). Such a stack has no size of its own, so
+ *                     a caller that knows the canvas it stands for -- the editor's own, or the
+ *                     canonical size the gather picked for the other channels -- names it here; it
+ *                     is used as an explicit evaluation grid, the same way
+ *                     #BKE_paint_layers_composite_image takes `eval_width`/`eval_height`. Zero
+ *                     keeps the old answer: a stack with no dimensions cannot be composited. The
+ *                     fallback is ignored whenever the stack describes dimensions of its own.
  * \param tile_number: the UDIM tile the composite is of. The layers describe their maps through it
  *                     (see the `tile_number` of #BKE_paint_layers_composite_image_layers), so the
  *                     caller compositing a canvas tile by tile gets an entry -- and a buffer -- per
@@ -2120,7 +2129,8 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
     const int2 &output_size = int2(0),
     int tile_number = PAINT_TILE_NUMBER_AUTO,
     bool float_output = false,
-    const int2 &budget_canvas = int2(0));
+    const int2 &budget_canvas = int2(0),
+    const int2 &fallback_canvas = int2(0));
 
 /**
  * Mark the whole composite of \a ma out of date, or of every material when \a ma is null.

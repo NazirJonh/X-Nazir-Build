@@ -4692,7 +4692,8 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
     const int2 &output_size,
     const int tile_number,
     const bool float_output,
-    const int2 &budget_canvas)
+    const int2 &budget_canvas,
+    const int2 &fallback_canvas)
 {
   bke::paint_perf::ScopedTimer perf_timer("composite_cache_ensure");
   if (r_changed_region != nullptr) {
@@ -4705,7 +4706,15 @@ ImBuf *BKE_paint_material_composite_cache_ensure(
   int height = 0;
   const char *byte_colorspace = nullptr;
   if (!composite_stack_bottom_layer_info(image_layers, width, height, &byte_colorspace, true)) {
-    return nullptr;
+    /* A stack of constant rows with no map describes no dimensions: a caller that knows the canvas
+     * it stands for hands it in as an explicit grid, as #BKE_paint_layers_composite_image does.
+     * Without one there is nothing to allocate and the caller falls back. */
+    if (fallback_canvas.x <= 0 || fallback_canvas.y <= 0) {
+      return nullptr;
+    }
+    width = fallback_canvas.x;
+    height = fallback_canvas.y;
+    byte_colorspace = nullptr;
   }
   if (byte_colorspace == nullptr) {
     /* A Gradient-only stack has no image to take the encoding from: use the channel's role, the

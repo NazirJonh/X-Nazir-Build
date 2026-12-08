@@ -196,4 +196,16 @@ inline const PaintLayerGeneratorInfo *BKE_paint_layers_generator_of(const Materi
  */
 Span<const PaintLayerGeneratorInfo> BKE_paint_layers_generator_all();
 
+/**
+ * Why the GPU combined mask shader cannot evaluate \a gradient itself, or null when it can. The
+ * shader carries a port of the CPU factor of every kind it answers (see
+ * `image_engine_combined.bsl.hh`, the generator methods of `MaskResources`); a kind whose pattern is
+ * a noise, a Voronoi field or a compound of one has no port yet, and the callers
+ * (#BKE_paint_layers_gpu_unsupported_reason and the gather's mask build) refuse the whole stack to
+ * the CPU rather than laying a picture the bake does not show. The list here and the shader's
+ * switch are one contract: a kind added to one side alone would shade a black or a stale factor.
+ */
+const char *BKE_paint_layers_generator_gpu_mask_unsupported_reason(
+    const PaintMaterialCompositeGradient &gradient);
+
 }  // namespace blender

@@ -22,6 +22,7 @@
 #include "BKE_paint_layers_composite.hh"
 #include "BKE_paint_layers_edit.hh"
 #include "BKE_paint_layers_gradient.hh"
+#include "BKE_paint_layers_generator_registry.hh"
 #include "BKE_paint_material_combined.hh"
 #include "BKE_paint_material_composite.hh"
 
@@ -2554,6 +2555,50 @@ TEST_F(PaintLayersCompositeTest, constant_only_channel_has_no_dimensions)
   IMB_freeImBuf(ibuf);
 }
 
+TEST_F(PaintLayersCompositeTest, constant_only_stack_composites_into_the_fallback_canvas)
+{
+  const float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+  add_constant_layer("Flat", blue);
+
+  Vector<PaintMaterialCompositeImageLayer> layers;
+  ASSERT_TRUE(BKE_paint_layers_composite_image_layers(
+      *ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, layers));
+  ASSERT_EQ(layers.size(), 1);
+
+  int width = 0, height = 0;
+  EXPECT_FALSE(BKE_paint_material_composite_stack_dimensions(layers, width, height));
+
+  const uint64_t hash = BKE_paint_material_composite_stack_hash(layers);
+
+  /* With no dimensions of its own and no canvas named, the stack is still refused: the old answer
+   * stays for every caller that knows no canvas. */
+  EXPECT_EQ(BKE_paint_material_composite_cache_ensure(
+                *ma, PAINT_MATERIAL_CHANNEL_BASE_COLOR, layers, hash),
+            nullptr);
+
+  /* A caller that knows the canvas -- the Image Editor, from its own size rule -- names it as the
+   * evaluation grid, exactly as the GPU path is handed a canvas. The constant is then laid on it
+   * instead of the preview falling back to the plain canvas image. */
+  ImBuf *composite = BKE_paint_material_composite_cache_ensure(
+      *ma,
+      PAINT_MATERIAL_CHANNEL_BASE_COLOR,
+      layers,
+      hash,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      int2(0),
+      PAINT_TILE_NUMBER_AUTO,
+      /*float_output=*/false,
+      /*budget_canvas=*/int2(0),
+      /*fallback_canvas=*/int2(8, 8));
+  ASSERT_NE(composite, nullptr);
+  EXPECT_EQ(composite->x, 8);
+  EXPECT_EQ(composite->y, 8);
+  ASSERT_NE(composite->byte_data(), nullptr);
+}
+
 TEST_F(PaintLayersCompositeTest, unpainted_row_lays_nothing)
 {
   /* A fresh row carries a transparent record and no map: it takes part in nothing yet. */
@@ -4885,11 +4930,12 @@ TEST_F(PaintLayersCompositeTest, a_one_channel_mask_keeps_its_grey_when_resample
 }
 
 /**
- * A Gradient correction and a Gradient mask item have no map and no flat colour, so the GPU gather
- * cannot even see them: without a refusal the row is shaded without them and the preview loses what
- * the CPU composite lays. This is a `need the CPU path` rule, not an approximation notice.
+ * A Gradient correction has no map and no flat colour, so the GPU correction pass cannot even see
+ * it: without a refusal the row is shaded without it and the preview loses what the CPU composite
+ * lays. This is a `need the CPU path` rule, not an approximation notice. A Gradient *mask item* is
+ * laid though: the GPU mask pass evaluates its payload itself, so the mask stack stays on the GPU.
  */
-TEST_F(PaintLayersCompositeTest, the_gpu_path_refuses_gradient_corrections_and_mask_items)
+TEST_F(PaintLayersCompositeTest, the_gpu_path_refuses_gradient_corrections_but_lays_mask_items)
 {
   add_paint_layer("Bottom", add_solid_image("Bottom", 4, 255, 0, 0, 255));
   MaterialPaintLayer *corrected = add_paint_layer(
@@ -4917,10 +4963,11 @@ TEST_F(PaintLayersCompositeTest, the_gpu_path_refuses_gradient_corrections_and_m
   EXPECT_STREQ(correction_reason, "a Gradient correction is not laid by the GPU path");
 
   const char *mask_reason = BKE_paint_layers_gpu_unsupported_reason(layers[2]);
-  ASSERT_NE(mask_reason, nullptr);
-  EXPECT_STREQ(mask_reason, "a Gradient mask item is not laid by the GPU path");
+  EXPECT_EQ(mask_reason, nullptr)
+      << "a Gradient mask item is laid by the GPU combined mask pass";
 
-  /* Both are still described for the CPU evaluator, which is what the fallback shades. */
+  /* Both are still described for the CPU evaluator: the correction for its fallback, the mask item
+   * so the GPU mask pass can evaluate its gradient payload itself. */
   ASSERT_EQ(layers[1].content_corrections.size(), 1);
   EXPECT_TRUE(layers[1].content_corrections[0].gradient.enabled);
   int gradient_items = 0;
@@ -4936,6 +4983,64 @@ TEST_F(PaintLayersCompositeTest, the_gpu_path_refuses_gradient_corrections_and_m
     item.opacity = 0.0f;
   }
   EXPECT_EQ(BKE_paint_layers_gpu_unsupported_reason(layers[2]), nullptr);
+}
+
+/**
+ * The mask shader's ported generator set: the kinds whose whole factor is a formula, a band and (for
+ * the mesh maps) atlas reads are laid by the GPU mask pass, and the Voronoi family refuses to the
+ * CPU with a reason instead of shading a black. This is the contract between
+ * #BKE_paint_layers_generator_gpu_mask_unsupported_reason and the shader's `generator_pattern`.
+ */
+TEST_F(PaintLayersCompositeTest, the_gpu_mask_shader_ports_the_listed_generator_kinds)
+{
+  PaintMaterialCompositeGradient gradient;
+  gradient.enabled = true;
+  const struct {
+    int subtype;
+    bool laid;
+    const char *name;
+  } cases[] = {
+      {MA_PAINT_LAYER_GENERATOR_GRADIENT, true, "Gradient"},
+      {MA_PAINT_LAYER_GENERATOR_NOISE, true, "Noise"},
+      {MA_PAINT_LAYER_GENERATOR_CHECKER, true, "Checker"},
+      {MA_PAINT_LAYER_GENERATOR_BRICK, true, "Brick"},
+      {MA_PAINT_LAYER_GENERATOR_WAVE, true, "Wave"},
+      {MA_PAINT_LAYER_GENERATOR_WEAVE, true, "Weave"},
+      {MA_PAINT_LAYER_GENERATOR_GRUNGE, true, "Grunge"},
+      {MA_PAINT_LAYER_GENERATOR_CURVATURE, true, "Curvature"},
+      {MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION, true, "Ambient Occlusion"},
+      {MA_PAINT_LAYER_GENERATOR_EDGE, true, "Edge"},
+      {MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM, true, "Object Random"},
+      {MA_PAINT_LAYER_GENERATOR_FACING, true, "Facing"},
+      {MA_PAINT_LAYER_GENERATOR_POSITION, true, "Position"},
+      {MA_PAINT_LAYER_GENERATOR_THICKNESS, true, "Thickness"},
+      {MA_PAINT_LAYER_GENERATOR_UV_BORDER, true, "UV Border"},
+      {MA_PAINT_LAYER_GENERATOR_DIRT, true, "Dirt"},
+      {MA_PAINT_LAYER_GENERATOR_EDGE_WEAR, true, "Edge Wear"},
+      {MA_PAINT_LAYER_GENERATOR_DUST, true, "Dust"},
+      {MA_PAINT_LAYER_GENERATOR_MAGIC, true, "Magic"},
+      /* The Voronoi family needs `noise::fractal_voronoi_*`, which the mask shader does not port. */
+      {MA_PAINT_LAYER_GENERATOR_VORONOI, false, "Voronoi"},
+      {MA_PAINT_LAYER_GENERATOR_SCRATCHES, false, "Scratches"},
+      {MA_PAINT_LAYER_GENERATOR_NODE_GROUP, false, "Node Group"},
+  };
+  for (const auto &entry : cases) {
+    gradient.subtype = entry.subtype;
+    const char *reason = BKE_paint_layers_generator_gpu_mask_unsupported_reason(gradient);
+    EXPECT_EQ(reason == nullptr, entry.laid)
+        << entry.name << " (" << (reason != nullptr ? reason : "laid") << ")";
+  }
+  /* A subtype this build does not know is refused; a payload that lays nothing costs no refusal. */
+  gradient.subtype = 500;
+  EXPECT_NE(BKE_paint_layers_generator_gpu_mask_unsupported_reason(gradient), nullptr);
+  /* A projected line reads the painted frame, which the mask pass has no surface map for. */
+  gradient.subtype = MA_PAINT_LAYER_GENERATOR_GRADIENT;
+  gradient.projected = true;
+  EXPECT_NE(BKE_paint_layers_generator_gpu_mask_unsupported_reason(gradient), nullptr)
+      << "a projected generator mask item has no GPU branch";
+  gradient.projected = false;
+  gradient.enabled = false;
+  EXPECT_EQ(BKE_paint_layers_generator_gpu_mask_unsupported_reason(gradient), nullptr);
 }
 
 /**

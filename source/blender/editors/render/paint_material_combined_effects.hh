@@ -129,6 +129,93 @@ constexpr int gpu_mask_slot_store = 7;
 constexpr int gpu_mask_slot = 2048;
 /* The ID map is read at its nearest texel. */
 constexpr int gpu_map_nearest = 131072;
+
+/* -------------------------------------------------------------------- */
+/** The generator mask item's shader ABI.
+ *
+ * Mirrors of the shader's #COMBINED_GEN_* subtype codes and #COMBINED_GEN_* presence bits (see
+ * `image_engine_combined.bsl.hh`). The subtype codes are the DNA enum's, asserted below so a
+ * renumber fails the build; the presence bits tell the shader which atlas, levels and band were
+ * bound, and the parameter slots are the kind's schema order.
+ */
+
+constexpr int gpu_generator_gradient = 1;
+constexpr int gpu_generator_noise = 2;
+constexpr int gpu_generator_voronoi = 3;
+constexpr int gpu_generator_checker = 4;
+constexpr int gpu_generator_brick = 5;
+constexpr int gpu_generator_wave = 6;
+constexpr int gpu_generator_scratches = 7;
+constexpr int gpu_generator_weave = 8;
+constexpr int gpu_generator_grunge = 9;
+constexpr int gpu_generator_curvature = 11;
+constexpr int gpu_generator_ambient_occlusion = 12;
+constexpr int gpu_generator_edge = 13;
+constexpr int gpu_generator_object_random = 14;
+constexpr int gpu_generator_facing = 15;
+constexpr int gpu_generator_position = 16;
+constexpr int gpu_generator_thickness = 17;
+constexpr int gpu_generator_uv_border = 18;
+constexpr int gpu_generator_dirt = 19;
+constexpr int gpu_generator_edge_wear = 20;
+constexpr int gpu_generator_dust = 21;
+constexpr int gpu_generator_magic = 22;
+static_assert(gpu_generator_gradient == MA_PAINT_LAYER_GENERATOR_GRADIENT);
+static_assert(gpu_generator_noise == MA_PAINT_LAYER_GENERATOR_NOISE);
+static_assert(gpu_generator_voronoi == MA_PAINT_LAYER_GENERATOR_VORONOI);
+static_assert(gpu_generator_checker == MA_PAINT_LAYER_GENERATOR_CHECKER);
+static_assert(gpu_generator_brick == MA_PAINT_LAYER_GENERATOR_BRICK);
+static_assert(gpu_generator_wave == MA_PAINT_LAYER_GENERATOR_WAVE);
+static_assert(gpu_generator_scratches == MA_PAINT_LAYER_GENERATOR_SCRATCHES);
+static_assert(gpu_generator_weave == MA_PAINT_LAYER_GENERATOR_WEAVE);
+static_assert(gpu_generator_grunge == MA_PAINT_LAYER_GENERATOR_GRUNGE);
+static_assert(gpu_generator_curvature == MA_PAINT_LAYER_GENERATOR_CURVATURE);
+static_assert(gpu_generator_ambient_occlusion == MA_PAINT_LAYER_GENERATOR_AMBIENT_OCCLUSION);
+static_assert(gpu_generator_edge == MA_PAINT_LAYER_GENERATOR_EDGE);
+static_assert(gpu_generator_object_random == MA_PAINT_LAYER_GENERATOR_OBJECT_RANDOM);
+static_assert(gpu_generator_facing == MA_PAINT_LAYER_GENERATOR_FACING);
+static_assert(gpu_generator_position == MA_PAINT_LAYER_GENERATOR_POSITION);
+static_assert(gpu_generator_thickness == MA_PAINT_LAYER_GENERATOR_THICKNESS);
+static_assert(gpu_generator_uv_border == MA_PAINT_LAYER_GENERATOR_UV_BORDER);
+static_assert(gpu_generator_dirt == MA_PAINT_LAYER_GENERATOR_DIRT);
+static_assert(gpu_generator_edge_wear == MA_PAINT_LAYER_GENERATOR_EDGE_WEAR);
+static_assert(gpu_generator_dust == MA_PAINT_LAYER_GENERATOR_DUST);
+static_assert(gpu_generator_magic == MA_PAINT_LAYER_GENERATOR_MAGIC);
+
+/* #COMBINED_GEN_* bits of `generator_flags`. */
+constexpr int gpu_generator_atlas = 1 << 0;
+constexpr int gpu_generator_secondary = 1 << 1;
+constexpr int gpu_generator_level_1 = 1 << 2;
+constexpr int gpu_generator_level_2 = 1 << 3;
+constexpr int gpu_generator_level_3 = 1 << 4;
+constexpr int gpu_generator_level_4 = 1 << 5;
+constexpr int gpu_generator_level_5 = 1 << 6;
+constexpr int gpu_generator_level_6 = 1 << 7;
+constexpr int gpu_generator_ramp = 1 << 8;
+constexpr int gpu_generator_ramp_constant = 1 << 9;
+constexpr int gpu_generator_color_channel = 1 << 10;
+constexpr int gpu_generator_scalar_ramp = 1 << 11;
+/* The kind's pattern reads the raw coordinate: the placement chain is the identity for it (the
+ * registry's #PAINT_LAYER_GENERATOR_NO_PLACEMENT bit, mirrored here). */
+constexpr int gpu_generator_no_placement = 1 << 12;
+static_assert(gpu_generator_atlas == 1 && gpu_generator_secondary == 2 &&
+              gpu_generator_level_1 == 4 && gpu_generator_level_2 == 8 &&
+              gpu_generator_level_3 == 16 && gpu_generator_level_4 == 32 &&
+              gpu_generator_level_5 == 64 && gpu_generator_level_6 == 128 &&
+              gpu_generator_ramp == 256 && gpu_generator_ramp_constant == 512 &&
+              gpu_generator_color_channel == 1024 && gpu_generator_scalar_ramp == 2048 &&
+              gpu_generator_no_placement == 4096,
+              "COMBINED_GEN_* bits");
+
+/* The curvature ladder levels the shader reads: the seven size weights read the atlas plus six
+ * blurred levels; the bake's seventh level is not read (see
+ * #PAINT_LAYER_GEN_CURVATURE_WEIGHTS_NUM). */
+constexpr int gpu_generator_level_count = 6;
+/* The schema slots the shader receives: eight float4 blocks, the longest schema's parameters padded
+ * with zeros. The shader names the blocks one by one (see `generator_param`). */
+constexpr int gpu_generator_param_slots = 32;
+static_assert(PAINT_MATERIAL_COMPOSITE_GENERATOR_PARAM_MAX <= gpu_generator_param_slots);
+
 /* The correction is a CPU-computed effect the GPU computed: its result is in `effect_tx`. Mirrors
  * the shader's #COMBINED_LAYER_EFFECT_RESULT.
  */
@@ -271,6 +358,48 @@ struct GpuInputSteps {
 
   /** Pack the first #gpu_input_step_max steps of \a steps, in the order the reads apply them. */
   GpuInputSteps(Span<PaintMaterialCompositeMapping> steps);
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Generator mask items
+ * \{ */
+
+/**
+ * A generator mask item as the mask pass evaluates it: the subtype, the schema parameters and the
+ * payload fields the pass's own port of the CPU factor reads, plus the textures it samples (the
+ * mesh-map atlases, the curvature ladder and the band). Built by the gather for every enabled
+ * generator item; the shader never sees a CPU-computed grey.
+ *
+ * The atlas, level and band pointers are owned by the image datablocks and the frame's LUT list: a
+ * frame releases only what #CombinedPasses::filter_lut_acquire made, the atlases live in the image
+ * GPU cache.
+ */
+struct GpuGeneratorUniforms {
+  int subtype = 0;
+  /** #eMaterialPaintLayerGradientSpace, read by the Gradient's line only. */
+  int space = 0;
+  /** #gpu_generator_* bits. */
+  int flags = 0;
+  /** The kind's schema parameters, in order, four to a float4. */
+  std::array<float, gpu_generator_param_slots> params = {};
+  /** The Gradient payload's line: `xyz` the start, `w` its #eMaterialPaintLayerGradientType. */
+  float4 gradient_start = float4(0.0f);
+  /** `xyz` the end, `w` the #eMaterialPaintLayerGradientRepeat. */
+  float4 gradient_end = float4(0.0f);
+  /** `.x` the midpoint; the rest is unused. */
+  float4 gradient_mid = float4(0.5f, 0.0f, 0.0f, 0.0f);
+  /** The scalar channel's fallback ends: `.x` start, `.y` end. */
+  float4 scalar = float4(0.0f, 1.0f, 0.0f, 0.0f);
+  /** The primary mesh-map atlas, sampled at the placed UV. */
+  gpu::Texture *atlas = nullptr;
+  /** The secondary atlas (Curvature's world normals, Edge Wear's AO). */
+  gpu::Texture *secondary = nullptr;
+  /** The curvature ladder's blurred levels 1..6; a missing one is a zero here. */
+  std::array<gpu::Texture *, gpu_generator_level_count> levels = {};
+  /** The colour (or scalar) band table, laid at index `factor * (width - 1)`. */
+  gpu::Texture *ramp = nullptr;
 };
 
 /** \} */
@@ -548,6 +677,12 @@ struct CombinedPasses {
   Vector<GpuSliceSlot> &slice_slots;
   Vector<GpuMaskSlot> &mask_slots;
   Vector<GpuEffectResult> &effect_results;
+  /**
+   * The UDIM tile the passes lay. A generator mask item reads its mesh-map atlas through one GPU
+   * texture per image, which the image cache builds from the first tile asked for: another tile's
+   * plan would read the base bake, so the build refuses one instead of shading it.
+   */
+  int tile_number = PAINT_TILE_NUMBER_BASE;
   /** The usage every canvas of this frame is acquired with. */
   eGPUTextureUsage accum_usage;
   /** Every dispatch the passes made, for the frame's perf note. */
@@ -588,7 +723,8 @@ struct CombinedPasses {
                  const PaintMaterialCompositeMapping *mapping,
                  gpu::Texture *slot_dst = nullptr,
                  gpu::Texture *mask_source = nullptr,
-                 const float contrast = 1.0f);
+                 const float contrast = 1.0f,
+                 const GpuGeneratorUniforms *generator = nullptr);
 
   /** One correction laid over the row's colour and coverage. False when its map has no GPU texture. */
   bool correction_step(CombinedTarget &t,
@@ -624,6 +760,16 @@ struct CombinedPasses {
   /** Build the mask factor of \a layer in the mask accumulator: seeded with one, each item laid over
    * it, then the row's own mask map. False when a mask map has no GPU texture. */
   bool mask_build(CombinedTarget &t, const PaintMaterialCompositeImageLayer &layer, bool &r_has_mask);
+
+  /**
+   * Fill \a r_generator for a generator mask item, and refuse a kind or an atlas the mask shader
+   * cannot read: the shader carries a port of the CPU factor of the kinds
+   * #BKE_paint_layers_generator_gpu_mask_unsupported_reason allows, samples the mesh-map atlases
+   * from the image datablocks (no CPU copy) and reads the item's band from a table built here. False
+   * with the reason reported when a texture or a table cannot be had.
+   */
+  bool generator_uniforms_build(const PaintMaterialCompositeGradient &gradient,
+                                GpuGeneratorUniforms &r_generator);
 
   /**
    * Lay \a layer on the channel \a channel, into \a t. \a level is -1 for a row of the stack, which

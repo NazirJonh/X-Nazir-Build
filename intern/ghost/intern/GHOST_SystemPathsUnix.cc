@@ -6,6 +6,7 @@
  * \ingroup GHOST
  */
 
+#include <map>
 #include <optional>
 #include <sstream>
 
@@ -75,31 +76,26 @@ static const char *home_dir_get()
 
 const char *GHOST_SystemPathsUnix::getUserDir(int version, const char *versionstr) const
 {
-  static string user_path;
-  static int last_version = 0;
-
-  /* in blender 2.64, we migrate to XDG. to ensure the copy previous settings
-   * operator works we give a different path depending on the requested version */
-  if (version < 264) {
-    if (user_path.empty() || last_version != version) {
-      const char *home = home_dir_get();
-
-      last_version = version;
-
-      if (home) {
-        user_path = string(home) + "/.blender/" + versionstr;
-      }
-      else {
-        return nullptr;
-      }
-    }
-    return user_path.c_str();
+  /* Cache one path per version string, not per version number: the same version can be
+   * requested with this build's own directory name and with the stock one (for example
+   * `5.2_XBLEND` and `5.2`). Caching by version alone would return whichever of the two was
+   * asked for first, silently redirecting all later lookups to the wrong directory. */
+  static std::map<std::string, std::string> user_paths;
+  const std::string key = std::to_string(version) + ":" + versionstr;
+  const auto found = user_paths.find(key);
+  if (found != user_paths.end()) {
+    return found->second.c_str();
   }
-  if (user_path.empty() || last_version != version) {
+
+  std::string user_path;
+  if (version < 264) {
+    const char *home = home_dir_get();
+    if (home) {
+      user_path = string(home) + "/.blender/" + versionstr;
+    }
+  }
+  else {
     const char *home = getenv("XDG_CONFIG_HOME");
-
-    last_version = version;
-
     if (home) {
       user_path = string(home) + "/blender/" + versionstr;
     }
@@ -108,13 +104,11 @@ const char *GHOST_SystemPathsUnix::getUserDir(int version, const char *versionst
       if (home) {
         user_path = string(home) + "/.config/blender/" + versionstr;
       }
-      else {
-        return nullptr;
-      }
     }
   }
 
-  return user_path.c_str();
+  auto [it, _inserted] = user_paths.emplace(key, std::move(user_path));
+  return it->second.empty() ? nullptr : it->second.c_str();
 }
 
 std::optional<std::string> GHOST_SystemPathsUnix::getUserSpecialDir(

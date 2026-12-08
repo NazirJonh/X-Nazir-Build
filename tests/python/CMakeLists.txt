@@ -250,6 +250,11 @@ add_blender_test(
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_disk_file_hash_service_test.py
 )
 
+add_blender_test(
+  script_appdir_paths
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_appdir_test.py
+)
+
 # test running operators doesn't segfault under various conditions
 if(WITH_TESTS_EXPERIMENTAL)
   add_blender_test(
